@@ -18,6 +18,7 @@ import {
   GraduationCap,
   Database,
   Activity,
+  KeyRound,
 } from 'lucide-react';
 import type { AuthUser } from '../types/exam';
 import { InstitutionalCrest } from './InstitutionalCrest';
@@ -33,6 +34,7 @@ export type AdminRoute =
   | 'curriculum'
   | 'subjects'
   | 'faculty-master'
+  | 'faculty-accounts'
   | 'faculty-allocation'
   | 'data-import'
   | 'exam-pattern'
@@ -100,6 +102,7 @@ export const PortalShell: React.FC<PortalShellProps> = ({
   useEffect(() => {
     if (
       activeRoute === 'faculty-master' ||
+      activeRoute === 'faculty-accounts' ||
       activeRoute === 'faculty-allocation' ||
       activeRoute === 'data-import'
     ) {
@@ -146,6 +149,7 @@ export const PortalShell: React.FC<PortalShellProps> = ({
             icon: GraduationCap,
             children: [
               { id: 'faculty-master', label: 'Faculty Master', icon: Users },
+              { id: 'faculty-accounts', label: 'Account Status', icon: KeyRound },
               { id: 'faculty-allocation', label: 'Faculty Allocation', icon: UserCheck },
               { id: 'data-import', label: 'Data Import', icon: Database },
             ],

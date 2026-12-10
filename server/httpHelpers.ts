@@ -12,9 +12,19 @@ export interface ServerlessResponse extends ServerResponse {
   json?: (body: unknown) => ServerlessResponse | void;
 }
 
-export function sendJson(res: ServerlessResponse, statusCode: number, payload: unknown): void {
+export function sendJson(
+  res: ServerlessResponse,
+  statusCode: number,
+  payload: unknown,
+  extraHeaders?: Record<string, string>
+): void {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      res.setHeader(k, v);
+    }
+  }
   if (typeof res.status === 'function' && typeof res.json === 'function') {
     const target = res.status(statusCode);
     if (typeof target.json === 'function') {
@@ -24,6 +34,23 @@ export function sendJson(res: ServerlessResponse, statusCode: number, payload: u
   }
   res.statusCode = statusCode;
   res.end(JSON.stringify(payload));
+}
+
+export function getClientIp(req: ServerlessRequest): string {
+  const xff = req.headers['x-forwarded-for'];
+  const raw = Array.isArray(xff) ? xff[0] : xff;
+  if (typeof raw === 'string' && raw.trim()) {
+    const first = raw.split(',')[0]?.trim();
+    if (first && first.length <= 64) {
+      return first;
+    }
+  }
+  const realIp = req.headers['x-real-ip'];
+  const realRaw = Array.isArray(realIp) ? realIp[0] : realIp;
+  if (typeof realRaw === 'string' && realRaw.trim() && realRaw.trim().length <= 64) {
+    return realRaw.trim();
+  }
+  return req.socket?.remoteAddress || 'unknown';
 }
 
 export function assertHttpMethod(

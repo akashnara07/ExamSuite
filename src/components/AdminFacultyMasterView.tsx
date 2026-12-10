@@ -8,6 +8,7 @@ import {
   Download,
   Edit3,
   FileSpreadsheet,
+  KeyRound,
   RefreshCw,
   Search,
   Upload,
@@ -38,6 +39,7 @@ interface AdminFacultyMasterViewProps {
   onImportFacultyProfiles: (profiles: FacultyProfile[]) => Promise<void>;
   onSyncRegisteredFaculty: () => Promise<{ imported: number; linked: number }>;
   onOpenFacultyAllocation: () => void;
+  onOpenAccountProvisioning?: () => void;
 }
 
 interface FacultyFormState {
@@ -78,6 +80,7 @@ export const AdminFacultyMasterView: React.FC<AdminFacultyMasterViewProps> = ({
   onImportFacultyProfiles,
   onSyncRegisteredFaculty,
   onOpenFacultyAllocation,
+  onOpenAccountProvisioning,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
@@ -254,6 +257,16 @@ export const AdminFacultyMasterView: React.FC<AdminFacultyMasterViewProps> = ({
         // Canonical single identity: Faculty ID is the faculty member's login username
         username: code,
         authUid: editingProfile?.authUid ?? null,
+        accountStatus: editingProfile?.accountStatus ?? (editingProfile?.authUid ? 'active' : 'not_registered'),
+        accountLinkedAt: editingProfile?.accountLinkedAt ?? null,
+        emailVerifiedAt: editingProfile?.emailVerifiedAt ?? null,
+        reviewNote: editingProfile?.reviewNote ?? null,
+        suspendedAt: editingProfile?.suspendedAt ?? null,
+        suspendedBy: editingProfile?.suspendedBy ?? null,
+        mustChangePassword: editingProfile?.mustChangePassword ?? null,
+        accountProvisionedAt: editingProfile?.accountProvisionedAt ?? null,
+        accountProvisionedBy: editingProfile?.accountProvisionedBy ?? null,
+        passwordChangedAt: editingProfile?.passwordChangedAt ?? null,
         department,
         designation,
         active: form.active,
@@ -348,6 +361,16 @@ export const AdminFacultyMasterView: React.FC<AdminFacultyMasterViewProps> = ({
           email: row.email,
           username: row.username,
           authUid: existing?.authUid ?? null,
+          accountStatus: existing?.accountStatus ?? (existing?.authUid ? 'active' : 'not_registered'),
+          accountLinkedAt: existing?.accountLinkedAt ?? null,
+          emailVerifiedAt: existing?.emailVerifiedAt ?? null,
+          reviewNote: existing?.reviewNote ?? null,
+          suspendedAt: existing?.suspendedAt ?? null,
+          suspendedBy: existing?.suspendedBy ?? null,
+          mustChangePassword: existing?.mustChangePassword ?? null,
+          accountProvisionedAt: existing?.accountProvisionedAt ?? null,
+          accountProvisionedBy: existing?.accountProvisionedBy ?? null,
+          passwordChangedAt: existing?.passwordChangedAt ?? null,
           department: row.department,
           designation: row.designation,
           active: row.active,
@@ -457,6 +480,17 @@ export const AdminFacultyMasterView: React.FC<AdminFacultyMasterViewProps> = ({
             <UserPlus className="w-3.5 h-3.5" />
             <span>Add Faculty</span>
           </button>
+          {onOpenAccountProvisioning && (
+            <button
+              type="button"
+              onClick={onOpenAccountProvisioning}
+              className="glass-btn px-3.5 py-2 rounded-xl text-[12.5px] font-medium text-[#172554] flex items-center gap-1.5"
+              title="View self-registered faculty account linkage, verification, and access governance"
+            >
+              <KeyRound className="w-3.5 h-3.5 text-[#5A67E8]" />
+              <span>Account Status</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onOpenFacultyAllocation}

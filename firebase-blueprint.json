@@ -7,6 +7,7 @@
       "properties": {
         "uid": { "type": "string" },
         "email": { "type": "string", "format": "email" },
+        "adminId": { "type": "string", "maxLength": 40 },
         "displayName": { "type": "string" },
         "grantedAt": { "type": "string", "format": "date-time" }
       },
@@ -83,6 +84,16 @@
         "email": { "type": "string", "format": "email", "maxLength": 254 },
         "username": { "type": "string", "maxLength": 120 },
         "authUid": { "type": "string", "maxLength": 128 },
+        "accountStatus": { "type": "string", "enum": ["not_registered", "pending_verification", "active", "requires_review", "suspended"] },
+        "accountLinkedAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "emailVerifiedAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "reviewNote": { "type": "string", "maxLength": 1000 },
+        "suspendedAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "suspendedBy": { "type": "string", "maxLength": 160 },
+        "mustChangePassword": { "type": "boolean" },
+        "accountProvisionedAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "accountProvisionedBy": { "type": "string", "maxLength": 160 },
+        "passwordChangedAt": { "type": "string", "format": "date-time", "maxLength": 64 },
         "department": { "type": "string", "maxLength": 160 },
         "designation": { "type": "string", "maxLength": 120 },
         "active": { "type": "boolean" },
@@ -368,6 +379,47 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "institutionName", "universityName", "updatedAt"]
+    },
+    "AccountProvisioningAudit": {
+      "title": "AccountProvisioningAudit",
+      "description": "Immutable server-written audit log of Admin Firebase account provisioning runs and faculty first-login password-change completions (never stores passwords).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "action": { "type": "string", "enum": ["provision_faculty_accounts", "first_login_password_changed"] },
+        "performedByUid": { "type": "string", "maxLength": 128 },
+        "performedByEmail": { "type": "string", "maxLength": 254 },
+        "performedByName": { "type": "string", "maxLength": 160 },
+        "performedAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "requestedCount": { "type": "number" },
+        "createdCount": { "type": "number" },
+        "alreadyExistsCount": { "type": "number" },
+        "linkedExistingCount": { "type": "number" },
+        "requiresReviewCount": { "type": "number" },
+        "failedCount": { "type": "number" },
+        "entries": { "type": "array" }
+      },
+      "required": ["id", "action", "performedByUid", "performedByEmail", "performedAt"]
+    },
+    "FacultyAccountAudit": {
+      "title": "FacultyAccountAudit",
+      "description": "Immutable audit trail of faculty self-registration account linking, conflict detection, and Admin account review/suspension actions (never stores passwords or tokens).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "action": { "type": "string", "enum": ["self_registration_linked", "registration_conflict", "marked_for_review", "review_cleared", "access_suspended", "access_restored"] },
+        "facultyProfileId": { "type": "string", "maxLength": 128 },
+        "facultyCode": { "type": "string", "maxLength": 40 },
+        "facultyEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "actorName": { "type": "string", "maxLength": 160 },
+        "actorRole": { "type": "string", "enum": ["faculty", "admin"] },
+        "linkedUid": { "type": "string", "maxLength": 128 },
+        "reason": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["id", "action", "facultyProfileId", "facultyCode", "facultyEmail", "actorUid", "actorEmail", "actorName", "actorRole", "createdAt"]
     }
   },
   "firestore": {
@@ -426,6 +478,14 @@
     "/settings/{settingId}": {
       "schema": { "$ref": "#/entities/InstitutionalSettings" },
       "description": "Institutional settings document."
+    },
+    "/accountProvisioningAudit/{auditId}": {
+      "schema": { "$ref": "#/entities/AccountProvisioningAudit" },
+      "description": "Preserved historical Admin-readable audit log (read-only)."
+    },
+    "/facultyAccountAudit/{auditId}": {
+      "schema": { "$ref": "#/entities/FacultyAccountAudit" },
+      "description": "Immutable Admin-readable audit trail of verified faculty self-registration linking, conflicts, and Admin review/suspension actions."
     }
   }
 }

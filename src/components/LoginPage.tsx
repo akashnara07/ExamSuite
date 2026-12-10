@@ -1,6 +1,35 @@
-import React, { useState } from 'react';
-import { Eye, EyeOff, Lock, User, AlertCircle, ArrowRight } from 'lucide-react';
-import { authenticateCredentials, signInWithGoogleFirebase } from '../services/auth';
+import React, { useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  GraduationCap,
+  KeyRound,
+  Lock,
+  Mail,
+  MailCheck,
+  RefreshCw,
+  ShieldCheck,
+  User,
+  UserPlus,
+} from 'lucide-react';
+import {
+  forgetRememberedFacultyId,
+  getPendingRegistrationHint,
+  getRememberedEmailForFacultyId,
+  maskEmailAddress,
+  registerFacultyAccount,
+  requestPasswordReset,
+  resendFacultyVerificationEmail,
+  signInAdmin,
+  signInFaculty,
+  type LoginPortalType,
+} from '../services/auth';
+import { facultyIdKey } from '../services/allocationLogic';
 import type { AuthUser } from '../types/exam';
 import { InstitutionalCrest } from './InstitutionalCrest';
 
@@ -8,40 +37,208 @@ interface LoginPageProps {
   onLoginSuccess: (user: AuthUser) => void;
 }
 
-export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
-  const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-  const [googleSubmitting, setGoogleSubmitting] = useState(false);
+type AuthScreenMode = 'login' | 'register' | 'verify-sent' | 'forgot';
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
+  const [portalType, setPortalType] = useState<LoginPortalType>('faculty');
+  const [mode, setMode] = useState<AuthScreenMode>('login');
+
+  // Shared / Faculty Login state
+  const [identifier, setIdentifier] = useState('');
+  const [institutionalEmail, setInstitutionalEmail] = useState('');
+  const [forceShowEmail, setForceShowEmail] = useState(false);
+  const [rememberDevice, setRememberDevice] = useState(true);
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+
+  // Post-registration & unverified resend state
+  const [registeredSummary, setRegisteredSummary] = useState<{
+    facultyId: string;
+    maskedEmail: string;
+    message: string;
+  } | null>(null);
+  const [unverifiedEmailForResend, setUnverifiedEmailForResend] = useState<string | null>(null);
+  const [resendingVerification, setResendingVerification] = useState(false);
+
+  const [error, setError] = useState<string | null>(null);
+  const [infoMessage, setInfoMessage] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const isFaculty = portalType === 'faculty';
+
+  // Local device-only Faculty ID convenience hint (never queries Firestore, zero passwords)
+  const localRecognizedEmail = useMemo(() => {
+    if (!isFaculty || !identifier.trim()) return null;
+    const pending = getPendingRegistrationHint();
+    if (pending && facultyIdKey(pending.facultyId) === facultyIdKey(identifier)) {
+      return pending.email;
+    }
+    return getRememberedEmailForFacultyId(identifier);
+  }, [isFaculty, identifier]);
+
+  const showFacultyEmailField =
+    isFaculty && (forceShowEmail || !localRecognizedEmail);
+
+  const passwordRules = useMemo(
+    () => ({
+      minLength: password.length >= 8,
+      lettersAndNumbers: /[A-Za-z]/.test(password) && /\d/.test(password),
+      matchesConfirm: password.length > 0 && password === confirmPassword,
+    }),
+    [password, confirmPassword]
+  );
+
+  const clearFeedback = () => {
     setError(null);
+    setInfoMessage(null);
+    setUnverifiedEmailForResend(null);
+  };
+
+  const switchPortal = (next: LoginPortalType) => {
+    if (next === portalType) return;
+    setPortalType(next);
+    setMode('login');
+    setIdentifier('');
+    setInstitutionalEmail('');
+    setForceShowEmail(false);
+    setPassword('');
+    setConfirmPassword('');
+    setShowPassword(false);
+    setShowConfirmPassword(false);
+    setRegisteredSummary(null);
+    clearFeedback();
+  };
+
+  const switchMode = (next: AuthScreenMode, preserveIdentifier = false) => {
+    setMode(next);
+    if (!preserveIdentifier) {
+      setIdentifier('');
+      setInstitutionalEmail('');
+    }
+    setForceShowEmail(false);
+    setPassword('');
+    setConfirmPassword('');
+    setShowPassword(false);
+    setShowConfirmPassword(false);
+    clearFeedback();
+  };
+
+  const handleLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
     setSubmitting(true);
     try {
-      const result = await authenticateCredentials(username, password);
-      if (!result.ok) {
-        setError(result.error);
-        return;
+      if (isFaculty) {
+        const result = await signInFaculty({
+          facultyId: identifier,
+          email: showFacultyEmailField ? institutionalEmail : undefined,
+          password,
+          rememberDevice,
+        });
+        if (!result.ok) {
+          if (result.code === 'email_required') {
+            setForceShowEmail(true);
+          }
+          if (result.code === 'email_not_verified' && result.resolvedEmailForResend) {
+            setUnverifiedEmailForResend(result.resolvedEmailForResend);
+          }
+          setError(result.error);
+          return;
+        }
+        onLoginSuccess(result.user);
+      } else {
+        const result = await signInAdmin({
+          email: identifier,
+          password,
+        });
+        if (!result.ok) {
+          if (result.code === 'email_not_verified' && result.resolvedEmailForResend) {
+            setUnverifiedEmailForResend(result.resolvedEmailForResend);
+          }
+          setError(result.error);
+          return;
+        }
+        onLoginSuccess(result.user);
       }
-      onLoginSuccess(result.user);
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleGoogleSignIn = async () => {
+  const handleResendVerification = async () => {
+    if (!unverifiedEmailForResend) return;
+    setResendingVerification(true);
     setError(null);
-    setGoogleSubmitting(true);
-    const result = await signInWithGoogleFirebase();
-    setGoogleSubmitting(false);
-    if (!result.ok) {
-      setError(result.error);
-      return;
+    setInfoMessage(null);
+    try {
+      const res = await resendFacultyVerificationEmail({
+        email: unverifiedEmailForResend,
+        password,
+      });
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setInfoMessage(res.message);
+      if (res.alreadyVerified) {
+        setUnverifiedEmailForResend(null);
+      }
+    } finally {
+      setResendingVerification(false);
     }
-    onLoginSuccess(result.user);
+  };
+
+  const handleRegisterSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
+    setSubmitting(true);
+    try {
+      const result = await registerFacultyAccount({
+        facultyId: identifier,
+        email: institutionalEmail,
+        password,
+        confirmPassword,
+      });
+      if (!result.ok) {
+        setError(result.error);
+        return;
+      }
+      setRegisteredSummary({
+        facultyId: result.facultyId,
+        maskedEmail: result.maskedEmail,
+        message: result.message,
+      });
+      setPassword('');
+      setConfirmPassword('');
+      setMode('verify-sent');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleForgotSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearFeedback();
+    setSubmitting(true);
+    try {
+      const result = await requestPasswordReset({
+        identifier: isFaculty ? identifier : undefined,
+        email: isFaculty ? (showFacultyEmailField ? institutionalEmail : undefined) : identifier,
+        portalType,
+      });
+      if (!result.ok) {
+        if (result.code === 'email_required') {
+          setForceShowEmail(true);
+        }
+        setError(result.error);
+        return;
+      }
+      setInfoMessage(result.message);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -76,137 +273,689 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
           </div>
         </section>
 
-        {/* Right Frosted Glass Sign-In Card */}
+        {/* Right Frosted Glass Auth Card */}
         <section className="lg:col-span-6 flex justify-center lg:justify-end">
           <div className="glass-panel-strong w-full max-w-md rounded-3xl p-7 sm:p-9">
-            <div className="mb-6">
-              <h2 className="font-display text-xl font-bold text-[#172554]">
-                Sign in to your portal
-              </h2>
-            </div>
-
-            <form onSubmit={handleSubmit} className="space-y-4" noValidate>
-              <div>
-                <label
-                  htmlFor="login-username"
-                  className="block text-xs font-semibold text-[#172554] mb-1.5"
-                >
-                  Faculty ID / Username
-                </label>
-                <div className="relative">
-                  <User
-                    className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                    aria-hidden="true"
-                  />
-                  <input
-                    id="login-username"
-                    type="text"
-                    autoComplete="username"
-                    value={username}
-                    onChange={(e) => {
-                      setUsername(e.target.value);
-                      if (error) setError(null);
-                    }}
-                    placeholder="Enter Faculty ID or username"
-                    className="glass-input w-full rounded-xl pl-10 pr-4 py-2.5 text-sm"
-                    required
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label
-                  htmlFor="login-password"
-                  className="block text-xs font-semibold text-[#172554] mb-1.5"
-                >
-                  Password
-                </label>
-                <div className="relative">
-                  <Lock
-                    className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                    aria-hidden="true"
-                  />
-                  <input
-                    id="login-password"
-                    type={showPassword ? 'text' : 'password'}
-                    autoComplete="current-password"
-                    value={password}
-                    onChange={(e) => {
-                      setPassword(e.target.value);
-                      if (error) setError(null);
-                    }}
-                    placeholder="Enter password"
-                    className="glass-input w-full rounded-xl pl-10 pr-11 py-2.5 text-sm"
-                    required
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPassword((prev) => !prev)}
-                    aria-label={showPassword ? 'Hide password' : 'Show password'}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-[#64748B] hover:text-[#172554] hover:bg-white/60 transition-colors cursor-pointer"
-                  >
-                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-
-              {error && (
-                <div
-                  role="alert"
-                  className="flex items-start gap-2.5 rounded-xl bg-red-50/90 border border-red-200/90 px-3.5 py-2.5 text-xs text-red-700"
-                >
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
-                  <span>{error}</span>
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={submitting || googleSubmitting}
-                className="glass-btn-primary w-full rounded-xl py-2.5 px-5 text-sm font-semibold flex items-center justify-center gap-2 mt-2 cursor-pointer"
-              >
-                <span>{submitting ? 'Signing in…' : 'Login'}</span>
-                <ArrowRight className="w-4 h-4" />
-              </button>
-            </form>
-
-            {/* Institutional Google Cloud Sign-In */}
-            <div className="mt-4">
-              <div className="relative flex items-center justify-center my-3">
-                <div className="w-full border-t hairline-divider" />
-                <span className="px-2.5 text-[11px] font-medium text-[#64748B] bg-transparent shrink-0">
-                  or
-                </span>
-                <div className="w-full border-t hairline-divider" />
-              </div>
-
+            {/* Separate Faculty / Admin Portal Selector */}
+            <div
+              role="tablist"
+              aria-label="Portal login type"
+              className="grid grid-cols-2 gap-1.5 bg-white/55 p-1 rounded-2xl border border-white/80 mb-6"
+            >
               <button
                 type="button"
-                disabled={googleSubmitting || submitting}
-                onClick={handleGoogleSignIn}
-                className="glass-btn w-full rounded-xl py-2.5 px-4 text-xs font-semibold text-[#172554] flex items-center justify-center gap-2.5 cursor-pointer"
+                role="tab"
+                aria-selected={isFaculty}
+                onClick={() => switchPortal('faculty')}
+                className={`py-2 px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                  isFaculty
+                    ? 'bg-gradient-to-r from-[#5274F2] via-[#686AEF] to-[#8662EE] text-white shadow-sm'
+                    : 'text-[#64748B] hover:text-[#172554]'
+                }`}
               >
-                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                  <path
-                    fill="#4285F4"
-                    d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92a5.06 5.06 0 0 1-2.2 3.32v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.1z"
-                  />
-                  <path
-                    fill="#34A853"
-                    d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-                  />
-                  <path
-                    fill="#FBBC05"
-                    d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
-                  />
-                  <path
-                    fill="#EA4335"
-                    d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
-                  />
-                </svg>
-                <span>{googleSubmitting ? 'Signing in…' : 'Sign in with Google'}</span>
+                <GraduationCap className="w-3.5 h-3.5 shrink-0" />
+                <span>Faculty Login</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!isFaculty}
+                onClick={() => switchPortal('admin')}
+                className={`py-2 px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                  !isFaculty
+                    ? 'bg-gradient-to-r from-[#5274F2] via-[#686AEF] to-[#8662EE] text-white shadow-sm'
+                    : 'text-[#64748B] hover:text-[#172554]'
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                <span>Admin Login</span>
               </button>
             </div>
+
+            {/* MODE 1: SIGN IN */}
+            {mode === 'login' && (
+              <>
+                <div className="mb-5">
+                  <h2 className="font-display text-xl font-bold text-[#172554]">
+                    {isFaculty ? 'Faculty Portal Sign In' : 'Sessional Committee – Admin'}
+                  </h2>
+                  <p className="text-xs text-[#64748B] mt-1 leading-relaxed">
+                    {isFaculty
+                      ? 'Sign in using your institutional Faculty ID and password.'
+                      : 'Sign in with your authorized Administrator email and password.'}
+                  </p>
+                </div>
+
+                <form onSubmit={handleLoginSubmit} className="space-y-4" noValidate>
+                  <div>
+                    <label
+                      htmlFor="login-identifier"
+                      className="block text-xs font-semibold text-[#172554] mb-1.5"
+                    >
+                      {isFaculty ? 'Faculty ID' : 'Administrator Email'}
+                    </label>
+                    <div className="relative">
+                      {isFaculty ? (
+                        <User
+                          className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <Mail
+                          className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <input
+                        id="login-identifier"
+                        type={isFaculty ? 'text' : 'email'}
+                        autoComplete={isFaculty ? 'username' : 'email'}
+                        value={identifier}
+                        onChange={(e) => {
+                          setIdentifier(e.target.value);
+                          setForceShowEmail(false);
+                          if (error || infoMessage) clearFeedback();
+                        }}
+                        placeholder={isFaculty ? 'Enter Faculty ID (e.g., SRMCP001)' : 'Enter Admin Email'}
+                        className="glass-input w-full rounded-xl pl-10 pr-4 py-2.5 text-sm"
+                        required
+                      />
+                    </div>
+                  </div>
+
+                  {/* Faculty Institutional Email: hidden automatically when Faculty ID is recognized locally on this browser */}
+                  {isFaculty && localRecognizedEmail && !forceShowEmail && (
+                    <div className="rounded-xl bg-white/60 border border-white/85 px-3 py-2 flex items-center justify-between gap-2 text-[11.5px]">
+                      <div className="flex items-center gap-2 text-[#172554] min-w-0">
+                        <MailCheck className="w-3.5 h-3.5 text-[#3975E8] shrink-0" />
+                        <span className="truncate">
+                          Verified browser hint:{' '}
+                          <span className="font-medium text-[#475569]">
+                            {maskEmailAddress(localRecognizedEmail)}
+                          </span>
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          forgetRememberedFacultyId(identifier);
+                          setInstitutionalEmail('');
+                          setForceShowEmail(true);
+                        }}
+                        className="text-[11px] font-semibold text-[#3975E8] hover:underline shrink-0 cursor-pointer"
+                      >
+                        Change
+                      </button>
+                    </div>
+                  )}
+
+                  {showFacultyEmailField && (
+                    <div>
+                      <label
+                        htmlFor="login-faculty-email"
+                        className="block text-xs font-semibold text-[#172554] mb-1.5"
+                      >
+                        Institutional Email
+                      </label>
+                      <div className="relative">
+                        <Mail
+                          className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                          aria-hidden="true"
+                        />
+                        <input
+                          id="login-faculty-email"
+                          type="email"
+                          autoComplete="email"
+                          value={institutionalEmail}
+                          onChange={(e) => {
+                            setInstitutionalEmail(e.target.value);
+                            if (error || infoMessage) clearFeedback();
+                          }}
+                          placeholder="name@srmist.edu.in"
+                          className="glass-input w-full rounded-xl pl-10 pr-4 py-2.5 text-sm"
+                          required
+                        />
+                      </div>
+                      <p className="text-[11px] text-[#64748B] mt-1 leading-snug">
+                        Required on first sign-in on this browser to authenticate securely against
+                        your Faculty Master record.
+                      </p>
+                    </div>
+                  )}
+
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label
+                        htmlFor="login-password"
+                        className="block text-xs font-semibold text-[#172554]"
+                      >
+                        Password
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => switchMode('forgot', true)}
+                        className="text-[11.5px] font-semibold text-[#3975E8] hover:underline cursor-pointer"
+                      >
+                        Forgot password?
+                      </button>
+                    </div>
+                    <div className="relative">
+                      <Lock
+                        className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                        aria-hidden="true"
+                      />
+                      <input
+                        id="login-password"
+                        type={showPassword ? 'text' : 'password'}
+                        autoComplete="current-password"
+                        value={password}
+                        onChange={(e) => {
+                          setPassword(e.target.value);
+                          if (error) setError(null);
+                        }}
+                        placeholder="Enter password"
+                        className="glass-input w-full rounded-xl pl-10 pr-11 py-2.5 text-sm"
+                        required
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-[#64748B] hover:text-[#172554] hover:bg-white/60 transition-colors cursor-pointer"
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  {isFaculty && (
+                    <label className="flex items-center gap-2 text-xs text-[#475569] cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={rememberDevice}
+                        onChange={(e) => setRememberDevice(e.target.checked)}
+                        className="w-3.5 h-3.5 rounded accent-[#3975E8]"
+                      />
+                      <span>Remember my Faculty ID on this browser</span>
+                    </label>
+                  )}
+
+                  {error && (
+                    <div
+                      role="alert"
+                      className="rounded-xl bg-red-50/90 border border-red-200/90 px-3.5 py-2.5 text-xs text-red-700 space-y-2"
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                        <span>{error}</span>
+                      </div>
+                      {unverifiedEmailForResend && (
+                        <button
+                          type="button"
+                          onClick={handleResendVerification}
+                          disabled={resendingVerification}
+                          className="ml-6 inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-[#3975E8] hover:underline cursor-pointer"
+                        >
+                          <RefreshCw
+                            className={`w-3.5 h-3.5 ${resendingVerification ? 'animate-spin' : ''}`}
+                          />
+                          <span>
+                            {resendingVerification
+                              ? 'Sending verification email…'
+                              : 'Resend Verification Email'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {infoMessage && (
+                    <div
+                      role="status"
+                      className="flex items-start gap-2.5 rounded-xl bg-emerald-50/90 border border-emerald-200/90 px-3.5 py-2.5 text-xs text-emerald-800"
+                    >
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                      <span>{infoMessage}</span>
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="glass-btn-primary w-full rounded-xl py-2.5 px-5 text-sm font-semibold flex items-center justify-center gap-2 mt-1 cursor-pointer"
+                  >
+                    <span>
+                      {submitting
+                        ? 'Signing in…'
+                        : isFaculty
+                        ? 'Sign in to Faculty Portal'
+                        : 'Sign in to Admin Portal'}
+                    </span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                </form>
+
+                {/* Faculty Self-Registration Entry Point (Faculty Portal only) */}
+                {isFaculty && (
+                  <div className="mt-5 pt-4 border-t border-white/80 space-y-2.5">
+                    <p className="text-[11.5px] text-center text-[#64748B]">
+                      First time using SRMCOP ExamSuite?
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => switchMode('register', false)}
+                      className="glass-btn w-full rounded-xl py-2.5 px-4 text-xs font-semibold text-[#172554] hover:text-[#3975E8] flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <UserPlus className="w-4 h-4 text-[#5274F2]" />
+                      <span>Create Account</span>
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+
+            {/* MODE 2: FACULTY SELF-REGISTRATION (STRICTLY 4 MANDATORY FIELDS) */}
+            {mode === 'register' && isFaculty && (
+              <>
+                <div className="mb-5">
+                  <div className="flex items-center gap-2 mb-1">
+                    <UserPlus className="w-4.5 h-4.5 text-[#5274F2]" />
+                    <h2 className="font-display text-xl font-bold text-[#172554]">
+                      Create Faculty Account
+                    </h2>
+                  </div>
+                  <p className="text-xs text-[#64748B] leading-relaxed">
+                    Enter your institutional Faculty ID and email registered in Faculty Master.
+                    Your profile details are linked automatically after email verification.
+                  </p>
+                </div>
+
+                <form onSubmit={handleRegisterSubmit} className="space-y-3.5" noValidate>
+                  <div>
+                    <label
+                      htmlFor="reg-faculty-id"
+                      className="block text-xs font-semibold text-[#172554] mb-1.5"
+                    >
+                      Faculty ID
+                    </label>
+                    <div className="relative">
+                      <User
+                        className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                        aria-hidden="true"
+                      />
+                      <input
+                        id="reg-faculty-id"
+                        type="text"
+                        autoComplete="username"
+                        value={identifier}
+                        onChange={(e) => {
+                          setIdentifier(e.target.value);
+                          if (error) setError(null);
+                        }}
+                        placeholder="Enter institutional Faculty ID"
+                        className="glass-input w-full rounded-xl pl-10 pr-4 py-2.5 text-sm"
+                        required
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="reg-email"
+                      className="block text-xs font-semibold text-[#172554] mb-1.5"
+                    >
+                      Institutional Email
+                    </label>
+                    <div className="relative">
+                      <Mail
+                        className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                        aria-hidden="true"
+                      />
+                      <input
+                        id="reg-email"
+                        type="email"
+                        autoComplete="email"
+                        value={institutionalEmail}
+                        onChange={(e) => {
+                          setInstitutionalEmail(e.target.value);
+                          if (error) setError(null);
+                        }}
+                        placeholder="name@srmist.edu.in"
+                        className="glass-input w-full rounded-xl pl-10 pr-4 py-2.5 text-sm"
+                        required
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="reg-password"
+                      className="block text-xs font-semibold text-[#172554] mb-1.5"
+                    >
+                      Password
+                    </label>
+                    <div className="relative">
+                      <Lock
+                        className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                        aria-hidden="true"
+                      />
+                      <input
+                        id="reg-password"
+                        type={showPassword ? 'text' : 'password'}
+                        autoComplete="new-password"
+                        value={password}
+                        onChange={(e) => {
+                          setPassword(e.target.value);
+                          if (error) setError(null);
+                        }}
+                        placeholder="Create a strong password"
+                        className="glass-input w-full rounded-xl pl-10 pr-11 py-2.5 text-sm"
+                        required
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-[#64748B] hover:text-[#172554] hover:bg-white/60 transition-colors cursor-pointer"
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="reg-confirm-password"
+                      className="block text-xs font-semibold text-[#172554] mb-1.5"
+                    >
+                      Confirm Password
+                    </label>
+                    <div className="relative">
+                      <Lock
+                        className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                        aria-hidden="true"
+                      />
+                      <input
+                        id="reg-confirm-password"
+                        type={showConfirmPassword ? 'text' : 'password'}
+                        autoComplete="new-password"
+                        value={confirmPassword}
+                        onChange={(e) => {
+                          setConfirmPassword(e.target.value);
+                          if (error) setError(null);
+                        }}
+                        placeholder="Re-enter password"
+                        className="glass-input w-full rounded-xl pl-10 pr-11 py-2.5 text-sm"
+                        required
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowConfirmPassword((prev) => !prev)}
+                        aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-[#64748B] hover:text-[#172554] hover:bg-white/60 transition-colors cursor-pointer"
+                      >
+                        {showConfirmPassword ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Compact live password rules feedback */}
+                  <div className="rounded-xl bg-white/55 border border-white/80 px-3 py-2.5 space-y-1 text-[11px]">
+                    <div
+                      className={`flex items-center gap-1.5 ${
+                        passwordRules.minLength ? 'text-emerald-700 font-medium' : 'text-[#64748B]'
+                      }`}
+                    >
+                      <Check className="w-3 h-3 shrink-0" />
+                      <span>At least 8 characters</span>
+                    </div>
+                    <div
+                      className={`flex items-center gap-1.5 ${
+                        passwordRules.lettersAndNumbers
+                          ? 'text-emerald-700 font-medium'
+                          : 'text-[#64748B]'
+                      }`}
+                    >
+                      <Check className="w-3 h-3 shrink-0" />
+                      <span>Includes both letters and numbers</span>
+                    </div>
+                    <div
+                      className={`flex items-center gap-1.5 ${
+                        passwordRules.matchesConfirm
+                          ? 'text-emerald-700 font-medium'
+                          : 'text-[#64748B]'
+                      }`}
+                    >
+                      <Check className="w-3 h-3 shrink-0" />
+                      <span>Password and Confirm Password match</span>
+                    </div>
+                  </div>
+
+                  {error && (
+                    <div
+                      role="alert"
+                      className="flex items-start gap-2.5 rounded-xl bg-red-50/90 border border-red-200/90 px-3.5 py-2.5 text-xs text-red-700"
+                    >
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                      <span>{error}</span>
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="glass-btn-primary w-full rounded-xl py-2.5 px-5 text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <span>
+                      {submitting ? 'Creating Account…' : 'Create Account & Verify Email'}
+                    </span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => switchMode('login', false)}
+                    className="glass-btn w-full rounded-xl py-2 px-4 text-xs font-semibold text-[#172554] flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <span>Back to Sign In</span>
+                  </button>
+                </form>
+              </>
+            )}
+
+            {/* MODE 3: EMAIL VERIFICATION SENT CONFIRMATION */}
+            {mode === 'verify-sent' && registeredSummary && (
+              <div className="space-y-4">
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-xl icon-glass-blue flex items-center justify-center shrink-0">
+                    <MailCheck className="w-5 h-5 text-[#3975E8]" />
+                  </div>
+                  <div>
+                    <h2 className="font-display text-lg font-bold text-[#172554]">
+                      Verify Your Institutional Email
+                    </h2>
+                    <p className="text-xs text-[#64748B] mt-0.5">
+                      Faculty ID: <strong className="text-[#172554]">{registeredSummary.facultyId}</strong>
+                      {' · '}
+                      <span className="font-medium">{registeredSummary.maskedEmail}</span>
+                    </p>
+                  </div>
+                </div>
+
+                <div className="rounded-2xl bg-emerald-50/85 border border-emerald-200/90 p-3.5 text-xs text-emerald-900 leading-relaxed flex items-start gap-2.5">
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                  <span>{registeredSummary.message}</span>
+                </div>
+
+                <ol className="rounded-2xl bg-white/60 border border-white/85 p-4 space-y-2 text-xs text-[#475569] list-decimal pl-7">
+                  <li>Open your institutional email inbox and locate the verification message.</li>
+                  <li>Click the verification link to confirm ownership of your institutional email.</li>
+                  <li>
+                    Return to the Sign In screen and log in with your Faculty ID and password to
+                    activate your linked Faculty Master profile.
+                  </li>
+                </ol>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIdentifier(registeredSummary.facultyId);
+                    setMode('login');
+                    setForceShowEmail(false);
+                    clearFeedback();
+                  }}
+                  className="glass-btn-primary w-full rounded-xl py-2.5 px-5 text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <span>Continue to Sign In</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
+            {/* MODE 4: FORGOT PASSWORD (NON-ENUMERATING) */}
+            {mode === 'forgot' && (
+              <>
+                <div className="mb-5">
+                  <div className="flex items-center gap-2 mb-1.5">
+                    <KeyRound className="w-4.5 h-4.5 text-[#3975E8]" />
+                    <h2 className="font-display text-xl font-bold text-[#172554]">
+                      Reset Password
+                    </h2>
+                  </div>
+                  <p className="text-xs text-[#64748B] leading-relaxed">
+                    {isFaculty
+                      ? 'Enter your Faculty ID and institutional email below. If an active account matches, a password reset link will be sent.'
+                      : 'Enter your authorized Administrator email address to receive a password reset link.'}
+                  </p>
+                </div>
+
+                <form onSubmit={handleForgotSubmit} className="space-y-4" noValidate>
+                  <div>
+                    <label
+                      htmlFor="reset-identifier"
+                      className="block text-xs font-semibold text-[#172554] mb-1.5"
+                    >
+                      {isFaculty ? 'Faculty ID' : 'Administrator Email'}
+                    </label>
+                    <div className="relative">
+                      {isFaculty ? (
+                        <User
+                          className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <Mail
+                          className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <input
+                        id="reset-identifier"
+                        type={isFaculty ? 'text' : 'email'}
+                        autoComplete={isFaculty ? 'username' : 'email'}
+                        value={identifier}
+                        onChange={(e) => {
+                          setIdentifier(e.target.value);
+                          setForceShowEmail(false);
+                          if (error || infoMessage) clearFeedback();
+                        }}
+                        placeholder={isFaculty ? 'Enter Faculty ID' : 'Enter Admin Email'}
+                        className="glass-input w-full rounded-xl pl-10 pr-4 py-2.5 text-sm"
+                        required
+                      />
+                    </div>
+                  </div>
+
+                  {isFaculty && localRecognizedEmail && !forceShowEmail && (
+                    <div className="rounded-xl bg-white/60 border border-white/85 px-3 py-2 flex items-center justify-between gap-2 text-[11.5px]">
+                      <span className="text-[#475569]">
+                        Reset will be requested for this browser&apos;s linked Faculty ID record.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setForceShowEmail(true)}
+                        className="text-[11px] font-semibold text-[#3975E8] hover:underline shrink-0 cursor-pointer"
+                      >
+                        Enter email
+                      </button>
+                    </div>
+                  )}
+
+                  {showFacultyEmailField && (
+                    <div>
+                      <label
+                        htmlFor="reset-email"
+                        className="block text-xs font-semibold text-[#172554] mb-1.5"
+                      >
+                        Institutional Email
+                      </label>
+                      <div className="relative">
+                        <Mail
+                          className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                          aria-hidden="true"
+                        />
+                        <input
+                          id="reset-email"
+                          type="email"
+                          autoComplete="email"
+                          value={institutionalEmail}
+                          onChange={(e) => {
+                            setInstitutionalEmail(e.target.value);
+                            if (error || infoMessage) clearFeedback();
+                          }}
+                          placeholder="name@srmist.edu.in"
+                          className="glass-input w-full rounded-xl pl-10 pr-4 py-2.5 text-sm"
+                          required
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {error && (
+                    <div
+                      role="alert"
+                      className="flex items-start gap-2.5 rounded-xl bg-red-50/90 border border-red-200/90 px-3.5 py-2.5 text-xs text-red-700"
+                    >
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                      <span>{error}</span>
+                    </div>
+                  )}
+
+                  {infoMessage && (
+                    <div
+                      role="status"
+                      className="flex items-start gap-2.5 rounded-xl bg-emerald-50/90 border border-emerald-200/90 px-3.5 py-2.5 text-xs text-emerald-800"
+                    >
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                      <span>{infoMessage}</span>
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={submitting}
+                    className="glass-btn-primary w-full rounded-xl py-2.5 px-5 text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <span>{submitting ? 'Sending Reset Link…' : 'Send Password Reset Link'}</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => switchMode('login', true)}
+                    className="glass-btn w-full rounded-xl py-2 px-4 text-xs font-semibold text-[#172554] flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    <span>Back to Sign In</span>
+                  </button>
+                </form>
+              </>
+            )}
           </div>
         </section>
       </main>

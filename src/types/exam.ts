@@ -14,6 +14,8 @@ export interface AuthUser {
   email?: string;
   photoURL?: string;
   authProvider?: 'firebase' | 'pilot';
+  /** True when Firebase Auth has confirmed email ownership */
+  emailVerified?: boolean;
 }
 
 export type AssessmentLevel = 'L1' | 'L2' | 'L3';
@@ -283,13 +285,31 @@ export interface Subject {
   updatedAt: string;
 }
 
+export type FacultyAccountStatus =
+  | 'not_registered'
+  | 'pending_verification'
+  | 'active'
+  | 'requires_review'
+  | 'suspended';
+
 export interface FacultyProfile {
   id: string;
   facultyCode: string; // Institutional employee / faculty ID (e.g., FAC-102)
   fullName: string;
   email: string; // Institutional email
   username: string; // Stable login username
-  authUid?: string | null; // Optional linked Firebase Auth UID
+  authUid?: string | null; // Linked Firebase Auth UID (set only after verified email self-linking)
+  accountStatus?: FacultyAccountStatus | null; // Governance lifecycle enforced by Firestore rules
+  accountLinkedAt?: string | null; // ISO timestamp when verified UID linked to this Faculty Master profile
+  emailVerifiedAt?: string | null; // ISO timestamp when Firebase email verification was confirmed
+  reviewNote?: string | null; // Optional Admin note for conflict review or access suspension
+  suspendedAt?: string | null; // ISO timestamp when Admin suspended portal access
+  suspendedBy?: string | null; // Admin display name/email who suspended access
+  /** Optional legacy metadata preserved strictly for backward read compatibility */
+  mustChangePassword?: boolean | null;
+  accountProvisionedAt?: string | null;
+  accountProvisionedBy?: string | null;
+  passwordChangedAt?: string | null;
   department: string;
   designation: string;
   active: boolean;
@@ -297,6 +317,29 @@ export interface FacultyProfile {
   createdAt: string;
   updatedBy: string;
   updatedAt: string;
+}
+
+export type FacultyAccountAuditAction =
+  | 'self_registration_linked'
+  | 'registration_conflict'
+  | 'marked_for_review'
+  | 'review_cleared'
+  | 'access_suspended'
+  | 'access_restored';
+
+export interface FacultyAccountAuditEvent {
+  id: string;
+  action: FacultyAccountAuditAction;
+  facultyProfileId: string;
+  facultyCode: string;
+  facultyEmail: string;
+  actorUid: string;
+  actorEmail: string;
+  actorName: string;
+  actorRole: UserRole;
+  linkedUid?: string | null;
+  reason?: string | null;
+  createdAt: string;
 }
 
 export type AllocationLifecycleStatus = 'not_started' | 'draft' | 'published';

@@ -44,6 +44,23 @@ service cloud.firestore {
       return role == 'faculty' || role == 'admin';
     }
 
+    function isValidFacultyAccountStatus(s) {
+      return s == 'not_registered'
+        || s == 'pending_verification'
+        || s == 'active'
+        || s == 'requires_review'
+        || s == 'suspended';
+    }
+
+    function isValidFacultyAccountAuditAction(a) {
+      return a == 'self_registration_linked'
+        || a == 'registration_conflict'
+        || a == 'marked_for_review'
+        || a == 'review_cleared'
+        || a == 'access_suspended'
+        || a == 'access_restored';
+    }
+
     function isValidAssessmentLevel(level) {
       return level == 'L1' || level == 'L2' || level == 'L3';
     }
@@ -70,10 +87,11 @@ service cloud.firestore {
     // =========================================================================
 
     function isValidAdminRecord(data, adminUid) {
-      return data.keys().hasOnly(['uid', 'email', 'displayName', 'grantedAt'])
+      return data.keys().hasOnly(['uid', 'email', 'adminId', 'displayName', 'grantedAt'])
         && data.keys().hasAll(['uid', 'email', 'grantedAt'])
         && data.uid == adminUid
         && isNonEmptyString(data.email, 254)
+        && isOptionalString(data, 'adminId', 40)
         && isOptionalString(data, 'displayName', 160)
         && isNonEmptyString(data.grantedAt, 64);
     }
@@ -95,8 +113,8 @@ service cloud.firestore {
     }
 
     // Prevents a faculty user from spoofing another faculty member's Faculty ID on /users/{uid}.
-    // A facultyCode claim is accepted only if an active Admin-managed /facultyProfiles record
-    // binds that exact facultyCode to request.auth.uid or verified request.auth.token.email.
+    // Requires an active, non-suspended, non-review-flagged /facultyProfiles record whose authUid
+    // is already securely linked to request.auth.uid (and verified institutional email matches).
     function isVerifiedFacultyIdentityClaim(data) {
       return (
         (!('facultyCode' in data) || data.facultyCode == null)
@@ -109,14 +127,31 @@ service cloud.firestore {
         && exists(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId))
         && get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data.active == true
         && get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data.facultyCode == data.facultyCode
+        && get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data.authUid == request.auth.uid
         && (
-          get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data.authUid == request.auth.uid
-          || (
-            isVerifiedEmail()
-            && get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data.email == request.auth.token.email
-          )
+          !('accountStatus' in get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data)
+          || get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data.accountStatus == null
+          || get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data.accountStatus == 'active'
         )
       );
+    }
+
+    // Enforces server-side authorization for Faculty Portal academic collections.
+    // Blocks unlinked self-registered accounts, inactive profiles, review-flagged profiles,
+    // and Admin-suspended accounts immediately at the Firestore Rules layer.
+    function isAuthorizedActiveFaculty() {
+      return isVerifiedEmail()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && 'facultyProfileId' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.facultyProfileId is string
+        && exists(/databases/$(database)/documents/facultyProfiles/$(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.facultyProfileId))
+        && get(/databases/$(database)/documents/facultyProfiles/$(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.facultyProfileId)).data.active == true
+        && get(/databases/$(database)/documents/facultyProfiles/$(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.facultyProfileId)).data.authUid == request.auth.uid
+        && (
+          !('accountStatus' in get(/databases/$(database)/documents/facultyProfiles/$(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.facultyProfileId)).data)
+          || get(/databases/$(database)/documents/facultyProfiles/$(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.facultyProfileId)).data.accountStatus == null
+          || get(/databases/$(database)/documents/facultyProfiles/$(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.facultyProfileId)).data.accountStatus == 'active'
+        );
     }
 
     function currentUserFacultyCode() {
@@ -129,8 +164,11 @@ service cloud.firestore {
     function isValidFacultyProfile(data, facultyId) {
       return data.keys().hasOnly([
           'id', 'facultyCode', 'fullName', 'email', 'username', 'authUid',
-          'department', 'designation', 'active', 'createdBy', 'createdAt',
-          'updatedBy', 'updatedAt'
+          'accountStatus', 'accountLinkedAt', 'emailVerifiedAt', 'reviewNote',
+          'suspendedAt', 'suspendedBy',
+          'mustChangePassword', 'accountProvisionedAt', 'accountProvisionedBy',
+          'passwordChangedAt', 'department', 'designation', 'active',
+          'createdBy', 'createdAt', 'updatedBy', 'updatedAt'
         ])
         && data.keys().hasAll([
           'id', 'facultyCode', 'fullName', 'email', 'username',
@@ -142,6 +180,16 @@ service cloud.firestore {
         && isNonEmptyString(data.email, 254)
         && isNonEmptyString(data.username, 120)
         && isOptionalString(data, 'authUid', 128)
+        && (!('accountStatus' in data) || data.accountStatus == null || isValidFacultyAccountStatus(data.accountStatus))
+        && isOptionalString(data, 'accountLinkedAt', 64)
+        && isOptionalString(data, 'emailVerifiedAt', 64)
+        && isOptionalString(data, 'reviewNote', 1000)
+        && isOptionalString(data, 'suspendedAt', 64)
+        && isOptionalString(data, 'suspendedBy', 160)
+        && (!('mustChangePassword' in data) || data.mustChangePassword == null || data.mustChangePassword is bool)
+        && isOptionalString(data, 'accountProvisionedAt', 64)
+        && isOptionalString(data, 'accountProvisionedBy', 160)
+        && isOptionalString(data, 'passwordChangedAt', 64)
         && isOptionalString(data, 'department', 160)
         && isOptionalString(data, 'designation', 120)
         && data.active is bool
@@ -149,6 +197,30 @@ service cloud.firestore {
         && isNonEmptyString(data.createdAt, 64)
         && isOptionalString(data, 'updatedBy', 160)
         && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidFacultyAccountAudit(data, auditId) {
+      return data.keys().hasOnly([
+          'id', 'action', 'facultyProfileId', 'facultyCode', 'facultyEmail',
+          'actorUid', 'actorEmail', 'actorName', 'actorRole',
+          'linkedUid', 'reason', 'createdAt'
+        ])
+        && data.keys().hasAll([
+          'id', 'action', 'facultyProfileId', 'facultyCode', 'facultyEmail',
+          'actorUid', 'actorEmail', 'actorName', 'actorRole', 'createdAt'
+        ])
+        && data.id == auditId
+        && isValidFacultyAccountAuditAction(data.action)
+        && isNonEmptyString(data.facultyProfileId, 128)
+        && isNonEmptyString(data.facultyCode, 40)
+        && isNonEmptyString(data.facultyEmail, 254)
+        && isNonEmptyString(data.actorUid, 128)
+        && isNonEmptyString(data.actorEmail, 254)
+        && isNonEmptyString(data.actorName, 160)
+        && isValidRole(data.actorRole)
+        && isOptionalString(data, 'linkedUid', 128)
+        && isOptionalString(data, 'reason', 1000)
+        && isNonEmptyString(data.createdAt, 64);
     }
 
     function isValidCurriculumBatch(data, batchId) {
@@ -288,7 +360,6 @@ service cloud.firestore {
         && isOptionalString(data, 'publishedBy', 160)
         && isOptionalString(data, 'publishedAt', 64)
         && (
-          // Published allocations MUST bind a real subjectId, non-empty facultyUsername, and published status
           (
             data.approved == true
             && (!('allocationStatus' in data) || data.allocationStatus == null || data.allocationStatus == 'published')
@@ -296,7 +367,6 @@ service cloud.firestore {
             && 'facultyUsername' in data && isNonEmptyString(data.facultyUsername, 120)
           )
           || (
-            // Unpublished / imported / draft / not_allocated / revoked allocations MUST NOT be approved
             data.approved == false
             && 'subjectCode' in data && isNonEmptyString(data.subjectCode, 40)
             && (!('allocationStatus' in data) || data.allocationStatus != 'published')
@@ -756,40 +826,83 @@ service cloud.firestore {
     }
 
     match /facultyProfiles/{facultyId} {
-      allow get, list: if isAdmin() || (
+      // Strictly private: never readable by unauthenticated users or unrelated faculty.
+      allow get: if isAdmin() || (
         isVerifiedEmail()
-        && (resource.data.authUid == request.auth.uid || resource.data.email == request.auth.token.email)
+        && isValidId(facultyId)
+        && (
+          resource.data.authUid == request.auth.uid
+          || resource.data.email.lower() == request.auth.token.email.lower()
+        )
       );
-      allow create, update: if isAdmin() && isValidId(facultyId) && isValidFacultyProfile(request.resource.data, facultyId);
+      allow list: if isAdmin() || (
+        isVerifiedEmail()
+        && (
+          resource.data.authUid == request.auth.uid
+          || resource.data.email == request.auth.token.email
+        )
+      );
+      allow create: if isAdmin() && isValidId(facultyId) && isValidFacultyProfile(request.resource.data, facultyId);
+      allow update: if isValidId(facultyId)
+        && isValidFacultyProfile(request.resource.data, facultyId)
+        && (
+          isAdmin()
+          || (
+            // Action: Verified Faculty Self-Registration One-Time UID Linking
+            // Enforced server-side by Firestore rules: verified email must match existing profile,
+            // profile must be active and not suspended/flagged for review, must not already be linked,
+            // and only the authenticated caller's own UID + linking metadata may be written.
+            isVerifiedEmail()
+            && resource.data.active == true
+            && (
+              !('accountStatus' in resource.data)
+              || resource.data.accountStatus == null
+              || resource.data.accountStatus == 'not_registered'
+              || resource.data.accountStatus == 'pending_verification'
+            )
+            && (!('authUid' in resource.data) || resource.data.authUid == null || resource.data.authUid == '')
+            && resource.data.email.lower() == request.auth.token.email.lower()
+            && request.resource.data.authUid == request.auth.uid
+            && request.resource.data.accountStatus == 'active'
+            && request.resource.data.id == resource.data.id
+            && request.resource.data.facultyCode == resource.data.facultyCode
+            && request.resource.data.fullName == resource.data.fullName
+            && request.resource.data.email == resource.data.email
+            && request.resource.data.username == resource.data.username
+            && request.resource.data.active == resource.data.active
+            && request.resource.data.createdAt == resource.data.createdAt
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'authUid', 'accountStatus', 'accountLinkedAt', 'emailVerifiedAt', 'updatedAt', 'updatedBy'
+            ])
+          )
+        );
       allow delete: if isAdmin();
     }
 
     match /curriculumBatches/{batchId} {
-      allow get, list: if isVerifiedEmail();
+      allow get, list: if isAdmin() || isAuthorizedActiveFaculty();
       allow create, update: if isAdmin() && isValidId(batchId) && isValidCurriculumBatch(request.resource.data, batchId);
       allow delete: if isAdmin();
     }
 
     match /subjects/{subjectId} {
-      allow get, list: if isVerifiedEmail();
+      allow get, list: if isAdmin() || isAuthorizedActiveFaculty();
       allow create, update: if isAdmin() && isValidId(subjectId) && isValidSubject(request.resource.data, subjectId);
       allow delete: if isAdmin();
     }
 
     match /allocations/{allocationId} {
-      allow get, list: if isVerifiedEmail() && (
-        isAdmin()
-        || (
-          resource.data.approved == true
-          && (!('allocationStatus' in resource.data) || resource.data.allocationStatus == 'published')
-          && (
-            resource.data.facultyUid == request.auth.uid
-            || resource.data.facultyEmail == request.auth.token.email
-            || (
-              currentUserFacultyCode() != null
-              && 'facultyCode' in resource.data
-              && resource.data.facultyCode == currentUserFacultyCode()
-            )
+      allow get, list: if isAdmin() || (
+        isAuthorizedActiveFaculty()
+        && resource.data.approved == true
+        && (!('allocationStatus' in resource.data) || resource.data.allocationStatus == 'published')
+        && (
+          resource.data.facultyUid == request.auth.uid
+          || resource.data.facultyEmail == request.auth.token.email
+          || (
+            currentUserFacultyCode() != null
+            && 'facultyCode' in resource.data
+            && resource.data.facultyCode == currentUserFacultyCode()
           )
         )
       );
@@ -816,8 +929,8 @@ service cloud.firestore {
     }
 
     match /questions/{questionId} {
-      allow get, list: if isVerifiedEmail();
-      allow create: if isVerifiedEmail()
+      allow get, list: if isAdmin() || isAuthorizedActiveFaculty();
+      allow create: if (isAdmin() || isAuthorizedActiveFaculty())
         && isValidId(questionId)
         && isValidQuestion(request.resource.data, questionId)
         && request.resource.data.createdByUid == request.auth.uid
@@ -833,7 +946,7 @@ service cloud.firestore {
             )
           )
         );
-      allow update: if isVerifiedEmail()
+      allow update: if (isAdmin() || isAuthorizedActiveFaculty())
         && isValidId(questionId)
         && isValidQuestion(request.resource.data, questionId)
         && isAuthorizedFacultyDecisionWrite(request.resource.data)
@@ -850,19 +963,19 @@ service cloud.firestore {
         );
       allow delete: if isAdmin()
         || (
-          isVerifiedEmail()
+          isAuthorizedActiveFaculty()
           && resource.data.createdByUid == request.auth.uid
           && resource.data.usedInSubmissionIds.size() == 0
         );
     }
 
     match /importJobs/{jobId} {
-      allow get, list: if isVerifiedEmail() && (isAdmin() || resource.data.ownerUid == request.auth.uid);
-      allow create: if isVerifiedEmail()
+      allow get, list: if isAdmin() || (isAuthorizedActiveFaculty() && resource.data.ownerUid == request.auth.uid);
+      allow create: if (isAdmin() || isAuthorizedActiveFaculty())
         && isValidId(jobId)
         && isValidImportJob(request.resource.data, jobId)
         && request.resource.data.ownerUid == request.auth.uid;
-      allow update: if isVerifiedEmail()
+      allow update: if (isAdmin() || isAuthorizedActiveFaculty())
         && isValidId(jobId)
         && isValidImportJob(request.resource.data, jobId)
         && request.resource.data.ownerUid == resource.data.ownerUid
@@ -872,14 +985,14 @@ service cloud.firestore {
     }
 
     match /drafts/{draftId} {
-      allow get, list: if isVerifiedEmail() && (isAdmin() || resource.data.ownerUid == request.auth.uid);
-      allow create: if isVerifiedEmail()
+      allow get, list: if isAdmin() || (isAuthorizedActiveFaculty() && resource.data.ownerUid == request.auth.uid);
+      allow create: if (isAdmin() || isAuthorizedActiveFaculty())
         && isValidId(draftId)
         && isValidDraft(request.resource.data, draftId)
         && request.resource.data.ownerUid == request.auth.uid
         && request.resource.data.status == 'draft'
         && request.resource.data.revision == 1;
-      allow update: if isVerifiedEmail()
+      allow update: if (isAdmin() || isAuthorizedActiveFaculty())
         && isValidId(draftId)
         && isValidDraft(request.resource.data, draftId)
         && request.resource.data.ownerUid == resource.data.ownerUid
@@ -900,12 +1013,12 @@ service cloud.firestore {
             && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['reopenedBy', 'reopenedAt', 'reopenNote'])
           )
         );
-      allow delete: if isAdmin() || (isVerifiedEmail() && resource.data.ownerUid == request.auth.uid && resource.data.status != 'submitted');
+      allow delete: if isAdmin() || (isAuthorizedActiveFaculty() && resource.data.ownerUid == request.auth.uid && resource.data.status != 'submitted');
     }
 
     match /submissions/{submissionId} {
-      allow get, list: if isVerifiedEmail() && (isAdmin() || resource.data.ownerUid == request.auth.uid);
-      allow create: if isVerifiedEmail()
+      allow get, list: if isAdmin() || (isAuthorizedActiveFaculty() && resource.data.ownerUid == request.auth.uid);
+      allow create: if (isAdmin() || isAuthorizedActiveFaculty())
         && isValidId(submissionId)
         && isValidSubmission(request.resource.data, submissionId)
         && request.resource.data.ownerUid == request.auth.uid
@@ -935,9 +1048,42 @@ service cloud.firestore {
     }
 
     match /settings/{settingId} {
-      allow get, list: if isVerifiedEmail();
+      allow get, list: if isAdmin() || isAuthorizedActiveFaculty();
       allow create, update: if isAdmin() && isValidSettings(request.resource.data, settingId);
       allow delete: if false;
+    }
+
+    match /accountProvisioningAudit/{auditId} {
+      allow get: if isAdmin() && isValidId(auditId);
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /facultyAccountAudit/{auditId} {
+      allow get: if isAdmin() && isValidId(auditId);
+      allow list: if isAdmin();
+      allow create: if isValidId(auditId)
+        && isValidFacultyAccountAudit(request.resource.data, auditId)
+        && (
+          (
+            isAdmin()
+            && request.resource.data.actorUid == request.auth.uid
+            && request.resource.data.actorRole == 'admin'
+          )
+          || (
+            isVerifiedEmail()
+            && request.resource.data.actorUid == request.auth.uid
+            && request.resource.data.actorRole == 'faculty'
+            && request.resource.data.actorEmail.lower() == request.auth.token.email.lower()
+            && (
+              request.resource.data.action == 'self_registration_linked'
+              || request.resource.data.action == 'registration_conflict'
+            )
+            && exists(/databases/$(database)/documents/facultyProfiles/$(request.resource.data.facultyProfileId))
+            && get(/databases/$(database)/documents/facultyProfiles/$(request.resource.data.facultyProfileId)).data.email.lower() == request.auth.token.email.lower()
+          )
+        );
+      allow update, delete: if false;
     }
 
     // Strict default-deny catch-all

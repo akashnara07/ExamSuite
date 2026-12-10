@@ -1,5 +1,5 @@
 import { getApp, getApps, initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import { getAuth } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -8,10 +8,18 @@ export const BOOTSTRAPPED_ADMIN_EMAIL = 'one.narayanan@gmail.com';
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
 export const auth = getAuth(app);
-export const googleProvider = new GoogleAuthProvider();
-googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+
+if (typeof window !== 'undefined') {
+  console.info('[ExamSuite Auth]', {
+    stage: 'firebase_init',
+    outcome: firebaseConfig.firestoreDatabaseId ? 'ok' : 'missing_named_database_id',
+    projectId: firebaseConfig.projectId,
+    authDomain: firebaseConfig.authDomain,
+    firestoreDatabaseId: firebaseConfig.firestoreDatabaseId || '(missing)',
+  });
+}
 
 export enum OperationType {
   CREATE = 'create',

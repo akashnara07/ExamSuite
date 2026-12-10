@@ -8,6 +8,7 @@ import { AdminDashboard } from './components/AdminDashboard';
 import { AdminDataImportView } from './components/AdminDataImportView';
 import { AdminExamPatternView } from './components/AdminExamPatternView';
 import { AdminFacultyAllocationView } from './components/AdminFacultyAllocationView';
+import { AdminFacultyAccountStatusView } from './components/AdminFacultyAccountStatusView';
 import { AdminFacultyMasterView } from './components/AdminFacultyMasterView';
 import { AdminSubjectsView } from './components/AdminSubjectsView';
 import { FacultyDashboard } from './components/FacultyDashboard';
@@ -94,6 +95,7 @@ const ADMIN_ROUTES: readonly AdminRoute[] = [
   'curriculum',
   'subjects',
   'faculty-master',
+  'faculty-accounts',
   'faculty-allocation',
   'data-import',
   'exam-pattern',
@@ -245,7 +247,7 @@ export function App() {
     void testFirestoreConnection();
   }, [loadAllData]);
 
-  // Restore Firebase Google sessions automatically across reloads
+  // Restore active Firebase Authentication sessions automatically across reloads
   useEffect(() => {
     const unsubscribe = subscribeFirebaseAuth((fbResolvedUser) => {
       if (fbResolvedUser) {
@@ -257,7 +259,7 @@ export function App() {
     return () => unsubscribe();
   }, []);
 
-  // Cloud pull + queued offline mutation sync whenever a Firebase-authenticated user signs in or reconnects
+  // Cloud pull + queued offline mutation sync whenever a verified Firebase-authenticated user signs in or reconnects.
   useEffect(() => {
     if (!user || user.authProvider !== 'firebase') return;
 
@@ -1115,6 +1117,11 @@ export function App() {
       subtitle:
         'Manage institutional faculty profiles, CSV rosters, login identities, and active eligibility',
     },
+    'faculty-accounts': {
+      title: 'Faculty Account Status',
+      subtitle:
+        'Monitor self-registered faculty accounts, review conflicts, manage access suspension, and inspect audit history',
+    },
     'faculty-allocation': {
       title: 'Faculty Allocation',
       subtitle:
@@ -1377,6 +1384,23 @@ export function App() {
               onImportFacultyProfiles={handleImportFacultyProfiles}
               onSyncRegisteredFaculty={handleSyncRegisteredFaculty}
               onOpenFacultyAllocation={() => handleNavigate('faculty-allocation')}
+              onOpenAccountProvisioning={() => handleNavigate('faculty-accounts')}
+            />
+          )}
+
+          {safeRoute === 'faculty-accounts' && (
+            <AdminFacultyAccountStatusView
+              user={user}
+              facultyProfiles={facultyProfiles}
+              cloudSyncEnabled={isCloudSyncEnabled(user)}
+              onSaveFacultyProfile={handleSaveFacultyProfile}
+              onRefreshProfiles={async () => {
+                if (isCloudSyncEnabled(user)) {
+                  await syncEngine.pullFromCloud(user);
+                }
+                await loadAllData();
+              }}
+              onOpenFacultyMaster={() => handleNavigate('faculty-master')}
             />
           )}
 
