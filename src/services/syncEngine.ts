@@ -1,0 +1,2713 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  query,
+  setDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import type {
+  AllocationDraft,
+  AllocationDraftEntry,
+  AllocationHistoryEntry,
+  AllocationHistoryRecord,
+  AuthUser,
+  CurriculumBatch,
+  CurriculumSubjectMapping,
+  DraftPaper,
+  FacultyProfile,
+  ImportJobRecord,
+  InstitutionalSettings,
+  PendingSyncMutation,
+  QuestionRecord,
+  SessionalType,
+  Subject,
+  SubjectAllocation,
+  SubmittedPaper,
+  SyncState,
+} from '../types/exam';
+import {
+  buildAllocationContextKey,
+  buildAllocationDocId,
+  buildAllocationHistoryId,
+  buildDeterministicFacultyUid,
+  classifyAllocationRecordEligibility,
+  classifyAllocationSubjectEligibility,
+  facultyIdKey,
+  formatFacultyDisplayWithId,
+  getPublishedAllocationsForContext,
+  hasActivePublishedAllocationForSubject,
+  isPublishedActiveAllocation,
+  normalizeFacultyId,
+  normalizeFacultyProfileRecord,
+  validateAllocationForPublish,
+  type ResolvedAllocationContext,
+} from './allocationLogic';
+import {
+  recalculateStoredDraftVerifications,
+  recalculateStoredQuestionVerifications,
+  reconcileVerificationRecord,
+} from './alignmentService';
+import { examRepository, generateId } from './db';
+import { auth, db, stripUndefined } from './firebase';
+
+export interface DraftConflictPayload {
+  draftId: string;
+  localDraft: DraftPaper;
+  remoteDraft: DraftPaper;
+  localBaseRevision: number;
+}
+
+export interface DraftSyncOutcome {
+  state: SyncState;
+  draft: DraftPaper;
+  conflict?: DraftConflictPayload;
+  error?: string;
+}
+
+export function sanitizeFirestoreIdSegment(raw: string): string {
+  return (
+    raw
+      .trim()
+      .replace(/[^A-Za-z0-9_.-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 32) || 'default'
+  );
+}
+
+/**
+ * Deterministic ID tying an active draft & all submitted versions (v1, v2, ...) to one
+ * examination context across devices.
+ */
+export function buildExamContextId(
+  subjectId: string,
+  batch: string | undefined,
+  sessional: SessionalType,
+  ownerKey: string
+): string {
+  const s = sanitizeFirestoreIdSegment(subjectId);
+  const b = sanitizeFirestoreIdSegment(batch || 'regular');
+  const sess = sanitizeFirestoreIdSegment(sessional);
+  const o = sanitizeFirestoreIdSegment(ownerKey);
+  return `ctx_${s}_${b}_${sess}_${o}`.slice(0, 120);
+}
+
+export function buildDraftDocId(
+  subjectId: string,
+  batch: string | undefined,
+  sessional: SessionalType,
+  ownerKey: string
+): string {
+  const s = sanitizeFirestoreIdSegment(subjectId);
+  const b = sanitizeFirestoreIdSegment(batch || 'regular');
+  const sess = sanitizeFirestoreIdSegment(sessional);
+  const o = sanitizeFirestoreIdSegment(ownerKey);
+  return `draft_${s}_${b}_${sess}_${o}`.slice(0, 120);
+}
+
+export function isCloudSyncEnabled(user: AuthUser | null): boolean {
+  return Boolean(user && user.authProvider === 'firebase' && auth.currentUser?.uid);
+}
+
+function isOnline(): boolean {
+  return typeof navigator === 'undefined' ? true : navigator.onLine;
+}
+
+/**
+ * Keeps Firestore submission documents well below the 1 MiB limit by omitting large base64 PDF
+ * blobs from cloud storage; SubmissionsView regenerates the exact institutional A4 PDF on demand
+ * from the immutable frozen paperSnapshot/subjectSnapshot/blueprintSnapshot when opened on another device.
+ */
+function prepareCloudSubmission(sub: SubmittedPaper): SubmittedPaper {
+  const cloudCopy: SubmittedPaper = {
+    ...sub,
+    pdfDataUrl: sub.pdfDataUrl && sub.pdfDataUrl.length <= 180_000 ? sub.pdfDataUrl : '',
+  };
+  return stripUndefined(cloudCopy);
+}
+
+async function queueMutation(
+  col: PendingSyncMutation['collection'],
+  docId: string,
+  operation: 'upsert' | 'delete',
+  payload?: unknown,
+  baseRevision?: number,
+  lastError?: string
+): Promise<void> {
+  const mutation: PendingSyncMutation = {
+    id: `${col}:${docId}`,
+    collection: col,
+    docId,
+    operation,
+    payload,
+    baseRevision,
+    queuedAt: new Date().toISOString(),
+    attempts: 1,
+    lastError: lastError ?? null,
+  };
+  await examRepository.enqueuePendingSync(mutation);
+}
+
+export const syncEngine = {
+  /**
+   * Pulls latest cloud records from Firestore (when authenticated with Firebase) and merges them
+   * into IndexedDB without clobbering any locally queued unsynced drafts.
+   */
+  async pullFromCloud(user: AuthUser): Promise<{
+    synced: boolean;
+    pendingCount: number;
+    error?: string;
+  }> {
+    if (!isCloudSyncEnabled(user) || !isOnline()) {
+      const pending = await examRepository.listPendingSync();
+      return { synced: false, pendingCount: pending.length };
+    }
+
+    const uid = auth.currentUser!.uid;
+    const pendingList = await examRepository.listPendingSync();
+    const pendingDraftIds = new Set(
+      pendingList.filter((m) => m.collection === 'drafts').map((m) => m.docId)
+    );
+
+    try {
+      const userEmailLower = (user.email || auth.currentUser?.email || '').trim().toLowerCase();
+      const userFacultyCode = normalizeFacultyId(user.facultyCode);
+
+      const [
+        batchesSnap,
+        subjectsSnap,
+        questionsSnap,
+        settingsSnap,
+        allocationsByUidSnap,
+        allocationsByEmailSnap,
+        allocationsByCodeSnap,
+        draftsSnap,
+        submissionsSnap,
+        facultyProfilesSnap,
+        ownFacultyProfileByEmailSnap,
+        allocationDraftsSnap,
+        allocationHistorySnap,
+        subjectMappingsSnap,
+        importJobsSnap,
+      ] = await Promise.all([
+        getDocs(query(collection(db, 'curriculumBatches'), limit(100))),
+        getDocs(query(collection(db, 'subjects'), limit(250))),
+        getDocs(query(collection(db, 'questions'), limit(1000))),
+        getDoc(doc(db, 'settings', 'default')),
+        user.role === 'admin'
+          ? getDocs(query(collection(db, 'allocations'), limit(500)))
+          : getDocs(
+              query(
+                collection(db, 'allocations'),
+                where('approved', '==', true),
+                where('facultyUid', '==', uid),
+                limit(150)
+              )
+            ),
+        user.role === 'faculty' && userEmailLower
+          ? getDocs(
+              query(
+                collection(db, 'allocations'),
+                where('approved', '==', true),
+                where('facultyEmail', '==', userEmailLower),
+                limit(150)
+              )
+            ).catch(() => null)
+          : Promise.resolve(null),
+        user.role === 'faculty' && userFacultyCode
+          ? getDocs(
+              query(
+                collection(db, 'allocations'),
+                where('approved', '==', true),
+                where('facultyCode', '==', userFacultyCode),
+                limit(150)
+              )
+            ).catch(() => null)
+          : Promise.resolve(null),
+        user.role === 'admin'
+          ? getDocs(query(collection(db, 'drafts'), limit(200)))
+          : getDocs(query(collection(db, 'drafts'), where('ownerUid', '==', uid), limit(100))),
+        user.role === 'admin'
+          ? getDocs(query(collection(db, 'submissions'), limit(300)))
+          : getDocs(query(collection(db, 'submissions'), where('ownerUid', '==', uid), limit(150))),
+        user.role === 'admin'
+          ? getDocs(query(collection(db, 'facultyProfiles'), limit(400))).catch(() => null)
+          : getDocs(
+              query(collection(db, 'facultyProfiles'), where('authUid', '==', uid), limit(5))
+            ).catch(() => null),
+        user.role === 'faculty' && userEmailLower
+          ? getDocs(
+              query(
+                collection(db, 'facultyProfiles'),
+                where('email', '==', userEmailLower),
+                limit(5)
+              )
+            ).catch(() => null)
+          : Promise.resolve(null),
+        user.role === 'admin'
+          ? getDocs(query(collection(db, 'allocationDrafts'), limit(200))).catch(() => null)
+          : Promise.resolve(null),
+        user.role === 'admin'
+          ? getDocs(query(collection(db, 'allocationHistory'), limit(400))).catch(() => null)
+          : Promise.resolve(null),
+        user.role === 'admin'
+          ? getDocs(query(collection(db, 'subjectMappings'), limit(400))).catch(() => null)
+          : Promise.resolve(null),
+        user.role === 'admin'
+          ? getDocs(query(collection(db, 'importJobs'), limit(150))).catch(() => null)
+          : getDocs(
+              query(collection(db, 'importJobs'), where('ownerUid', '==', uid), limit(100))
+            ).catch(() => null),
+      ]);
+
+      const remoteBatches = batchesSnap.docs.map((d) => d.data() as CurriculumBatch);
+      const remoteSubjects = subjectsSnap.docs.map((d) => d.data() as Subject);
+      const rawRemoteQuestions = questionsSnap.docs.map((d) => d.data() as QuestionRecord);
+      const { normalizedQuestions: remoteQuestions } =
+        recalculateStoredQuestionVerifications(rawRemoteQuestions);
+
+      const remoteAllocMap = new Map<string, SubjectAllocation>();
+      for (const d of allocationsByUidSnap.docs) {
+        const rec = d.data() as SubjectAllocation;
+        remoteAllocMap.set(rec.id, rec);
+      }
+      if (allocationsByEmailSnap) {
+        for (const d of allocationsByEmailSnap.docs) {
+          const rec = d.data() as SubjectAllocation;
+          remoteAllocMap.set(rec.id, rec);
+        }
+      }
+      if (allocationsByCodeSnap) {
+        for (const d of allocationsByCodeSnap.docs) {
+          const rec = d.data() as SubjectAllocation;
+          remoteAllocMap.set(rec.id, rec);
+        }
+      }
+      const remoteAllocations = Array.from(remoteAllocMap.values());
+      const rawRemoteDrafts = draftsSnap.docs.map((d) => d.data() as DraftPaper);
+      const { normalizedDrafts: remoteDrafts } =
+        recalculateStoredDraftVerifications(rawRemoteDrafts);
+      const remoteSubmissions = submissionsSnap.docs.map((d) => d.data() as SubmittedPaper);
+
+      if (remoteBatches.length > 0) await examRepository.saveBatchesBulk(remoteBatches);
+      if (remoteSubjects.length > 0) await examRepository.saveSubjectsBulk(remoteSubjects);
+      if (remoteQuestions.length > 0) await examRepository.saveQuestionsBulk(remoteQuestions);
+
+      // Sync allocations cleanly: remove stale local allocations that are no longer published in cloud
+      const hasPendingAlloc = pendingList.some((m) => m.collection === 'allocations');
+      if (!hasPendingAlloc) {
+        const localAllocs = await examRepository.listAllocations();
+        const remoteIds = new Set(remoteAllocations.map((a) => a.id));
+        for (const local of localAllocs) {
+          if (!remoteIds.has(local.id)) {
+            await examRepository.deleteAllocation(local.id);
+          }
+        }
+      }
+      if (remoteAllocations.length > 0) await examRepository.saveAllocationsBulk(remoteAllocations);
+
+      const remoteProfileMap = new Map<string, FacultyProfile>();
+      if (facultyProfilesSnap) {
+        for (const d of facultyProfilesSnap.docs) {
+          const p = normalizeFacultyProfileRecord(d.data() as FacultyProfile);
+          remoteProfileMap.set(p.id, p);
+        }
+      }
+      if (ownFacultyProfileByEmailSnap) {
+        for (const d of ownFacultyProfileByEmailSnap.docs) {
+          const p = normalizeFacultyProfileRecord(d.data() as FacultyProfile);
+          remoteProfileMap.set(p.id, p);
+        }
+      }
+      if (remoteProfileMap.size > 0) {
+        await examRepository.saveFacultyProfilesBulk(Array.from(remoteProfileMap.values()));
+      }
+      if (allocationDraftsSnap) {
+        const remoteAllocDrafts = allocationDraftsSnap.docs.map((d) => d.data() as AllocationDraft);
+        const hasPendingAllocDraft = pendingList.some((m) => m.collection === 'allocationDrafts');
+        if (!hasPendingAllocDraft) {
+          const localDrafts = await examRepository.listAllocationDrafts();
+          const remoteDraftIds = new Set(remoteAllocDrafts.map((d) => d.id));
+          for (const ld of localDrafts) {
+            if (!remoteDraftIds.has(ld.id)) {
+              await examRepository.deleteAllocationDraft(ld.id);
+            }
+          }
+        }
+        if (remoteAllocDrafts.length > 0) {
+          await examRepository.saveAllocationDraftsBulk(remoteAllocDrafts);
+        }
+      }
+      if (allocationHistorySnap) {
+        const remoteHistory = allocationHistorySnap.docs.map(
+          (d) => d.data() as AllocationHistoryRecord
+        );
+        if (remoteHistory.length > 0) {
+          await examRepository.saveAllocationHistoryBulk(remoteHistory);
+        }
+      }
+      if (subjectMappingsSnap) {
+        const remoteMappings = subjectMappingsSnap.docs.map(
+          (d) => d.data() as CurriculumSubjectMapping
+        );
+        const hasPendingMapping = pendingList.some((m) => m.collection === 'subjectMappings');
+        if (!hasPendingMapping) {
+          const localMappings = await examRepository.listSubjectMappings();
+          const remoteMappingIds = new Set(remoteMappings.map((m) => m.id));
+          for (const lm of localMappings) {
+            if (!remoteMappingIds.has(lm.id)) {
+              await examRepository.deleteSubjectMapping(lm.id);
+            }
+          }
+        }
+        if (remoteMappings.length > 0) {
+          await examRepository.saveSubjectMappingsBulk(remoteMappings);
+        }
+      }
+
+      // Merge drafts safely: do not overwrite locally unsynced pending drafts
+      const safeRemoteDrafts = remoteDrafts.filter((d) => !pendingDraftIds.has(d.id));
+      if (safeRemoteDrafts.length > 0) {
+        await examRepository.saveDraftsBulk(safeRemoteDrafts);
+      }
+
+      // Merge submissions while preserving any cached local pdfDataUrl
+      if (remoteSubmissions.length > 0) {
+        const localSubs = await examRepository.listSubmissions();
+        const localPdfMap = new Map(localSubs.map((s) => [s.id, s.pdfDataUrl]));
+        const mergedSubs = remoteSubmissions.map((rs) => ({
+          ...rs,
+          pdfDataUrl: rs.pdfDataUrl || localPdfMap.get(rs.id) || '',
+        }));
+        await examRepository.saveSubmissionsBulk(mergedSubs);
+      }
+
+      if (importJobsSnap) {
+        const remoteImportJobs = importJobsSnap.docs.map((d) => d.data() as ImportJobRecord);
+        if (remoteImportJobs.length > 0) {
+          await examRepository.saveImportJobsBulk(remoteImportJobs);
+        }
+      }
+
+      if (settingsSnap.exists()) {
+        await examRepository.saveSettings(settingsSnap.data() as InstitutionalSettings);
+      }
+
+      return { synced: true, pendingCount: pendingList.length };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to fetch latest cloud data.';
+      return { synced: false, pendingCount: pendingList.length, error: msg };
+    }
+  },
+
+  /**
+   * Saves a Question Paper draft locally to IndexedDB immediately, then syncs to Firestore
+   * with optimistic concurrency protection (`revision`) and offline recovery queuing.
+   */
+  async saveDraftWithSync(
+    draft: DraftPaper,
+    user: AuthUser,
+    localBaseRevision: number,
+    options?: { forceOverwrite?: boolean }
+  ): Promise<DraftSyncOutcome> {
+    const ownerUid = user.authProvider === 'firebase' && auth.currentUser?.uid
+      ? auth.currentUser.uid
+      : draft.ownerUid || user.id;
+
+    const {
+      normalizedDrafts: [reconciledDraft],
+    } = recalculateStoredDraftVerifications([draft]);
+
+    const preparedDraft: DraftPaper = {
+      ...reconciledDraft,
+      ownerUid,
+      status: reconciledDraft.status ?? 'draft',
+      revision: Math.max(1, reconciledDraft.revision ?? localBaseRevision ?? 1),
+      updatedAt: new Date().toISOString(),
+    };
+
+    // Always persist locally first for guaranteed zero-data-loss recovery
+    await examRepository.saveDraft(preparedDraft);
+
+    if (!isCloudSyncEnabled(user)) {
+      return { state: 'saved', draft: preparedDraft };
+    }
+
+    if (!isOnline()) {
+      await queueMutation('drafts', preparedDraft.id, 'upsert', preparedDraft, localBaseRevision);
+      return { state: 'offline_saved', draft: preparedDraft };
+    }
+
+    try {
+      const ref = doc(db, 'drafts', preparedDraft.id);
+      const snap = await getDoc(ref);
+
+      if (snap.exists()) {
+        const remoteDraft = snap.data() as DraftPaper;
+        const remoteRev = remoteDraft.revision ?? 1;
+
+        // Optimistic concurrency conflict check: never silently overwrite newer cloud revisions
+        if (!options?.forceOverwrite && remoteRev > localBaseRevision) {
+          return {
+            state: 'conflict',
+            draft: preparedDraft,
+            conflict: {
+              draftId: preparedDraft.id,
+              localDraft: preparedDraft,
+              remoteDraft,
+              localBaseRevision,
+            },
+          };
+        }
+
+        const nextRevision = Math.max(remoteRev, localBaseRevision) + 1;
+        const cloudDraft: DraftPaper = {
+          ...preparedDraft,
+          revision: nextRevision,
+          createdAt: remoteDraft.createdAt || preparedDraft.createdAt,
+        };
+        await setDoc(ref, stripUndefined(cloudDraft));
+        await examRepository.saveDraft(cloudDraft);
+        await examRepository.removePendingSync(`drafts:${cloudDraft.id}`);
+        return { state: 'saved', draft: cloudDraft };
+      } else {
+        const createdDraft: DraftPaper = {
+          ...preparedDraft,
+          revision: 1,
+          status: 'draft',
+        };
+        await setDoc(ref, stripUndefined(createdDraft));
+        await examRepository.saveDraft(createdDraft);
+        await examRepository.removePendingSync(`drafts:${createdDraft.id}`);
+        return { state: 'saved', draft: createdDraft };
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Cloud draft sync failed.';
+      await queueMutation('drafts', preparedDraft.id, 'upsert', preparedDraft, localBaseRevision, msg);
+      return { state: 'sync_failed', draft: preparedDraft, error: msg };
+    }
+  },
+
+  /**
+   * Persists a Question Bank record locally and syncs to Firestore (or queues if offline).
+   */
+  async saveQuestionWithSync(question: QuestionRecord, user: AuthUser): Promise<QuestionRecord> {
+    const uid =
+      user.authProvider === 'firebase' && auth.currentUser?.uid
+        ? auth.currentUser.uid
+        : question.createdByUid || user.id;
+
+    const record: QuestionRecord = {
+      ...question,
+      verification: question.verification
+        ? reconcileVerificationRecord(question.verification)
+        : question.verification,
+      createdByUid: question.createdByUid || uid,
+      updatedAt: new Date().toISOString(),
+    };
+
+    await examRepository.saveQuestion(record);
+
+    if (!isCloudSyncEnabled(user)) return record;
+    if (!isOnline()) {
+      await queueMutation('questions', record.id, 'upsert', record);
+      return record;
+    }
+
+    try {
+      await setDoc(doc(db, 'questions', record.id), stripUndefined(record));
+      await examRepository.removePendingSync(`questions:${record.id}`);
+    } catch (err) {
+      await queueMutation(
+        'questions',
+        record.id,
+        'upsert',
+        record,
+        undefined,
+        err instanceof Error ? err.message : 'Question sync failed'
+      );
+    }
+    return record;
+  },
+
+  /**
+   * Controlled bulk persistence for Excel-imported questions:
+   * - Verifies active subject-access authorization (Admin or published faculty allocation)
+   * - Commits in chunked Firestore writeBatch operations (25 records/batch) with per-record
+   *   fallback so partial failures report exact saved vs failed records without silent loss.
+   */
+  async saveQuestionsBulkWithSync(
+    questions: QuestionRecord[],
+    user: AuthUser,
+    subjectId: string,
+    allocations: SubjectAllocation[]
+  ): Promise<{
+    savedQuestions: QuestionRecord[];
+    failed: { question: QuestionRecord; error: string }[];
+  }> {
+    if (
+      user.role !== 'admin' &&
+      !hasActivePublishedAllocationForSubject(user, subjectId, allocations)
+    ) {
+      throw new Error(
+        'You are not authorized to import questions into this subject. Only faculty with an active published allocation or Sessional Committee Administrators may add questions.'
+      );
+    }
+
+    if (questions.length === 0) {
+      return { savedQuestions: [], failed: [] };
+    }
+
+    const uid =
+      user.authProvider === 'firebase' && auth.currentUser?.uid
+        ? auth.currentUser.uid
+        : user.id;
+    const normalizedFacultyId =
+      normalizeFacultyId(user.facultyCode || (user.role === 'faculty' ? user.username : '')) ||
+      undefined;
+    const now = new Date().toISOString();
+
+    const prepared: QuestionRecord[] = questions.map((q) => ({
+      ...q,
+      subjectId,
+      verification: q.verification
+        ? reconcileVerificationRecord(q.verification)
+        : q.verification,
+      createdByUid: q.createdByUid || uid,
+      createdByFacultyId: q.createdByFacultyId || normalizedFacultyId,
+      updatedAt: now,
+    }));
+
+    if (!isCloudSyncEnabled(user)) {
+      await examRepository.saveQuestionsBulk(prepared);
+      return { savedQuestions: prepared, failed: [] };
+    }
+
+    if (!isOnline()) {
+      await examRepository.saveQuestionsBulk(prepared);
+      for (const rec of prepared) {
+        await queueMutation('questions', rec.id, 'upsert', rec);
+      }
+      return { savedQuestions: prepared, failed: [] };
+    }
+
+    const BATCH_SIZE = 25;
+    const savedQuestions: QuestionRecord[] = [];
+    const failed: { question: QuestionRecord; error: string }[] = [];
+
+    for (let i = 0; i < prepared.length; i += BATCH_SIZE) {
+      const chunk = prepared.slice(i, i + BATCH_SIZE);
+      try {
+        const batch = writeBatch(db);
+        for (const rec of chunk) {
+          batch.set(doc(db, 'questions', rec.id), stripUndefined(rec));
+        }
+        await batch.commit();
+        await examRepository.saveQuestionsBulk(chunk);
+        for (const rec of chunk) {
+          await examRepository.removePendingSync(`questions:${rec.id}`);
+        }
+        savedQuestions.push(...chunk);
+      } catch {
+        // Controlled fallback: commit each document individually so valid rows still succeed
+        // and exact failing rows are reported clearly to the faculty member.
+        for (const rec of chunk) {
+          try {
+            await setDoc(doc(db, 'questions', rec.id), stripUndefined(rec));
+            await examRepository.saveQuestion(rec);
+            await examRepository.removePendingSync(`questions:${rec.id}`);
+            savedQuestions.push(rec);
+          } catch (docErr) {
+            const msg =
+              docErr instanceof Error
+                ? docErr.message
+                : 'Firestore write rejected for this question.';
+            failed.push({ question: rec, error: msg });
+          }
+        }
+      }
+    }
+
+    return { savedQuestions, failed };
+  },
+
+  /**
+   * Persists a persistent Excel Import Job locally to IndexedDB and syncs it to Firestore
+   * `/importJobs/{job.id}` (or queues offline if connectivity is temporarily lost).
+   */
+  async saveImportJobWithSync(job: ImportJobRecord, user: AuthUser): Promise<ImportJobRecord> {
+    const ownerUid =
+      user.authProvider === 'firebase' && auth.currentUser?.uid
+        ? auth.currentUser.uid
+        : job.ownerUid || user.id;
+
+    const record: ImportJobRecord = {
+      ...job,
+      ownerUid: job.ownerUid || ownerUid,
+      updatedAt: new Date().toISOString(),
+    };
+
+    await examRepository.saveImportJob(record);
+
+    if (!isCloudSyncEnabled(user)) return record;
+    if (!isOnline()) {
+      await queueMutation('importJobs', record.id, 'upsert', record);
+      return record;
+    }
+
+    try {
+      await setDoc(doc(db, 'importJobs', record.id), stripUndefined(record));
+      await examRepository.removePendingSync(`importJobs:${record.id}`);
+    } catch (err) {
+      await queueMutation(
+        'importJobs',
+        record.id,
+        'upsert',
+        record,
+        undefined,
+        err instanceof Error ? err.message : 'Import job sync failed'
+      );
+    }
+    return record;
+  },
+
+  /**
+   * Subscribes in real time to `/importJobs` so background server verification progress
+   * updates live across all tabs, routes, and devices without blocking UI interaction.
+   */
+  subscribeImportJobs(
+    user: AuthUser,
+    onJobsUpdated: (jobs: ImportJobRecord[]) => void
+  ): () => void {
+    if (!isCloudSyncEnabled(user)) return () => {};
+    const uid = auth.currentUser!.uid;
+    const q =
+      user.role === 'admin'
+        ? query(collection(db, 'importJobs'), limit(150))
+        : query(collection(db, 'importJobs'), where('ownerUid', '==', uid), limit(100));
+
+    return onSnapshot(
+      q,
+      (snapshot) => {
+        const jobs = snapshot.docs
+          .map((d) => d.data() as ImportJobRecord)
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        void examRepository.saveImportJobsBulk(jobs);
+        onJobsUpdated(jobs);
+      },
+      () => {
+        // Ignore transient offline listener errors; IndexedDB retains latest known state
+      }
+    );
+  },
+
+  /**
+   * Subscribes in real time to `/questions` so individual question verification badges
+   * update automatically in Question Bank, Paper Builder, and Import Activity as the
+   * server background worker finishes each question.
+   */
+  subscribeQuestions(
+    user: AuthUser,
+    onQuestionsUpdated: (questions: QuestionRecord[]) => void
+  ): () => void {
+    if (!isCloudSyncEnabled(user)) return () => {};
+    const q = query(collection(db, 'questions'), limit(1000));
+
+    return onSnapshot(
+      q,
+      (snapshot) => {
+        const raw = snapshot.docs.map((d) => d.data() as QuestionRecord);
+        const { normalizedQuestions } = recalculateStoredQuestionVerifications(raw);
+        const sorted = normalizedQuestions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        void examRepository.saveQuestionsBulk(sorted);
+        onQuestionsUpdated(sorted);
+      },
+      () => {
+        // Ignore transient offline listener errors
+      }
+    );
+  },
+
+  async deleteQuestionWithSync(id: string, user: AuthUser): Promise<void> {
+    await examRepository.deleteQuestion(id);
+    if (!isCloudSyncEnabled(user)) return;
+    if (!isOnline()) {
+      await queueMutation('questions', id, 'delete');
+      return;
+    }
+    try {
+      await deleteDoc(doc(db, 'questions', id));
+      await examRepository.removePendingSync(`questions:${id}`);
+    } catch (err) {
+      await queueMutation(
+        'questions',
+        id,
+        'delete',
+        undefined,
+        undefined,
+        err instanceof Error ? err.message : 'Question delete sync failed'
+      );
+    }
+  },
+
+  async saveSubjectWithSync(subject: Subject, user: AuthUser): Promise<void> {
+    await examRepository.saveSubject(subject);
+    if (!isCloudSyncEnabled(user) || user.role !== 'admin') return;
+    if (!isOnline()) {
+      await queueMutation('subjects', subject.id, 'upsert', subject);
+      return;
+    }
+    try {
+      await setDoc(doc(db, 'subjects', subject.id), stripUndefined(subject));
+      await examRepository.removePendingSync(`subjects:${subject.id}`);
+    } catch (err) {
+      await queueMutation(
+        'subjects',
+        subject.id,
+        'upsert',
+        subject,
+        undefined,
+        err instanceof Error ? err.message : 'Subject sync failed'
+      );
+    }
+  },
+
+  async saveSubjectsBulkWithSync(subjects: Subject[], user: AuthUser): Promise<void> {
+    await examRepository.saveSubjectsBulk(subjects);
+    if (!isCloudSyncEnabled(user) || user.role !== 'admin') return;
+    for (const s of subjects) {
+      if (!isOnline()) {
+        await queueMutation('subjects', s.id, 'upsert', s);
+      } else {
+        try {
+          await setDoc(doc(db, 'subjects', s.id), stripUndefined(s));
+        } catch (err) {
+          await queueMutation(
+            'subjects',
+            s.id,
+            'upsert',
+            s,
+            undefined,
+            err instanceof Error ? err.message : 'Subject bulk sync failed'
+          );
+        }
+      }
+    }
+  },
+
+  async deleteSubjectWithSync(id: string, user: AuthUser): Promise<void> {
+    await examRepository.deleteSubject(id);
+    if (!isCloudSyncEnabled(user) || user.role !== 'admin') return;
+    if (!isOnline()) {
+      await queueMutation('subjects', id, 'delete');
+      return;
+    }
+    try {
+      await deleteDoc(doc(db, 'subjects', id));
+    } catch (err) {
+      await queueMutation('subjects', id, 'delete', undefined, undefined, String(err));
+    }
+  },
+
+  async saveBatchWithSync(batch: CurriculumBatch, user: AuthUser): Promise<void> {
+    await examRepository.saveBatch(batch);
+    if (!isCloudSyncEnabled(user) || user.role !== 'admin') return;
+    if (!isOnline()) {
+      await queueMutation('curriculumBatches', batch.id, 'upsert', batch);
+      return;
+    }
+    try {
+      await setDoc(doc(db, 'curriculumBatches', batch.id), stripUndefined(batch));
+    } catch (err) {
+      await queueMutation('curriculumBatches', batch.id, 'upsert', batch, undefined, String(err));
+    }
+  },
+
+  async deleteBatchWithSync(id: string, user: AuthUser): Promise<void> {
+    await examRepository.deleteBatch(id);
+    if (!isCloudSyncEnabled(user) || user.role !== 'admin') return;
+    if (!isOnline()) {
+      await queueMutation('curriculumBatches', id, 'delete');
+      return;
+    }
+    try {
+      await deleteDoc(doc(db, 'curriculumBatches', id));
+    } catch (err) {
+      await queueMutation('curriculumBatches', id, 'delete', undefined, undefined, String(err));
+    }
+  },
+
+  async saveFacultyProfileWithSync(profile: FacultyProfile, user: AuthUser): Promise<void> {
+    if (user.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can manage Faculty Master records.');
+    }
+    const normalized = normalizeFacultyProfileRecord(profile);
+    await examRepository.saveFacultyProfile(normalized);
+    if (!isCloudSyncEnabled(user)) return;
+    if (!isOnline()) {
+      await queueMutation('facultyProfiles', normalized.id, 'upsert', normalized);
+      return;
+    }
+    try {
+      await setDoc(doc(db, 'facultyProfiles', normalized.id), stripUndefined(normalized));
+      await examRepository.removePendingSync(`facultyProfiles:${normalized.id}`);
+    } catch (err) {
+      await queueMutation(
+        'facultyProfiles',
+        normalized.id,
+        'upsert',
+        normalized,
+        undefined,
+        String(err)
+      );
+    }
+  },
+
+  async saveFacultyProfilesBulkWithSync(profiles: FacultyProfile[], user: AuthUser): Promise<void> {
+    if (user.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can import Faculty Master records.');
+    }
+    if (profiles.length === 0) return;
+    const normalized = profiles.map(normalizeFacultyProfileRecord);
+    await examRepository.saveFacultyProfilesBulk(normalized);
+    if (!isCloudSyncEnabled(user)) return;
+    for (const p of normalized) {
+      if (!isOnline()) {
+        await queueMutation('facultyProfiles', p.id, 'upsert', p);
+      } else {
+        try {
+          await setDoc(doc(db, 'facultyProfiles', p.id), stripUndefined(p));
+          await examRepository.removePendingSync(`facultyProfiles:${p.id}`);
+        } catch (err) {
+          await queueMutation('facultyProfiles', p.id, 'upsert', p, undefined, String(err));
+        }
+      }
+    }
+  },
+
+  async syncRegisteredFacultyUsers(
+    existingProfiles: FacultyProfile[],
+    adminUser: AuthUser
+  ): Promise<{ imported: number; linked: number }> {
+    if (adminUser.role !== 'admin' || !isCloudSyncEnabled(adminUser) || !isOnline()) {
+      return { imported: 0, linked: 0 };
+    }
+    const usersSnap = await getDocs(query(collection(db, 'users'), limit(300)));
+    const now = new Date().toISOString();
+    const actor = adminUser.displayName || adminUser.username;
+    const toSave: FacultyProfile[] = [];
+    const usedCodeKeys = new Set<string>(
+      existingProfiles.map((p) => facultyIdKey(p.facultyCode)).filter(Boolean)
+    );
+    let imported = 0;
+    let linked = 0;
+
+    const allocateUniqueFacultyCode = (seed: string): string => {
+      const cleaned = seed.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+      const base = cleaned ? `FAC-${cleaned.slice(0, 8)}` : 'FAC-USER';
+      if (!usedCodeKeys.has(facultyIdKey(base))) {
+        usedCodeKeys.add(facultyIdKey(base));
+        return base;
+      }
+      let suffix = 2;
+      while (usedCodeKeys.has(facultyIdKey(`${base}-${suffix}`))) {
+        suffix++;
+      }
+      const candidate = `${base}-${suffix}`;
+      usedCodeKeys.add(facultyIdKey(candidate));
+      return candidate;
+    };
+
+    for (const uDoc of usersSnap.docs) {
+      const u = uDoc.data() as {
+        uid?: string;
+        email?: string;
+        displayName?: string;
+        username?: string;
+        facultyCode?: string;
+        role?: string;
+      };
+      if (!u.email || u.role === 'admin') continue;
+      const emailLower = u.email.trim().toLowerCase();
+      const userCodeKey = facultyIdKey(u.facultyCode);
+      const match = existingProfiles.find(
+        (p) =>
+          (u.uid && p.authUid === u.uid) ||
+          (userCodeKey && facultyIdKey(p.facultyCode) === userCodeKey) ||
+          p.email.toLowerCase() === emailLower
+      );
+      if (match) {
+        // Preserve existing Faculty ID; link authUid and align username with Faculty ID
+        const canonicalCode = normalizeFacultyId(match.facultyCode);
+        const needsLink = Boolean(u.uid && match.authUid !== u.uid);
+        const needsUsernameAlign = Boolean(canonicalCode && match.username !== canonicalCode);
+        if (needsLink || needsUsernameAlign) {
+          toSave.push({
+            ...match,
+            facultyCode: canonicalCode || match.facultyCode,
+            username: canonicalCode || match.username,
+            authUid: u.uid || match.authUid || null,
+            updatedBy: actor,
+            updatedAt: now,
+          });
+          if (needsLink) linked++;
+        }
+      } else {
+        const preferredCode = normalizeFacultyId(u.facultyCode);
+        const facultyCode =
+          preferredCode && !usedCodeKeys.has(facultyIdKey(preferredCode))
+            ? (usedCodeKeys.add(facultyIdKey(preferredCode)), preferredCode)
+            : allocateUniqueFacultyCode(u.username || emailLower.split('@')[0] || 'FAC');
+        toSave.push({
+          id: generateId('fac'),
+          facultyCode,
+          fullName: u.displayName || facultyCode,
+          email: emailLower,
+          // Canonical single username = Faculty ID
+          username: facultyCode,
+          authUid: u.uid || null,
+          department: 'SRM College of Pharmacy',
+          designation: 'Faculty',
+          active: true,
+          createdBy: actor,
+          createdAt: now,
+          updatedBy: actor,
+          updatedAt: now,
+        });
+        imported++;
+      }
+    }
+
+    if (toSave.length > 0) {
+      await syncEngine.saveFacultyProfilesBulkWithSync(toSave, adminUser);
+    }
+    return { imported, linked };
+  },
+
+  async saveSubjectMappingWithSync(
+    mapping: CurriculumSubjectMapping,
+    adminUser: AuthUser
+  ): Promise<CurriculumSubjectMapping> {
+    if (adminUser.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can save subject curriculum mappings.');
+    }
+    await examRepository.saveSubjectMapping(mapping);
+    if (!isCloudSyncEnabled(adminUser)) return mapping;
+    if (!isOnline()) {
+      await queueMutation('subjectMappings', mapping.id, 'upsert', mapping);
+      return mapping;
+    }
+    try {
+      await setDoc(doc(db, 'subjectMappings', mapping.id), stripUndefined(mapping));
+      await examRepository.removePendingSync(`subjectMappings:${mapping.id}`);
+    } catch (err) {
+      await queueMutation('subjectMappings', mapping.id, 'upsert', mapping, undefined, String(err));
+    }
+    return mapping;
+  },
+
+  async deleteSubjectMappingWithSync(id: string, adminUser: AuthUser): Promise<void> {
+    if (adminUser.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can delete subject curriculum mappings.');
+    }
+    await examRepository.deleteSubjectMapping(id);
+    if (!isCloudSyncEnabled(adminUser)) return;
+    if (!isOnline()) {
+      await queueMutation('subjectMappings', id, 'delete');
+      return;
+    }
+    try {
+      await deleteDoc(doc(db, 'subjectMappings', id));
+      await examRepository.removePendingSync(`subjectMappings:${id}`);
+    } catch (err) {
+      await queueMutation('subjectMappings', id, 'delete', undefined, undefined, String(err));
+    }
+  },
+
+  async saveAllocationWithSync(allocation: SubjectAllocation, user: AuthUser): Promise<void> {
+    if (user.role !== 'admin') {
+      throw new Error('Only administrators can modify faculty allocations.');
+    }
+    const elig = classifyAllocationRecordEligibility(allocation, null);
+    if (!elig.eligible) {
+      throw new Error(
+        elig.reason ||
+          `Cannot save allocation for ${allocation.subjectCode}: Practical and Research Project subjects are excluded from Faculty Allocation.`
+      );
+    }
+    await examRepository.saveAllocation(allocation);
+    if (!isCloudSyncEnabled(user)) return;
+    if (!isOnline()) {
+      await queueMutation('allocations', allocation.id, 'upsert', allocation);
+      return;
+    }
+    try {
+      await setDoc(doc(db, 'allocations', allocation.id), stripUndefined(allocation));
+      await examRepository.removePendingSync(`allocations:${allocation.id}`);
+    } catch (err) {
+      await queueMutation('allocations', allocation.id, 'upsert', allocation, undefined, String(err));
+      throw err;
+    }
+  },
+
+  /**
+   * Persists eligible Theory institutional subject allotments in chunked Firestore writeBatches
+   * (strictly rejecting any Practical / Research Project records), removes any stale invalid
+   * Practical / Research Project allocation IDs passed in `deleteInvalidIds`, and performs a
+   * real post-write Firestore readback so reconciliation counts reflect verified database state.
+   */
+  async persistImportedAllocationsWithSync(
+    recordsToWrite: SubjectAllocation[],
+    adminUser: AuthUser,
+    deleteInvalidIds: string[] = []
+  ): Promise<{
+    writtenIds: string[];
+    removedInvalidCount: number;
+    failedWrites: { allocationId: string; courseCode: string; courseName: string; error: string }[];
+    verifiedAllocations: SubjectAllocation[];
+    cloudVerified: boolean;
+  }> {
+    if (adminUser.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can import subject allotments.');
+    }
+
+    // Hard Theory-only enforcement before any write
+    const safeRecordsToWrite = recordsToWrite.filter(
+      (rec) => classifyAllocationRecordEligibility(rec, null).eligible
+    );
+
+    const writtenIds: string[] = [];
+    const failedWrites: {
+      allocationId: string;
+      courseCode: string;
+      courseName: string;
+      error: string;
+    }[] = [];
+    let removedInvalidCount = 0;
+
+    const cloudEnabled = isCloudSyncEnabled(adminUser);
+    const online = isOnline();
+
+    // 1. Delete any stale invalid Practical / Research Project allocations first
+    if (deleteInvalidIds.length > 0) {
+      const uniqueDeleteIds = Array.from(new Set(deleteInvalidIds));
+      if (cloudEnabled && online) {
+        const CHUNK_SIZE = 40;
+        for (let i = 0; i < uniqueDeleteIds.length; i += CHUNK_SIZE) {
+          const chunk = uniqueDeleteIds.slice(i, i + CHUNK_SIZE);
+          try {
+            const batch = writeBatch(db);
+            for (const delId of chunk) {
+              batch.delete(doc(db, 'allocations', delId));
+            }
+            await batch.commit();
+            for (const delId of chunk) {
+              await examRepository.deleteAllocation(delId);
+              await examRepository.removePendingSync(`allocations:${delId}`);
+              removedInvalidCount++;
+            }
+          } catch {
+            for (const delId of chunk) {
+              try {
+                await deleteDoc(doc(db, 'allocations', delId));
+                await examRepository.deleteAllocation(delId);
+                await examRepository.removePendingSync(`allocations:${delId}`);
+                removedInvalidCount++;
+              } catch {
+                // Best-effort per-doc fallback
+              }
+            }
+          }
+        }
+      } else {
+        for (const delId of uniqueDeleteIds) {
+          await examRepository.deleteAllocation(delId);
+          removedInvalidCount++;
+          if (cloudEnabled) {
+            await queueMutation('allocations', delId, 'delete');
+          }
+        }
+      }
+    }
+
+    // 2. Write eligible Theory allocation records
+    if (safeRecordsToWrite.length > 0) {
+      if (cloudEnabled && online) {
+        const CHUNK_SIZE = 40;
+        for (let i = 0; i < safeRecordsToWrite.length; i += CHUNK_SIZE) {
+          const chunk = safeRecordsToWrite.slice(i, i + CHUNK_SIZE);
+          try {
+            const batch = writeBatch(db);
+            for (const rec of chunk) {
+              batch.set(doc(db, 'allocations', rec.id), stripUndefined(rec));
+            }
+            await batch.commit();
+            await examRepository.saveAllocationsBulk(chunk);
+            for (const rec of chunk) {
+              await examRepository.removePendingSync(`allocations:${rec.id}`);
+              writtenIds.push(rec.id);
+            }
+          } catch {
+            for (const rec of chunk) {
+              try {
+                await setDoc(doc(db, 'allocations', rec.id), stripUndefined(rec));
+                await examRepository.saveAllocation(rec);
+                await examRepository.removePendingSync(`allocations:${rec.id}`);
+                writtenIds.push(rec.id);
+              } catch (docErr) {
+                const msg =
+                  docErr instanceof Error ? docErr.message : 'Firestore write rejected.';
+                failedWrites.push({
+                  allocationId: rec.id,
+                  courseCode: rec.subjectCode,
+                  courseName: rec.subjectName || rec.subjectCode,
+                  error: msg,
+                });
+              }
+            }
+          }
+        }
+      } else {
+        await examRepository.saveAllocationsBulk(safeRecordsToWrite);
+        for (const rec of safeRecordsToWrite) {
+          writtenIds.push(rec.id);
+          if (cloudEnabled) {
+            await queueMutation('allocations', rec.id, 'upsert', rec);
+          }
+        }
+      }
+    }
+
+    // 3. Real post-write readback verification against Firestore when online
+    let cloudVerified = false;
+    let verifiedAllocations: SubjectAllocation[];
+
+    if (cloudEnabled && online) {
+      try {
+        const snap = await getDocs(query(collection(db, 'allocations'), limit(500)));
+        verifiedAllocations = snap.docs.map((d) => d.data() as SubjectAllocation);
+        const localAllocs = await examRepository.listAllocations();
+        const remoteIdSet = new Set(verifiedAllocations.map((a) => a.id));
+        for (const local of localAllocs) {
+          if (!remoteIdSet.has(local.id)) {
+            await examRepository.deleteAllocation(local.id);
+          }
+        }
+        if (verifiedAllocations.length > 0) {
+          await examRepository.saveAllocationsBulk(verifiedAllocations);
+        }
+        cloudVerified = true;
+      } catch {
+        verifiedAllocations = await examRepository.listAllocations();
+      }
+    } else {
+      verifiedAllocations = await examRepository.listAllocations();
+    }
+
+    return {
+      writtenIds,
+      removedInvalidCount,
+      failedWrites,
+      verifiedAllocations,
+      cloudVerified,
+    };
+  },
+
+  /**
+   * Executes the Admin existing-data audit cleanup across Firestore & IndexedDB:
+   * - Deletes all invalid Practical and Research Project allocations from `/allocations`.
+   * - Updates valid Theory allocations that can now be auto-linked to official Academic Curriculum subjects.
+   * - Strips any invalid non-Theory entries from unpublished `/allocationDrafts`.
+   * Strictly preserves Faculty Master, credentials, Academic Curriculum, and exam/question-bank records.
+   */
+  async cleanupAndReconcilePersistedAllocationsWithSync(params: {
+    invalidAllocationIdsToDelete: string[];
+    autoLinkedTheoryUpdates: SubjectAllocation[];
+    cleanedDrafts: AllocationDraft[];
+    adminUser: AuthUser;
+  }): Promise<{
+    deletedCount: number;
+    updatedTheoryCount: number;
+    cleanedDraftsCount: number;
+    verifiedAllocations: SubjectAllocation[];
+    cloudVerified: boolean;
+  }> {
+    const {
+      invalidAllocationIdsToDelete,
+      autoLinkedTheoryUpdates,
+      cleanedDrafts,
+      adminUser,
+    } = params;
+
+    if (adminUser.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can audit and clean faculty allocations.');
+    }
+
+    const persistRes = await syncEngine.persistImportedAllocationsWithSync(
+      autoLinkedTheoryUpdates,
+      adminUser,
+      invalidAllocationIdsToDelete
+    );
+
+    let cleanedDraftsCount = 0;
+    for (const draft of cleanedDrafts) {
+      await syncEngine.saveAllocationDraftWithSync(draft, adminUser);
+      cleanedDraftsCount++;
+    }
+
+    return {
+      deletedCount: persistRes.removedInvalidCount,
+      updatedTheoryCount: persistRes.writtenIds.length,
+      cleanedDraftsCount,
+      verifiedAllocations: persistRes.verifiedAllocations,
+      cloudVerified: persistRes.cloudVerified,
+    };
+  },
+
+  /**
+   * Explicitly publishes one or more verified imported subject allocations so they become
+   * active in Faculty Portal (`approved: true`, `allocationStatus: 'published'`), replacing
+   * the unpublished imported record without creating duplicates and recording an immutable
+   * AllocationHistoryRecord snapshot per affected academic context.
+   */
+  async publishImportedAllocationsWithSync(params: {
+    targetAllocations: SubjectAllocation[];
+    facultyProfiles: FacultyProfile[];
+    subjects: Subject[];
+    existingAllocations: SubjectAllocation[];
+    existingHistory: AllocationHistoryRecord[];
+    adminUser: AuthUser;
+    notes?: string;
+  }): Promise<{
+    publishedCount: number;
+    publishedAllocations: SubjectAllocation[];
+    historyRecords: AllocationHistoryRecord[];
+    skippedReasons: { courseCode: string; reason: string }[];
+  }> {
+    const {
+      targetAllocations,
+      facultyProfiles,
+      subjects,
+      existingAllocations,
+      existingHistory,
+      adminUser,
+      notes,
+    } = params;
+
+    if (adminUser.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can publish faculty allocations.');
+    }
+
+    const now = new Date().toISOString();
+    const actor = (adminUser.displayName || adminUser.username || 'Admin').slice(0, 160);
+    const facultyById = new Map(facultyProfiles.map((f) => [f.id, f]));
+    const subjectById = new Map(subjects.map((s) => [s.id, s]));
+
+    const publishedAllocations: SubjectAllocation[] = [];
+    const staleImportedIdsToDelete: string[] = [];
+    const skippedReasons: { courseCode: string; reason: string }[] = [];
+
+    // Group ready records by contextKey to generate clean AllocationHistoryRecords
+    const byContext = new Map<
+      string,
+      {
+        programme: string;
+        regulation: string;
+        academicYear: string;
+        batch: string;
+        semester: number;
+        year: number;
+        records: SubjectAllocation[];
+      }
+    >();
+
+    for (const raw of targetAllocations) {
+      const profile = raw.facultyProfileId ? facultyById.get(raw.facultyProfileId) ?? null : null;
+      if (!profile) {
+        skippedReasons.push({
+          courseCode: raw.subjectCode,
+          reason: 'No active Faculty Master profile linked.',
+        });
+        continue;
+      }
+      if (!profile.active) {
+        skippedReasons.push({
+          courseCode: raw.subjectCode,
+          reason: `Assigned faculty (${profile.fullName}) is inactive in Faculty Master.`,
+        });
+        continue;
+      }
+      const canonicalCode = normalizeFacultyId(profile.facultyCode);
+      if (!canonicalCode) {
+        skippedReasons.push({
+          courseCode: raw.subjectCode,
+          reason: `Assigned faculty (${profile.fullName}) is missing a Faculty ID.`,
+        });
+        continue;
+      }
+      const sub = raw.subjectId ? subjectById.get(raw.subjectId) ?? null : null;
+      if (!sub) {
+        skippedReasons.push({
+          courseCode: raw.subjectCode,
+          reason: 'Curriculum subject mapping is required before publishing.',
+        });
+        continue;
+      }
+      const subElig = classifyAllocationSubjectEligibility({ subject: sub });
+      if (!subElig.eligible) {
+        skippedReasons.push({
+          courseCode: raw.subjectCode,
+          reason:
+            subElig.reason ||
+            'Practical and Research Project subjects are excluded from Faculty Allocation.',
+        });
+        continue;
+      }
+      const programme = (raw.programme || '').trim();
+      const regulation = (raw.regulation || '').trim();
+      const academicYear = (raw.academicYear || '').trim();
+      const batch = (raw.batch || '').trim();
+      const semester = raw.semester ?? sub.semester;
+      if (!programme || !regulation || !academicYear || !batch || !semester) {
+        skippedReasons.push({
+          courseCode: raw.subjectCode,
+          reason: 'Academic Context (Programme, Regulation, Academic Year, Batch, Semester) must be confirmed before publishing.',
+        });
+        continue;
+      }
+
+      const year = raw.year ?? sub.year ?? Math.ceil(semester / 2);
+      const contextKey = buildAllocationContextKey({
+        programme,
+        regulation,
+        academicYear,
+        batch,
+        semester,
+      });
+
+      const canonicalDocId = buildAllocationDocId(contextKey, sub.id);
+      const facultyUid = buildDeterministicFacultyUid(canonicalCode || profile.username, profile.authUid);
+
+      const priorContextHistory = existingHistory.filter((h) => h.contextKey === contextKey);
+      const priorPublishedInContext = existingAllocations.filter(
+        (a) => a.approved && (!a.allocationStatus || a.allocationStatus === 'published') && a.contextKey === contextKey
+      );
+      const maxVersion = Math.max(
+        0,
+        ...priorContextHistory.map((h) => h.publishedVersion),
+        ...priorPublishedInContext.map((a) => a.publishedVersion ?? 1)
+      );
+      const nextVersion = maxVersion + 1;
+
+      const publishedRecord: SubjectAllocation = {
+        ...raw,
+        id: canonicalDocId,
+        contextKey,
+        programme,
+        regulation,
+        year,
+        semester,
+        facultyProfileId: profile.id,
+        facultyCode: canonicalCode,
+        facultyUid,
+        facultyEmail: profile.email.toLowerCase().slice(0, 254),
+        facultyUsername: canonicalCode,
+        facultyDisplayName: profile.fullName.slice(0, 160),
+        subjectId: sub.id,
+        subjectCode: sub.code.slice(0, 40),
+        subjectName: sub.name.slice(0, 260),
+        credits: sub.credits,
+        batch,
+        academicYear,
+        approved: true,
+        allocationStatus: 'published',
+        publishedVersion: nextVersion,
+        curriculumMappingStatus: 'matched',
+        academicContextStatus: 'verified',
+        updatedBy: actor,
+        updatedAt: now,
+        publishedBy: actor,
+        publishedAt: now,
+      };
+
+      publishedAllocations.push(publishedRecord);
+      if (raw.id !== canonicalDocId) {
+        staleImportedIdsToDelete.push(raw.id);
+      }
+
+      const bucket = byContext.get(contextKey) ?? {
+        programme,
+        regulation,
+        academicYear,
+        batch,
+        semester,
+        year,
+        records: [],
+      };
+      bucket.records.push(publishedRecord);
+      byContext.set(contextKey, bucket);
+    }
+
+    if (publishedAllocations.length === 0) {
+      return {
+        publishedCount: 0,
+        publishedAllocations: [],
+        historyRecords: [],
+        skippedReasons,
+      };
+    }
+
+    const historyRecords: AllocationHistoryRecord[] = [];
+    for (const [contextKey, bucket] of byContext.entries()) {
+      const priorContextHistory = existingHistory.filter((h) => h.contextKey === contextKey);
+      const version = Math.max(
+        1,
+        ...bucket.records.map((r) => r.publishedVersion ?? 1),
+        ...priorContextHistory.map((h) => h.publishedVersion + 1)
+      );
+
+      // Merge newly published records with existing active published allocations in the same context
+      const mergedEntriesBySub = new Map<string, AllocationHistoryEntry>();
+      for (const ex of existingAllocations) {
+        if (
+          ex.approved &&
+          (!ex.allocationStatus || ex.allocationStatus === 'published') &&
+          ex.contextKey === contextKey &&
+          ex.subjectId
+        ) {
+          mergedEntriesBySub.set(ex.subjectId, {
+            subjectId: ex.subjectId,
+            subjectCode: ex.subjectCode,
+            subjectName: ex.subjectName || ex.subjectCode,
+            year: ex.year ?? bucket.year,
+            semester: ex.semester ?? bucket.semester,
+            credits: ex.credits ?? 3,
+            facultyProfileId: ex.facultyProfileId || '',
+            facultyCode: ex.facultyCode || ex.facultyUsername,
+            facultyUid: ex.facultyUid,
+            facultyEmail: ex.facultyEmail,
+            facultyUsername: ex.facultyUsername,
+            facultyDisplayName: ex.facultyDisplayName || ex.facultyUsername,
+            allocationStatus: 'published',
+          });
+        }
+      }
+      for (const pub of bucket.records) {
+        pub.publishedVersion = version;
+        mergedEntriesBySub.set(pub.subjectId, {
+          subjectId: pub.subjectId,
+          subjectCode: pub.subjectCode,
+          subjectName: pub.subjectName || pub.subjectCode,
+          year: pub.year ?? bucket.year,
+          semester: pub.semester ?? bucket.semester,
+          credits: pub.credits ?? 3,
+          facultyProfileId: pub.facultyProfileId || '',
+          facultyCode: pub.facultyCode || pub.facultyUsername,
+          facultyUid: pub.facultyUid,
+          facultyEmail: pub.facultyEmail,
+          facultyUsername: pub.facultyUsername,
+          facultyDisplayName: pub.facultyDisplayName || pub.facultyUsername,
+          allocationStatus: 'published',
+        });
+      }
+
+      historyRecords.push({
+        id: buildAllocationHistoryId(contextKey, version),
+        contextKey,
+        programme: bucket.programme,
+        regulation: bucket.regulation,
+        academicYear: bucket.academicYear,
+        batch: bucket.batch,
+        year: bucket.year,
+        semester: bucket.semester,
+        publishedVersion: version,
+        allocationStatus: 'published',
+        entries: Array.from(mergedEntriesBySub.values()),
+        createdBy: priorContextHistory[0]?.createdBy || actor,
+        modifiedBy: actor,
+        publishedBy: actor,
+        createdAt: priorContextHistory[0]?.createdAt || now,
+        updatedAt: now,
+        publishedAt: now,
+        notes: notes?.trim() ? notes.trim() : 'Published from imported institutional subject allotments',
+      });
+    }
+
+    // Persist locally first
+    for (const staleId of staleImportedIdsToDelete) {
+      await examRepository.deleteAllocation(staleId);
+    }
+    await examRepository.saveAllocationsBulk(publishedAllocations);
+    await examRepository.saveAllocationHistoryBulk(historyRecords);
+
+    // Sync to Firestore
+    if (isCloudSyncEnabled(adminUser)) {
+      for (const staleId of staleImportedIdsToDelete) {
+        if (!isOnline()) {
+          await queueMutation('allocations', staleId, 'delete');
+        } else {
+          try {
+            await deleteDoc(doc(db, 'allocations', staleId));
+            await examRepository.removePendingSync(`allocations:${staleId}`);
+          } catch (err) {
+            await queueMutation('allocations', staleId, 'delete', undefined, undefined, String(err));
+          }
+        }
+      }
+      for (const rec of publishedAllocations) {
+        if (!isOnline()) {
+          await queueMutation('allocations', rec.id, 'upsert', rec);
+        } else {
+          try {
+            await setDoc(doc(db, 'allocations', rec.id), stripUndefined(rec));
+            await examRepository.removePendingSync(`allocations:${rec.id}`);
+          } catch (err) {
+            await queueMutation('allocations', rec.id, 'upsert', rec, undefined, String(err));
+          }
+        }
+      }
+      for (const hist of historyRecords) {
+        if (!isOnline()) {
+          await queueMutation('allocationHistory', hist.id, 'upsert', hist);
+        } else {
+          try {
+            await setDoc(doc(db, 'allocationHistory', hist.id), stripUndefined(hist));
+            await examRepository.removePendingSync(`allocationHistory:${hist.id}`);
+          } catch (err) {
+            await queueMutation('allocationHistory', hist.id, 'upsert', hist, undefined, String(err));
+          }
+        }
+      }
+    }
+
+    return {
+      publishedCount: publishedAllocations.length,
+      publishedAllocations,
+      historyRecords,
+      skippedReasons,
+    };
+  },
+
+  /**
+   * Reassigns the primary faculty member on an existing eligible Theory subject allocation
+   * (whether currently published or unpublished) in-place without creating duplicate allocation
+   * records or modifying Faculty Master / Academic Curriculum / historical exam records.
+   *
+   * - For published allocations: preserves published status, increments publishedVersion,
+   *   immediately grants Faculty Portal access to the new faculty, and immediately removes
+   *   active allocation access for the previous faculty while preserving historical authorship.
+   * - Records an immutable audit entry in `allocationHistory` capturing previous faculty,
+   *   new faculty, subject, academic context, administrator, and timestamp.
+   */
+  async reassignFacultyAllocationWithSync(params: {
+    allocation: SubjectAllocation;
+    newFaculty: FacultyProfile | null;
+    subjects: Subject[];
+    existingAllocations: SubjectAllocation[];
+    existingHistory: AllocationHistoryRecord[];
+    adminUser: AuthUser;
+    reason?: string;
+  }): Promise<{
+    updatedAllocation: SubjectAllocation;
+    historyRecord: AllocationHistoryRecord;
+    previousFacultyLabel: string;
+    newFacultyLabel: string;
+  }> {
+    const {
+      allocation,
+      newFaculty,
+      subjects,
+      existingAllocations,
+      existingHistory,
+      adminUser,
+      reason,
+    } = params;
+
+    if (adminUser.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can reassign faculty allocations.');
+    }
+
+    const linkedSubject = allocation.subjectId
+      ? subjects.find((s) => s.id === allocation.subjectId) ?? null
+      : null;
+    const elig = classifyAllocationRecordEligibility(allocation, linkedSubject);
+    if (!elig.eligible) {
+      throw new Error(
+        elig.reason ||
+          'Practical and Research Project subjects are excluded from Faculty Allocation.'
+      );
+    }
+
+    const wasPublished = isPublishedActiveAllocation(allocation);
+
+    if (wasPublished && !newFaculty) {
+      throw new Error(
+        'A published allocation must remain assigned to an active faculty member. Use Unpublish to revoke active portal access.'
+      );
+    }
+
+    if (newFaculty) {
+      if (!newFaculty.active) {
+        throw new Error(
+          `Cannot assign inactive faculty member (${newFaculty.fullName}). Select an active Faculty Master profile.`
+        );
+      }
+      if (!normalizeFacultyId(newFaculty.facultyCode)) {
+        throw new Error(
+          `Selected faculty member (${newFaculty.fullName}) is missing a Faculty ID in Faculty Master.`
+        );
+      }
+    }
+
+    const now = new Date().toISOString();
+    const actor = (adminUser.displayName || adminUser.username || 'Admin').slice(0, 160);
+
+    const previousFacultyLabel = allocation.facultyProfileId || allocation.facultyDisplayName || allocation.facultyCode
+      ? formatFacultyDisplayWithId(
+          allocation.facultyDisplayName,
+          allocation.facultyCode,
+          allocation.facultyUsername
+        )
+      : 'Not Allocated';
+
+    const canonicalNewCode = newFaculty ? normalizeFacultyId(newFaculty.facultyCode) : '';
+    const newFacultyLabel = newFaculty
+      ? formatFacultyDisplayWithId(newFaculty.fullName, canonicalNewCode, newFaculty.username)
+      : 'Not Allocated';
+
+    const hasRealContext = Boolean(
+      allocation.programme?.trim() &&
+        allocation.regulation?.trim() &&
+        allocation.academicYear?.trim() &&
+        allocation.batch?.trim() &&
+        (allocation.semester ?? linkedSubject?.semester)
+    );
+
+    const effectiveProgramme = (allocation.programme || linkedSubject?.programme || '').trim();
+    const effectiveRegulation = (allocation.regulation || linkedSubject?.regulation || '').trim();
+    const effectiveAY = (allocation.academicYear || linkedSubject?.academicYear || '').trim();
+    const effectiveBatch = (allocation.batch || '').trim();
+    const effectiveSemester = Math.min(
+      16,
+      Math.max(1, Number(allocation.semester ?? linkedSubject?.semester ?? 1))
+    );
+    const effectiveYear = Math.min(
+      8,
+      Math.max(1, Number(allocation.year ?? linkedSubject?.year ?? Math.ceil(effectiveSemester / 2)))
+    );
+
+    const realContextKey = hasRealContext
+      ? allocation.contextKey ||
+        buildAllocationContextKey({
+          programme: effectiveProgramme,
+          regulation: effectiveRegulation,
+          academicYear: effectiveAY,
+          batch: effectiveBatch,
+          semester: effectiveSemester,
+        })
+      : null;
+
+    const historyContextKey =
+      wasPublished && realContextKey
+        ? realContextKey
+        : `audit_reassign_${sanitizeFirestoreIdSegment(allocation.id).slice(0, 88)}`;
+
+    const priorContextHistory = existingHistory.filter((h) => h.contextKey === historyContextKey);
+    const priorPublishedInContext =
+      wasPublished && realContextKey
+        ? existingAllocations.filter(
+            (a) => isPublishedActiveAllocation(a) && a.contextKey === realContextKey
+          )
+        : [];
+    const maxVersion = Math.max(
+      0,
+      ...priorContextHistory.map((h) => h.publishedVersion),
+      ...priorPublishedInContext.map((a) => a.publishedVersion ?? 1)
+    );
+    const nextVersion = Math.min(1000, maxVersion + 1);
+
+    const updatedAllocation: SubjectAllocation = {
+      ...allocation,
+      facultyProfileId: newFaculty ? newFaculty.id : undefined,
+      facultyCode: newFaculty ? canonicalNewCode : undefined,
+      facultyUid: newFaculty
+        ? buildDeterministicFacultyUid(canonicalNewCode || newFaculty.username, newFaculty.authUid)
+        : '',
+      facultyEmail: newFaculty ? newFaculty.email.toLowerCase().slice(0, 254) : '',
+      facultyUsername: newFaculty ? canonicalNewCode : '',
+      facultyDisplayName: newFaculty ? newFaculty.fullName.slice(0, 160) : undefined,
+      matchStatus: newFaculty ? 'admin_resolved' : 'not_allocated',
+      approved: wasPublished,
+      allocationStatus: wasPublished
+        ? 'published'
+        : newFaculty
+        ? 'draft'
+        : 'not_allocated',
+      publishedVersion: wasPublished ? nextVersion : allocation.publishedVersion,
+      updatedBy: actor,
+      updatedAt: now,
+      publishedBy: wasPublished ? actor : allocation.publishedBy,
+      publishedAt: wasPublished ? now : allocation.publishedAt,
+    };
+
+    // Build audit history snapshot (for published contexts include all active context entries)
+    const entriesBySub = new Map<string, AllocationHistoryEntry>();
+    if (wasPublished && realContextKey) {
+      for (const ex of existingAllocations) {
+        if (
+          ex.id !== updatedAllocation.id &&
+          isPublishedActiveAllocation(ex) &&
+          ex.contextKey === realContextKey &&
+          ex.subjectId
+        ) {
+          entriesBySub.set(ex.subjectId, {
+            subjectId: ex.subjectId,
+            subjectCode: ex.subjectCode,
+            subjectName: ex.subjectName || ex.subjectCode,
+            year: ex.year ?? effectiveYear,
+            semester: ex.semester ?? effectiveSemester,
+            credits: ex.credits ?? 3,
+            facultyProfileId: ex.facultyProfileId || '',
+            facultyCode: ex.facultyCode || ex.facultyUsername,
+            facultyUid: ex.facultyUid,
+            facultyEmail: ex.facultyEmail,
+            facultyUsername: ex.facultyUsername,
+            facultyDisplayName: ex.facultyDisplayName || ex.facultyUsername,
+            allocationStatus: 'published',
+          });
+        }
+      }
+    }
+
+    entriesBySub.set(updatedAllocation.subjectId || updatedAllocation.subjectCode, {
+      subjectId: updatedAllocation.subjectId || updatedAllocation.id,
+      subjectCode: updatedAllocation.subjectCode,
+      subjectName: updatedAllocation.subjectName || updatedAllocation.subjectCode,
+      year: effectiveYear,
+      semester: effectiveSemester,
+      credits: updatedAllocation.credits ?? linkedSubject?.credits ?? 3,
+      facultyProfileId: updatedAllocation.facultyProfileId || '',
+      facultyCode: updatedAllocation.facultyCode || updatedAllocation.facultyUsername || 'UNASSIGNED',
+      facultyUid: updatedAllocation.facultyUid || 'unassigned',
+      facultyEmail: updatedAllocation.facultyEmail || '',
+      facultyUsername: updatedAllocation.facultyUsername || 'unassigned',
+      facultyDisplayName: updatedAllocation.facultyDisplayName || 'Not Allocated',
+      allocationStatus: 'published',
+    });
+
+    const trimmedReason = reason?.trim();
+    const auditNote = [
+      `Faculty Reassignment (${wasPublished ? 'Published' : 'Unpublished'}):`,
+      `${updatedAllocation.subjectCode} (${updatedAllocation.subjectName || updatedAllocation.subjectCode})`,
+      `reassigned from ${previousFacultyLabel} to ${newFacultyLabel}`,
+      `by ${actor} on ${now}.`,
+      trimmedReason ? `Reason: ${trimmedReason}` : '',
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .slice(0, 990);
+
+    const historyRecord: AllocationHistoryRecord = {
+      id: buildAllocationHistoryId(historyContextKey, nextVersion),
+      contextKey: historyContextKey,
+      programme: (effectiveProgramme || 'Context Pending').slice(0, 120),
+      regulation: (effectiveRegulation || 'Context Pending').slice(0, 120),
+      academicYear: (effectiveAY || 'Context Pending').slice(0, 40),
+      batch: (effectiveBatch || 'Context Pending').slice(0, 64),
+      year: effectiveYear,
+      semester: effectiveSemester,
+      publishedVersion: nextVersion,
+      allocationStatus: 'published',
+      entries: Array.from(entriesBySub.values()).slice(0, 100),
+      createdBy: priorContextHistory[0]?.createdBy || actor,
+      modifiedBy: actor,
+      publishedBy: actor,
+      createdAt: priorContextHistory[0]?.createdAt || now,
+      updatedAt: now,
+      publishedAt: now,
+      notes: auditNote,
+    };
+
+    // Persist locally first
+    await examRepository.saveAllocation(updatedAllocation);
+    await examRepository.saveAllocationHistory(historyRecord);
+
+    // Sync to Firestore
+    if (isCloudSyncEnabled(adminUser)) {
+      if (!isOnline()) {
+        await queueMutation('allocations', updatedAllocation.id, 'upsert', updatedAllocation);
+        await queueMutation('allocationHistory', historyRecord.id, 'upsert', historyRecord);
+      } else {
+        try {
+          await setDoc(doc(db, 'allocations', updatedAllocation.id), stripUndefined(updatedAllocation));
+          await examRepository.removePendingSync(`allocations:${updatedAllocation.id}`);
+        } catch (err) {
+          await queueMutation(
+            'allocations',
+            updatedAllocation.id,
+            'upsert',
+            updatedAllocation,
+            undefined,
+            String(err)
+          );
+        }
+        try {
+          await setDoc(doc(db, 'allocationHistory', historyRecord.id), stripUndefined(historyRecord));
+          await examRepository.removePendingSync(`allocationHistory:${historyRecord.id}`);
+        } catch (err) {
+          await queueMutation(
+            'allocationHistory',
+            historyRecord.id,
+            'upsert',
+            historyRecord,
+            undefined,
+            String(err)
+          );
+        }
+      }
+    }
+
+    return {
+      updatedAllocation,
+      historyRecord,
+      previousFacultyLabel,
+      newFacultyLabel,
+    };
+  },
+
+  /**
+   * Unpublishes one or more currently published eligible Theory allocations in-place
+   * (`approved: false`, `allocationStatus: 'draft'`), immediately revoking Faculty Portal
+   * access while retaining the allocation records and all historical questions/submissions.
+   * Records an immutable audit trail entry in `allocationHistory`.
+   */
+  async unpublishAllocationsWithSync(params: {
+    targetAllocations: SubjectAllocation[];
+    subjects: Subject[];
+    existingHistory: AllocationHistoryRecord[];
+    adminUser: AuthUser;
+    notes?: string;
+  }): Promise<{
+    unpublishedCount: number;
+    unpublishedAllocations: SubjectAllocation[];
+    historyRecords: AllocationHistoryRecord[];
+    skippedReasons: { courseCode: string; reason: string }[];
+  }> {
+    const { targetAllocations, subjects, existingHistory, adminUser, notes } = params;
+
+    if (adminUser.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can unpublish faculty allocations.');
+    }
+
+    const now = new Date().toISOString();
+    const actor = (adminUser.displayName || adminUser.username || 'Admin').slice(0, 160);
+    const subjectById = new Map(subjects.map((s) => [s.id, s]));
+
+    const unpublishedAllocations: SubjectAllocation[] = [];
+    const skippedReasons: { courseCode: string; reason: string }[] = [];
+
+    const byAuditContext = new Map<
+      string,
+      {
+        programme: string;
+        regulation: string;
+        academicYear: string;
+        batch: string;
+        semester: number;
+        year: number;
+        records: SubjectAllocation[];
+      }
+    >();
+
+    for (const raw of targetAllocations) {
+      if (!isPublishedActiveAllocation(raw)) {
+        skippedReasons.push({
+          courseCode: raw.subjectCode,
+          reason: 'Allocation is not currently published.',
+        });
+        continue;
+      }
+      const sub = raw.subjectId ? subjectById.get(raw.subjectId) ?? null : null;
+      const elig = classifyAllocationRecordEligibility(raw, sub);
+      if (!elig.eligible) {
+        skippedReasons.push({
+          courseCode: raw.subjectCode,
+          reason:
+            elig.reason ||
+            'Practical and Research Project subjects are excluded from Faculty Allocation.',
+        });
+        continue;
+      }
+
+      const updated: SubjectAllocation = {
+        ...raw,
+        approved: false,
+        allocationStatus: 'draft',
+        updatedBy: actor,
+        updatedAt: now,
+      };
+      unpublishedAllocations.push(updated);
+
+      const programme = (raw.programme || sub?.programme || 'Context Pending').trim().slice(0, 120);
+      const regulation = (raw.regulation || sub?.regulation || 'Context Pending').trim().slice(0, 120);
+      const academicYear = (raw.academicYear || sub?.academicYear || 'Context Pending').trim().slice(0, 40);
+      const batch = (raw.batch || 'Context Pending').trim().slice(0, 64);
+      const semester = Math.min(16, Math.max(1, Number(raw.semester ?? sub?.semester ?? 1)));
+      const year = Math.min(8, Math.max(1, Number(raw.year ?? sub?.year ?? Math.ceil(semester / 2))));
+      const baseKey = raw.contextKey || buildAllocationContextKey({
+        programme,
+        regulation,
+        academicYear,
+        batch,
+        semester,
+      });
+      const auditContextKey = `audit_unpub_${sanitizeFirestoreIdSegment(baseKey).slice(0, 88)}`;
+
+      const bucket = byAuditContext.get(auditContextKey) ?? {
+        programme,
+        regulation,
+        academicYear,
+        batch,
+        semester,
+        year,
+        records: [],
+      };
+      bucket.records.push(raw);
+      byAuditContext.set(auditContextKey, bucket);
+    }
+
+    if (unpublishedAllocations.length === 0) {
+      return {
+        unpublishedCount: 0,
+        unpublishedAllocations: [],
+        historyRecords: [],
+        skippedReasons,
+      };
+    }
+
+    const historyRecords: AllocationHistoryRecord[] = [];
+    for (const [auditContextKey, bucket] of byAuditContext.entries()) {
+      const priorHistory = existingHistory.filter((h) => h.contextKey === auditContextKey);
+      const maxVersion = Math.max(0, ...priorHistory.map((h) => h.publishedVersion));
+      const nextVersion = Math.min(1000, maxVersion + 1);
+
+      const codesSummary = bucket.records
+        .map((r) => `${r.subjectCode} (${formatFacultyDisplayWithId(r.facultyDisplayName, r.facultyCode, r.facultyUsername)})`)
+        .join(', ');
+      const trimmedNote = notes?.trim();
+      const auditNote = [
+        `Allocation Unpublished (${bucket.records.length} subject${bucket.records.length === 1 ? '' : 's'}):`,
+        codesSummary,
+        `by ${actor} on ${now}. Faculty Portal access revoked until re-published.`,
+        trimmedNote ? `Note: ${trimmedNote}` : '',
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .slice(0, 990);
+
+      historyRecords.push({
+        id: buildAllocationHistoryId(auditContextKey, nextVersion),
+        contextKey: auditContextKey,
+        programme: bucket.programme,
+        regulation: bucket.regulation,
+        academicYear: bucket.academicYear,
+        batch: bucket.batch,
+        year: bucket.year,
+        semester: bucket.semester,
+        publishedVersion: nextVersion,
+        allocationStatus: 'published',
+        entries: bucket.records.slice(0, 100).map((r) => ({
+          subjectId: r.subjectId || r.id,
+          subjectCode: r.subjectCode,
+          subjectName: r.subjectName || r.subjectCode,
+          year: r.year ?? bucket.year,
+          semester: r.semester ?? bucket.semester,
+          credits: r.credits ?? 3,
+          facultyProfileId: r.facultyProfileId || '',
+          facultyCode: r.facultyCode || r.facultyUsername || 'UNASSIGNED',
+          facultyUid: r.facultyUid || 'unassigned',
+          facultyEmail: r.facultyEmail || '',
+          facultyUsername: r.facultyUsername || 'unassigned',
+          facultyDisplayName: r.facultyDisplayName || r.facultyUsername || 'Not Allocated',
+          allocationStatus: 'published',
+        })),
+        createdBy: priorHistory[0]?.createdBy || actor,
+        modifiedBy: actor,
+        publishedBy: actor,
+        createdAt: priorHistory[0]?.createdAt || now,
+        updatedAt: now,
+        publishedAt: now,
+        notes: auditNote,
+      });
+    }
+
+    await examRepository.saveAllocationsBulk(unpublishedAllocations);
+    await examRepository.saveAllocationHistoryBulk(historyRecords);
+
+    if (isCloudSyncEnabled(adminUser)) {
+      for (const rec of unpublishedAllocations) {
+        if (!isOnline()) {
+          await queueMutation('allocations', rec.id, 'upsert', rec);
+        } else {
+          try {
+            await setDoc(doc(db, 'allocations', rec.id), stripUndefined(rec));
+            await examRepository.removePendingSync(`allocations:${rec.id}`);
+          } catch (err) {
+            await queueMutation('allocations', rec.id, 'upsert', rec, undefined, String(err));
+          }
+        }
+      }
+      for (const hist of historyRecords) {
+        if (!isOnline()) {
+          await queueMutation('allocationHistory', hist.id, 'upsert', hist);
+        } else {
+          try {
+            await setDoc(doc(db, 'allocationHistory', hist.id), stripUndefined(hist));
+            await examRepository.removePendingSync(`allocationHistory:${hist.id}`);
+          } catch (err) {
+            await queueMutation('allocationHistory', hist.id, 'upsert', hist, undefined, String(err));
+          }
+        }
+      }
+    }
+
+    return {
+      unpublishedCount: unpublishedAllocations.length,
+      unpublishedAllocations,
+      historyRecords,
+      skippedReasons,
+    };
+  },
+
+  async deleteAllocationWithSync(id: string, user: AuthUser): Promise<void> {
+    if (user.role !== 'admin') {
+      throw new Error('Only administrators can delete faculty allocations.');
+    }
+    await examRepository.deleteAllocation(id);
+    if (!isCloudSyncEnabled(user)) return;
+    if (!isOnline()) {
+      await queueMutation('allocations', id, 'delete');
+      return;
+    }
+    try {
+      await deleteDoc(doc(db, 'allocations', id));
+    } catch (err) {
+      await queueMutation('allocations', id, 'delete', undefined, undefined, String(err));
+    }
+  },
+
+  /**
+   * Saves an Admin-only unpublished allocation draft. Never writes to `/allocations`
+   * so Faculty Portal access remains completely unaffected until explicit publication.
+   */
+  async saveAllocationDraftWithSync(draft: AllocationDraft, adminUser: AuthUser): Promise<void> {
+    if (adminUser.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can save allocation drafts.');
+    }
+    await examRepository.saveAllocationDraft(draft);
+    if (!isCloudSyncEnabled(adminUser)) return;
+    if (!isOnline()) {
+      await queueMutation('allocationDrafts', draft.id, 'upsert', draft);
+      return;
+    }
+    try {
+      await setDoc(doc(db, 'allocationDrafts', draft.id), stripUndefined(draft));
+      await examRepository.removePendingSync(`allocationDrafts:${draft.id}`);
+    } catch (err) {
+      await queueMutation('allocationDrafts', draft.id, 'upsert', draft, undefined, String(err));
+    }
+  },
+
+  async deleteAllocationDraftWithSync(contextKey: string, adminUser: AuthUser): Promise<void> {
+    if (adminUser.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can clear allocation drafts.');
+    }
+    await examRepository.deleteAllocationDraft(contextKey);
+    if (!isCloudSyncEnabled(adminUser)) return;
+    if (!isOnline()) {
+      await queueMutation('allocationDrafts', contextKey, 'delete');
+      return;
+    }
+    try {
+      await deleteDoc(doc(db, 'allocationDrafts', contextKey));
+      await examRepository.removePendingSync(`allocationDrafts:${contextKey}`);
+    } catch (err) {
+      await queueMutation('allocationDrafts', contextKey, 'delete', undefined, undefined, String(err));
+    }
+  },
+
+  /**
+   * Validates and publishes the complete allocation for a specific academic context:
+   * - Enforces uniqueness per Programme + Regulation + Academic Year + Batch + Semester + Subject ID
+   * - Removes superseded/duplicate active records in that context so reassigned faculty lose access immediately
+   * - Writes an immutable AllocationHistoryRecord version snapshot (never alters prior history)
+   * - Clears the working AllocationDraft for this context
+   */
+  async publishAllocationContextWithSync(params: {
+    context: ResolvedAllocationContext;
+    contextSubjects: Subject[];
+    entries: AllocationDraftEntry[];
+    facultyProfiles: FacultyProfile[];
+    existingAllocations: SubjectAllocation[];
+    existingHistory: AllocationHistoryRecord[];
+    allSubjects: Subject[];
+    adminUser: AuthUser;
+    notes?: string;
+  }): Promise<{
+    publishedAllocations: SubjectAllocation[];
+    historyRecord: AllocationHistoryRecord;
+  }> {
+    const {
+      context,
+      contextSubjects,
+      entries,
+      facultyProfiles,
+      existingAllocations,
+      existingHistory,
+      allSubjects,
+      adminUser,
+      notes,
+    } = params;
+
+    if (adminUser.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can publish faculty allocations.');
+    }
+
+    const validation = validateAllocationForPublish(
+      context,
+      contextSubjects,
+      entries,
+      facultyProfiles,
+      existingAllocations
+    );
+    if (!validation.valid) {
+      throw new Error(
+        `Cannot publish allocation: ${validation.issues
+          .map((i) => `${i.subjectCode}: ${i.reason}`)
+          .join(' | ')}`
+      );
+    }
+
+    const now = new Date().toISOString();
+    const actor = adminUser.displayName || adminUser.username;
+    const facultyById = new Map(facultyProfiles.map((f) => [f.id, f]));
+    const entryBySubjectId = new Map(entries.map((e) => [e.subjectId, e]));
+
+    const priorContextAllocs = getPublishedAllocationsForContext(
+      existingAllocations,
+      allSubjects,
+      context
+    );
+    const priorHistoryForContext = existingHistory.filter(
+      (h) => h.contextKey === context.contextKey
+    );
+    const maxVersion = Math.max(
+      0,
+      ...priorHistoryForContext.map((h) => h.publishedVersion),
+      ...priorContextAllocs.map((a) => a.publishedVersion ?? 1)
+    );
+    const nextVersion = maxVersion + 1;
+
+    const publishedAllocations: SubjectAllocation[] = [];
+    const historyEntries: AllocationHistoryEntry[] = [];
+
+    for (const sub of contextSubjects) {
+      const entry = entryBySubjectId.get(sub.id)!;
+      const profile = facultyById.get(entry.facultyProfileId!)!;
+      const docId = buildAllocationDocId(context.contextKey, sub.id);
+      const priorMatch = priorContextAllocs.find((a) => a.subjectId === sub.id);
+      const canonicalCode = normalizeFacultyId(profile.facultyCode);
+      const facultyUid = buildDeterministicFacultyUid(canonicalCode || profile.username, profile.authUid);
+
+      const allocRecord: SubjectAllocation = {
+        id: docId,
+        contextKey: context.contextKey,
+        programme: context.programme,
+        regulation: context.regulation,
+        year: sub.year,
+        semester: context.semester,
+        facultyProfileId: profile.id,
+        facultyCode: canonicalCode,
+        facultyUid,
+        facultyEmail: profile.email.toLowerCase(),
+        facultyUsername: canonicalCode,
+        facultyDisplayName: profile.fullName,
+        subjectId: sub.id,
+        subjectCode: sub.code,
+        subjectName: sub.name,
+        credits: sub.credits,
+        batch: context.batch,
+        academicYear: context.academicYear,
+        approved: true,
+        allocationStatus: 'published',
+        publishedVersion: nextVersion,
+        createdBy: priorMatch?.createdBy || actor,
+        createdAt: priorMatch?.createdAt || now,
+        updatedBy: actor,
+        updatedAt: now,
+        publishedBy: actor,
+        publishedAt: now,
+      };
+
+      publishedAllocations.push(allocRecord);
+      historyEntries.push({
+        subjectId: sub.id,
+        subjectCode: sub.code,
+        subjectName: sub.name,
+        year: sub.year,
+        semester: context.semester,
+        credits: sub.credits,
+        facultyProfileId: profile.id,
+        facultyCode: canonicalCode,
+        facultyUid,
+        facultyEmail: profile.email.toLowerCase(),
+        facultyUsername: canonicalCode,
+        facultyDisplayName: profile.fullName,
+        allocationStatus: 'published',
+      });
+    }
+
+    const historyRecord: AllocationHistoryRecord = {
+      id: buildAllocationHistoryId(context.contextKey, nextVersion),
+      contextKey: context.contextKey,
+      programme: context.programme,
+      regulation: context.regulation,
+      academicYear: context.academicYear,
+      batch: context.batch,
+      year: context.year,
+      semester: context.semester,
+      publishedVersion: nextVersion,
+      allocationStatus: 'published',
+      entries: historyEntries,
+      createdBy: priorHistoryForContext[0]?.createdBy || actor,
+      modifiedBy: actor,
+      publishedBy: actor,
+      createdAt: priorHistoryForContext[0]?.createdAt || now,
+      updatedAt: now,
+      publishedAt: now,
+      notes: notes?.trim() ? notes.trim() : null,
+    };
+
+    // Clean up any legacy or superseded allocation doc IDs for this exact context,
+    // plus any unpublished imported placeholder records whose subject was just published
+    const newDocIds = new Set(publishedAllocations.map((a) => a.id));
+    const publishedSubIds = new Set(contextSubjects.map((s) => s.id));
+    const publishedCodeKeys = new Set(
+      contextSubjects.map((s) => s.code.trim().replace(/\s+/g, ' ').toUpperCase())
+    );
+    const supersededImportedIds = existingAllocations
+      .filter(
+        (a) =>
+          !isPublishedActiveAllocation(a) &&
+          !newDocIds.has(a.id) &&
+          ((a.subjectId && publishedSubIds.has(a.subjectId)) ||
+            publishedCodeKeys.has((a.subjectCode || '').trim().replace(/\s+/g, ' ').toUpperCase()))
+      )
+      .map((a) => a.id);
+    const staleDocIds = Array.from(
+      new Set([
+        ...priorContextAllocs.map((a) => a.id).filter((id) => !newDocIds.has(id)),
+        ...supersededImportedIds,
+      ])
+    );
+
+    // Persist locally first
+    for (const staleId of staleDocIds) {
+      await examRepository.deleteAllocation(staleId);
+    }
+    await examRepository.saveAllocationsBulk(publishedAllocations);
+    await examRepository.saveAllocationHistory(historyRecord);
+    await examRepository.deleteAllocationDraft(context.contextKey);
+
+    // Sync to Firestore
+    if (isCloudSyncEnabled(adminUser)) {
+      for (const staleId of staleDocIds) {
+        if (!isOnline()) {
+          await queueMutation('allocations', staleId, 'delete');
+        } else {
+          try {
+            await deleteDoc(doc(db, 'allocations', staleId));
+          } catch (err) {
+            await queueMutation('allocations', staleId, 'delete', undefined, undefined, String(err));
+          }
+        }
+      }
+
+      for (const rec of publishedAllocations) {
+        if (!isOnline()) {
+          await queueMutation('allocations', rec.id, 'upsert', rec);
+        } else {
+          try {
+            await setDoc(doc(db, 'allocations', rec.id), stripUndefined(rec));
+            await examRepository.removePendingSync(`allocations:${rec.id}`);
+          } catch (err) {
+            await queueMutation('allocations', rec.id, 'upsert', rec, undefined, String(err));
+          }
+        }
+      }
+
+      if (!isOnline()) {
+        await queueMutation('allocationHistory', historyRecord.id, 'upsert', historyRecord);
+        await queueMutation('allocationDrafts', context.contextKey, 'delete');
+      } else {
+        try {
+          await setDoc(
+            doc(db, 'allocationHistory', historyRecord.id),
+            stripUndefined(historyRecord)
+          );
+          await examRepository.removePendingSync(`allocationHistory:${historyRecord.id}`);
+        } catch (err) {
+          await queueMutation(
+            'allocationHistory',
+            historyRecord.id,
+            'upsert',
+            historyRecord,
+            undefined,
+            String(err)
+          );
+        }
+        try {
+          await deleteDoc(doc(db, 'allocationDrafts', context.contextKey));
+          await examRepository.removePendingSync(`allocationDrafts:${context.contextKey}`);
+        } catch {
+          // Draft may not have existed in cloud if published directly
+        }
+      }
+    }
+
+    return { publishedAllocations, historyRecord };
+  },
+
+  async saveSettingsWithSync(settings: InstitutionalSettings, user: AuthUser): Promise<void> {
+    await examRepository.saveSettings(settings);
+    if (!isCloudSyncEnabled(user) || user.role !== 'admin') return;
+    if (!isOnline()) {
+      await queueMutation('settings', 'default', 'upsert', settings);
+      return;
+    }
+    try {
+      await setDoc(doc(db, 'settings', 'default'), stripUndefined(settings));
+    } catch (err) {
+      await queueMutation('settings', 'default', 'upsert', settings, undefined, String(err));
+    }
+  },
+
+  /**
+   * Submits a question paper: saves immutable versioned snapshot + locks the active draft
+   * so faculty cannot edit or resubmit until Sessional Committee Admin explicitly reopens it.
+   */
+  async submitPaperWithSync(
+    submission: SubmittedPaper,
+    activeDraft: DraftPaper,
+    usedQuestionsToProtect: QuestionRecord[],
+    user: AuthUser
+  ): Promise<{ submission: SubmittedPaper; lockedDraft: DraftPaper }> {
+    const ownerUid =
+      user.authProvider === 'firebase' && auth.currentUser?.uid
+        ? auth.currentUser.uid
+        : activeDraft.ownerUid || user.id;
+
+    const now = new Date().toISOString();
+    const isResubmission = submission.version > 1;
+    const finalSub: SubmittedPaper = {
+      ...submission,
+      ownerUid,
+      status: isResubmission ? 'resubmitted' : 'submitted',
+      isLatest: true,
+      updatedAt: now,
+    };
+
+    const lockedDraft: DraftPaper = {
+      ...activeDraft,
+      ownerUid,
+      status: 'submitted',
+      activeSubmissionId: finalSub.id,
+      revision: (activeDraft.revision ?? 1) + 1,
+      updatedAt: now,
+    };
+
+    // Preserve prior versions immutably in IndexedDB while marking them non-latest locally
+    const existingSubs = await examRepository.listSubmissions();
+    const priorSameContext = existingSubs.filter(
+      (s) =>
+        s.id !== finalSub.id &&
+        ((finalSub.examContextId && s.examContextId === finalSub.examContextId) ||
+          (s.subjectId === finalSub.subjectId &&
+            s.academicYear === finalSub.academicYear &&
+            (s.batch || 'regular') === (finalSub.batch || 'regular') &&
+            s.sessional === finalSub.sessional &&
+            (s.ownerUid || s.facultyUsername) === (finalSub.ownerUid || finalSub.facultyUsername)))
+    );
+
+    // Always persist locally first
+    if (priorSameContext.length > 0) {
+      await examRepository.saveSubmissionsBulk(
+        priorSameContext.map((p) => ({
+          ...p,
+          isLatest: false,
+          status: p.status === 'reopened' ? 'reopened' : 'superseded',
+        }))
+      );
+    }
+    await examRepository.saveSubmission(finalSub);
+    await examRepository.saveDraft(lockedDraft);
+    if (usedQuestionsToProtect.length > 0) {
+      await examRepository.saveQuestionsBulk(usedQuestionsToProtect);
+    }
+
+    if (isCloudSyncEnabled(user)) {
+      const cloudSub = prepareCloudSubmission(finalSub);
+      if (!isOnline()) {
+        await queueMutation('submissions', finalSub.id, 'upsert', cloudSub);
+        await queueMutation('drafts', lockedDraft.id, 'upsert', lockedDraft, activeDraft.revision ?? 1);
+      } else {
+        try {
+          await setDoc(doc(db, 'submissions', finalSub.id), cloudSub);
+          await setDoc(doc(db, 'drafts', lockedDraft.id), stripUndefined(lockedDraft));
+          for (const q of usedQuestionsToProtect) {
+            await setDoc(doc(db, 'questions', q.id), stripUndefined(q));
+          }
+          await examRepository.removePendingSync(`drafts:${lockedDraft.id}`);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Submission sync failed';
+          await queueMutation('submissions', finalSub.id, 'upsert', cloudSub, undefined, msg);
+          await queueMutation(
+            'drafts',
+            lockedDraft.id,
+            'upsert',
+            lockedDraft,
+            activeDraft.revision ?? 1,
+            msg
+          );
+        }
+      }
+    }
+
+    return { submission: finalSub, lockedDraft };
+  },
+
+  /**
+   * Admin-only: marks a submitted/resubmitted paper as Under Review by the Sessional Committee.
+   */
+  async startReviewSubmission(
+    submission: SubmittedPaper,
+    adminUser: AuthUser,
+    note?: string
+  ): Promise<SubmittedPaper> {
+    if (adminUser.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can start paper review.');
+    }
+    const now = new Date().toISOString();
+    const updatedSubmission: SubmittedPaper = {
+      ...submission,
+      status: 'under_review',
+      reviewedBy: adminUser.displayName || adminUser.username,
+      reviewedAt: now,
+      reviewNote: note?.trim() ? note.trim() : submission.reviewNote ?? null,
+      updatedAt: now,
+    };
+
+    await examRepository.saveSubmission(updatedSubmission);
+
+    if (isCloudSyncEnabled(adminUser)) {
+      const cloudSub = prepareCloudSubmission(updatedSubmission);
+      if (!isOnline()) {
+        await queueMutation('submissions', updatedSubmission.id, 'upsert', cloudSub);
+      } else {
+        try {
+          await setDoc(doc(db, 'submissions', updatedSubmission.id), cloudSub, { merge: true });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Review status sync failed';
+          await queueMutation('submissions', updatedSubmission.id, 'upsert', cloudSub, undefined, msg);
+        }
+      }
+    }
+
+    return updatedSubmission;
+  },
+
+  /**
+   * Admin-only: records Sessional Committee approval on the active submission version,
+   * preserving its exact frozen PDF and academic snapshots in the archive.
+   */
+  async approveSubmission(
+    submission: SubmittedPaper,
+    adminUser: AuthUser,
+    note?: string
+  ): Promise<SubmittedPaper> {
+    if (adminUser.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can approve question papers.');
+    }
+    const now = new Date().toISOString();
+    const reviewer = adminUser.displayName || adminUser.username;
+    const updatedSubmission: SubmittedPaper = {
+      ...submission,
+      status: 'approved',
+      isLatest: true,
+      reviewedBy: submission.reviewedBy || reviewer,
+      reviewedAt: submission.reviewedAt || now,
+      approvedBy: reviewer,
+      approvedAt: now,
+      approvalNote: note?.trim() ? note.trim() : null,
+      updatedAt: now,
+    };
+
+    await examRepository.saveSubmission(updatedSubmission);
+
+    if (isCloudSyncEnabled(adminUser)) {
+      const cloudSub = prepareCloudSubmission(updatedSubmission);
+      if (!isOnline()) {
+        await queueMutation('submissions', updatedSubmission.id, 'upsert', cloudSub);
+      } else {
+        try {
+          await setDoc(doc(db, 'submissions', updatedSubmission.id), cloudSub, { merge: true });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Approval sync failed';
+          await queueMutation('submissions', updatedSubmission.id, 'upsert', cloudSub, undefined, msg);
+        }
+      }
+    }
+
+    return updatedSubmission;
+  },
+
+  /**
+   * Admin-only Reopen / Return for Correction workflow:
+   * Unlocks the assigned faculty member's active paper record while keeping EVERY prior
+   * submitted version (and PDF snapshot) completely preserved for Admin inspection.
+   */
+  async reopenPaperForCorrection(
+    submission: SubmittedPaper,
+    adminUser: AuthUser,
+    note: string
+  ): Promise<{ updatedSubmission: SubmittedPaper; reopenedDraft: DraftPaper }> {
+    if (adminUser.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can return papers for correction.');
+    }
+    const trimmedNote = note.trim();
+    if (!trimmedNote) {
+      throw new Error('Please provide a correction comment or explanation before returning the paper.');
+    }
+    const now = new Date().toISOString();
+    const reviewer = adminUser.displayName || adminUser.username;
+    const updatedSubmission: SubmittedPaper = {
+      ...submission,
+      status: 'reopened',
+      reviewedBy: reviewer,
+      reviewedAt: now,
+      reopenedBy: reviewer,
+      reopenedAt: now,
+      reopenNote: trimmedNote,
+      updatedAt: now,
+    };
+
+    const targetDraftId = submission.paperSnapshot.id;
+    const existingDraft = await examRepository.getDraft(targetDraftId);
+    const baseDraft = existingDraft ?? submission.paperSnapshot;
+    const reopenedDraft: DraftPaper = {
+      ...baseDraft,
+      status: 'reopened',
+      reopenedBy: reviewer,
+      reopenedAt: now,
+      reopenNote: trimmedNote,
+      revision: (baseDraft.revision ?? 1) + 1,
+      updatedAt: now,
+    };
+
+    await examRepository.saveSubmission(updatedSubmission);
+    await examRepository.saveDraft(reopenedDraft);
+
+    if (isCloudSyncEnabled(adminUser)) {
+      const cloudSub = prepareCloudSubmission(updatedSubmission);
+      if (!isOnline()) {
+        await queueMutation('submissions', updatedSubmission.id, 'upsert', cloudSub);
+        await queueMutation('drafts', reopenedDraft.id, 'upsert', reopenedDraft, baseDraft.revision ?? 1);
+      } else {
+        try {
+          await setDoc(doc(db, 'submissions', updatedSubmission.id), cloudSub, { merge: true });
+          await setDoc(doc(db, 'drafts', reopenedDraft.id), stripUndefined(reopenedDraft), { merge: true });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Reopen sync failed';
+          await queueMutation('submissions', updatedSubmission.id, 'upsert', cloudSub, undefined, msg);
+          await queueMutation('drafts', reopenedDraft.id, 'upsert', reopenedDraft, baseDraft.revision ?? 1, msg);
+        }
+      }
+    }
+
+    return { updatedSubmission, reopenedDraft };
+  },
+
+  /**
+   * Automatically flushes queued offline changes to Firestore when connectivity resumes.
+   * Clears each local queue entry ONLY after Firestore confirms persistence.
+   */
+  async flushPendingSyncQueue(user: AuthUser): Promise<{
+    syncedCount: number;
+    remainingCount: number;
+    conflicts: DraftConflictPayload[];
+    errors: string[];
+  }> {
+    const pending = await examRepository.listPendingSync();
+    if (!isCloudSyncEnabled(user) || !isOnline() || pending.length === 0) {
+      return { syncedCount: 0, remainingCount: pending.length, conflicts: [], errors: [] };
+    }
+
+    let syncedCount = 0;
+    const conflicts: DraftConflictPayload[] = [];
+    const errors: string[] = [];
+
+    for (const item of pending) {
+      try {
+        if (item.collection === 'drafts' && item.operation === 'upsert' && item.payload) {
+          const draft = item.payload as DraftPaper;
+          const outcome = await syncEngine.saveDraftWithSync(
+            draft,
+            user,
+            item.baseRevision ?? Math.max(0, (draft.revision ?? 1) - 1)
+          );
+          if (outcome.state === 'conflict' && outcome.conflict) {
+            conflicts.push(outcome.conflict);
+            continue;
+          }
+          if (outcome.state === 'saved') {
+            await examRepository.removePendingSync(item.id);
+            syncedCount++;
+          } else if (outcome.error) {
+            errors.push(outcome.error);
+          }
+          continue;
+        }
+
+        const ref = doc(db, item.collection, item.docId);
+        if (item.operation === 'delete') {
+          await deleteDoc(ref);
+        } else if (item.payload) {
+          await setDoc(ref, stripUndefined(item.payload as Record<string, unknown>));
+        }
+        await examRepository.removePendingSync(item.id);
+        syncedCount++;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Pending sync failed';
+        errors.push(msg);
+        await examRepository.enqueuePendingSync({
+          ...item,
+          attempts: item.attempts + 1,
+          lastError: msg,
+        });
+      }
+    }
+
+    const remaining = await examRepository.listPendingSync();
+    return {
+      syncedCount,
+      remainingCount: remaining.length,
+      conflicts,
+      errors,
+    };
+  },
+};

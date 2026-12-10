@@ -1,0 +1,1283 @@
+# MASTER BUILD PROMPT – SRMCOP ExamSuite
+
+## 1. Project identity
+
+Build a fully functional web application named **SRMCOP ExamSuite**.
+
+**Subtitle:** Question Bank & Internal Examination Management System
+
+**Institution:** SRM College of Pharmacy, SRM Institute of Science and Technology (SRMIST), Kattankulathur.
+
+This application is intended for managing the common department-level question bank, internal examination question paper preparation, PDF generation and submission to the Sessional Committee.
+
+### Initial implementation scope
+
+- Programme: B.Pharm only.
+- Regulation: PCI 2026.
+- Courses: Theory subjects only.
+- Examinations: Sessional I (CLA-1) and Sessional II (CLA-2).
+- User roles: Faculty and Admin (Sessional Committee).
+- M.Pharm and Pharm.D must NOT be included in this version. They will be considered after successful B.Pharm pilot testing.
+
+The application must be functional, responsive and ready for data entry and trial testing.
+
+---
+
+# 2. CRITICAL DESIGN REQUIREMENT – FREEZE THE VISUAL LANGUAGE
+
+**The visual language has already been selected and approved. Do not redesign, reinterpret, simplify, replace or modify it.**
+
+Use the previously established Apple-inspired translucent glassmorphism design exactly throughout the application.
+
+This is the most important visual requirement.
+
+### Design identity
+
+Apple-inspired translucent glass UI – Light Edition.
+
+### Colour palette
+
+Use the following fixed colour palette:
+
+| Colour | Hex code | Purpose |
+|---|---|---|
+| Ice Cyan | #C5EDFF | Ambient background |
+| Lavender | #D8CEFF | Background gradients and glass accents |
+| Warm Peach | #FFE0D1 | Background gradients |
+| Cool Blue | #E9F2FF | Secondary surfaces |
+| Frost White | #FFFFFF | Glass cards and panels |
+| Primary Blue | #3975E8 | Primary actions |
+| Violet | #7657E8 | Secondary actions and highlights |
+| Deep Navy | #172554 | Main typography |
+| Soft Grey | #64748B | Secondary typography |
+
+### Background
+
+Create a beautiful ambient gradient background combining:
+
+- Soft cyan.
+- Lavender.
+- Warm peach.
+- Cool blue.
+
+The background should have subtle blurred gradient areas with a premium, soft, airy appearance.
+
+### Glassmorphism specifications
+
+- Translucent white glass cards.
+- Frosted glass effect with backdrop blur.
+- Subtle white borders.
+- Soft ambient shadows.
+- Layered translucent panels.
+- Floating glass navigation.
+- Rounded cards and containers.
+- Softly elevated interactive elements.
+- Pastel gradient icon backgrounds.
+- Smooth, subtle transitions.
+
+### Navigation
+
+Use translucent floating glass navigation panels, not solid dark sidebars.
+
+### Typography
+
+Use a clean, modern, Apple-inspired sans-serif font. Prefer SF Pro where available, with an appropriate system sans-serif fallback.
+
+### Buttons
+
+Use rounded glass-style buttons with blue and violet gradient accents.
+
+### Icons
+
+Use consistent modern outline icons with pastel glass icon containers.
+
+### Overall appearance
+
+The interface must feel:
+
+- Premium.
+- Modern.
+- Minimal.
+- Clean.
+- Spacious.
+- Elegant.
+- Academic and professional.
+
+### Strict visual restrictions
+
+1. Do not introduce a dark theme.
+2. Do not use dark navy solid sidebars.
+3. Do not switch to Material UI defaults.
+4. Do not use generic Bootstrap dashboard styling.
+5. Do not introduce unrelated colour schemes.
+6. Do not use flat, ordinary white dashboard cards.
+7. Do not remove the translucent glass effects.
+8. Do not use excessive gradients inside every element.
+9. Do not change the established visual language between modules.
+10. Maintain the same visual identity for Faculty and Admin portals.
+
+The Question Bank, Question Paper Builder, Admin Dashboard, PDF Preview and all other screens must use this same design system.
+
+The actual printable question paper is an exception: it must preserve the formal institutional Word template, not use glassmorphism.
+
+---
+
+# 3. AUTHENTICATION AND LOGIN
+
+Create a dedicated login page for SRMCOP ExamSuite.
+
+### Login screen
+
+Display:
+
+- SRM branding.
+- SRM COLLEGE OF PHARMACY.
+- SRMCOP ExamSuite.
+- Question Bank & Internal Examination Management System.
+- Username field.
+- Password field.
+- Show/hide password control.
+- Login button.
+
+Use the same glassmorphism design language.
+
+### Initial trial credentials
+
+Implement exactly two login accounts.
+
+**Faculty account**
+
+Username: `faculty`
+
+Password: `123`
+
+Role: Faculty
+
+**Admin account**
+
+Username: `admin`
+
+Password: `123`
+
+Role: Admin – Sessional Committee
+
+### Authentication behaviour
+
+- Automatically identify the role based on login credentials.
+- Faculty login opens the Faculty Portal.
+- Admin login opens the Sessional Committee Portal.
+- Faculty must not access Admin pages.
+- Admin must have access to all administrative modules.
+- Include logout functionality.
+- Preserve login state on page refresh.
+- Show a clear error for incorrect credentials.
+- No registration or sign-up functionality.
+- No additional login methods for this initial pilot.
+
+These are temporary development and pilot-testing credentials. Keep their authentication logic isolated so it can be replaced by secure production authentication later. Do not represent this hardcoded login as production-grade security.
+
+---
+
+# 4. DATA POLICY – ABSOLUTELY NO MOCK DATA
+
+This is a critical requirement.
+
+**Do not create any mock data, demo records, sample questions, sample faculty, sample subjects or fictional submissions.**
+
+I will populate the application during trial testing.
+
+Therefore:
+
+- Do not prepopulate the Question Bank.
+- Do not create sample question papers.
+- Do not create fictional faculty names.
+- Do not create fictional examination submissions.
+- Do not create fictional subject lists.
+- Do not create sample academic records.
+- Do not display fabricated dashboard statistics.
+- Do not create sample CLOs, POs or mappings.
+- Do not create artificial question bank counts.
+- Do not insert example questions into the database.
+
+The login credentials above are the only preconfigured user records.
+
+Initially, all academic data, questions and submissions should be empty.
+
+Use appropriate empty states such as:
+
+- No curriculum loaded yet.
+- No subjects available.
+- No questions added yet.
+- No question papers created yet.
+- No submissions received yet.
+
+Do not confuse a genuine system rule or examination pattern with mock data. The agreed B.Pharm PCI 2026 examination configurations in this prompt must be implemented as actual system rules.
+
+---
+
+# 5. TWO USER PORTALS
+
+Build two separate role-based application interfaces.
+
+## A. FACULTY PORTAL
+
+The Faculty Portal is used for:
+
+1. Viewing the complete theory subject list.
+2. Creating and managing questions.
+3. Accessing the common department question bank.
+4. Preparing question papers.
+5. Selecting existing questions.
+6. Creating new questions directly within the paper builder.
+7. Generating the institutional PDF.
+8. Submitting question papers to the Sessional Committee.
+9. Viewing previously submitted papers.
+
+### Faculty navigation
+
+Use a floating or glass sidebar with:
+
+- Dashboard
+- Question Bank
+- Question Paper Builder
+- My Submissions
+
+Do not introduce unnecessary modules.
+
+---
+
+## B. ADMIN PORTAL – SESSIONAL COMMITTEE
+
+The Admin Portal is exclusively for the Sessional Examination Committee.
+
+Admin responsibilities:
+
+1. Load and manage the B.Pharm PCI 2026 LOCF.
+2. Maintain subject and syllabus data.
+3. Configure and maintain examination rules.
+4. Access the common department question bank.
+5. View question bank availability subject-wise.
+6. Receive faculty question paper submissions directly.
+7. Download submitted PDFs.
+8. Print question papers.
+
+### Admin navigation
+
+- Dashboard
+- Curriculum & LOCF
+- Subjects
+- Examination Pattern
+- Department Question Bank
+- Question Bank Report
+- Question Paper Submissions
+- Settings
+
+Do not build a HOD approval process or separate reviewer role.
+
+Faculty submissions must go directly to the Sessional Committee.
+
+---
+
+# 6. ADMIN – CURRICULUM AND LOCF MANAGEMENT
+
+The uploaded B.Pharm PCI 2026 LOCF is the authoritative academic source.
+
+Use the attached document:
+
+`Medicine and Health Sciences_Pharmacy_B.Pharm._Pharmacy_NEP_Report (3).pdf`
+
+Admin should have a dedicated Curriculum Setup module.
+
+### Curriculum upload
+
+Provide an option to upload the LOCF PDF.
+
+The system should extract and organize the following information:
+
+1. Programme.
+2. Regulation.
+3. Academic year.
+4. Semester.
+5. Year.
+6. Subject code.
+7. Subject name.
+8. Course credit value.
+9. Course category.
+10. Theory/practical classification.
+11. Units.
+12. Topics and subtopics.
+13. Course Learning Outcomes (CLOs).
+14. Depth of attainment information.
+15. CLO-to-PO mapping.
+16. CLO-to-PSO mapping.
+17. PO and PSO correlation values.
+18. Subject-specific assessment-level percentages.
+
+### Important extraction requirement
+
+Extract the academic information from the uploaded LOCF accurately.
+
+Provide an extraction review screen before publishing the curriculum.
+
+Admin must be able to:
+
+- Inspect extracted data.
+- Correct extraction errors.
+- Edit subject details.
+- Edit unit and topic information.
+- Verify CLOs and mappings.
+- Confirm assessment-level distributions.
+- Publish the academic structure.
+
+Never invent missing syllabus information or silently assume values.
+
+If extraction is incomplete, show the incomplete fields and allow Admin to enter or correct them.
+
+### Theory subjects only
+
+For this initial implementation, only Theory subjects should be available for Question Bank and Question Paper preparation.
+
+Practical, internship, project and other non-theory courses must not appear as eligible question paper subjects.
+
+Once the curriculum is published, the entire theory subject list must automatically become available in the Faculty Portal.
+
+---
+
+# 7. ACADEMIC MASTER DATA STRUCTURE
+
+Maintain the following hierarchy:
+
+Programme → Regulation → Year → Semester → Subject → Unit → Topic → CLO.
+
+All records must be associated with their specific academic regulation and subject code.
+
+Do not combine subjects from different regulations simply because their subject names are similar.
+
+For the initial version, implement only:
+
+B.Pharm → PCI 2026 → Theory.
+
+---
+
+# 8. B.PHARM PCI 2026 – SESSIONAL CONFIGURATION
+
+The B.Pharm LOCF specifies the following assessment structure:
+
+| Assessment | Weightage |
+|---|---:|
+| CLA-1 (Sessional I) | 20% |
+| CLA-2 (Sessional II) | 20% |
+| End-semester examination | 60% |
+
+Combined continuous learning assessment: 40%.
+
+### Syllabus coverage
+
+**CLA-1 – Sessional I**
+
+- Unit I – Complete.
+- Unit II – Complete.
+- Unit III – Complete.
+
+**CLA-2 – Sessional II**
+
+- Unit IV – Complete.
+- Unit V – Complete.
+
+IMPORTANT: Do not divide Unit III between Sessional I and Sessional II.
+
+The old Unit III first-half/second-half arrangement in `Marksplitup New PCI 2026.docx` is superseded by this corrected LOCF-based arrangement.
+
+The Admin configuration and Faculty Question Paper Builder must both follow the LOCF coverage.
+
+---
+
+# 9. CREDIT-BASED QUESTION PAPER PATTERNS
+
+Use the attached document:
+
+`Marksplitup New PCI 2026.docx`
+
+Use its credit-based section structure and question choice arrangements.
+
+Implement these patterns for B.Pharm PCI 2026.
+
+### 1–2 Credit Theory Courses
+
+Maximum marks per sessional: 10.
+
+| Section | Question pattern | Marks |
+|---|---|---:|
+| A | 2 × 1 = 2 | 2 |
+| B | Answer 1 of 2; 2 questions × 3 | 3 |
+| C | Answer 1 of 2; 2 questions × 5 | 5 |
+| Total | | 10 |
+
+Display six questions:
+
+- Q1–Q2: Compulsory.
+- Q3–Q4: Answer one.
+- Q5–Q6: Answer one.
+
+### 3 Credit Theory Courses
+
+Maximum marks per sessional: 15.
+
+| Section | Question pattern | Marks |
+|---|---|---:|
+| A | 2 × 1 = 2 | 2 |
+| B | Q3 compulsory + answer one of Q4/Q5 | 6 |
+| C | Answer one of Q6/Q7 | 7 |
+| Total | | 15 |
+
+Display seven questions:
+
+- Q1–Q2: Compulsory.
+- Q3: Compulsory.
+- Q4–Q5: Answer one.
+- Q6–Q7: Answer one.
+
+### 4 Credit Theory Courses
+
+Maximum marks per sessional: 20.
+
+| Section | Question pattern | Marks |
+|---|---|---:|
+| A | 4 × 1 = 4 | 4 |
+| B | Answer any two of three; 2 × 3 | 6 |
+| C | Answer one of two; 1 × 10 | 10 |
+| Total | | 20 |
+
+Display nine questions:
+
+- Q1–Q4: Compulsory.
+- Q5–Q7: Answer any two.
+- Q8–Q9: Answer one.
+
+The system must automatically identify the subject credit value from the LOCF and load the corresponding examination pattern.
+
+Faculty cannot change the question count, section structure, maximum marks, choice rules or prescribed examination pattern.
+
+---
+
+# 10. UNIT-WISE MARK DISTRIBUTION
+
+Use the corrected equal-unit allocation discussed for B.Pharm PCI 2026.
+
+### 1–2 Credit Courses
+
+Sessional I – Units I, II and III:
+
+| Unit | Required marks |
+|---|---:|
+| Unit I | 3 |
+| Unit II | 3 |
+| Unit III | 4 |
+| Total | 10 |
+
+Sessional II – Units IV and V:
+
+| Unit | Required marks |
+|---|---:|
+| Unit IV | 5 |
+| Unit V | 5 |
+| Total | 10 |
+
+### 3 Credit Courses
+
+Sessional I – Units I, II and III:
+
+| Unit | Required marks |
+|---|---:|
+| Unit I | 5 |
+| Unit II | 5 |
+| Unit III | 5 |
+| Total | 15 |
+
+Sessional II – Units IV and V:
+
+| Unit | Required marks |
+|---|---:|
+| Unit IV | 7 |
+| Unit V | 8 |
+| Total | 15 |
+
+### 4 Credit Courses
+
+Sessional I – Units I, II and III:
+
+| Unit | Required marks |
+|---|---:|
+| Unit I | 6 |
+| Unit II | 7 |
+| Unit III | 7 |
+| Total | 20 |
+
+Sessional II – Units IV and V:
+
+| Unit | Required marks |
+|---|---:|
+| Unit IV | 10 |
+| Unit V | 10 |
+| Total | 20 |
+
+Use whole-number marks. Where an extra mark is needed to distribute marks among units, preserve the configured allocation for the subject.
+
+These distributions must be locked for Faculty.
+
+---
+
+# 11. QUESTION-WISE BLUEPRINTS
+
+Implement the following question-slot allocations and choice combinations.
+
+These are the agreed initial blueprints. They must be configured as system rules, not presented as editable faculty options.
+
+## 1–2 Credit Courses – Sessional I
+
+| Question | Marks | Unit allocation |
+|---|---:|---|
+| Q1 | 1 | Unit III |
+| Q2 | 1 | Unit III |
+| Q3 | 3 | Unit I |
+| Q4 | 3 | Unit II |
+| Q5 | 5 | Unit II – 3 + Unit III – 2 |
+| Q6 | 5 | Unit I – 3 + Unit III – 2 |
+
+Choice rules:
+
+- Section A: Q1 + Q2 compulsory.
+- Section B: Q3 or Q4.
+- Section C: Q5 or Q6.
+
+Both valid combinations must yield Unit I = 3, Unit II = 3 and Unit III = 4.
+
+## 1–2 Credit Courses – Sessional II
+
+| Question | Marks | Unit allocation |
+|---|---:|---|
+| Q1 | 1 | Unit IV |
+| Q2 | 1 | Unit V |
+| Q3 | 3 | Unit IV |
+| Q4 | 3 | Unit V |
+| Q5 | 5 | Unit IV – 1 + Unit V – 4 |
+| Q6 | 5 | Unit IV – 4 + Unit V – 1 |
+
+Choice rules:
+
+- Section A: Q1 + Q2 compulsory.
+- Section B: Q3 or Q4.
+- Section C: Q5 or Q6.
+
+Both combinations must yield Unit IV = 5 and Unit V = 5.
+
+## 3 Credit Courses – Sessional I
+
+| Question | Marks | Unit allocation |
+|---|---:|---|
+| Q1 | 1 | Unit I |
+| Q2 | 1 | Unit II |
+| Q3 | 3 | Unit I – Compulsory |
+| Q4 | 3 | Unit I – 1 + Unit II – 2 |
+| Q5 | 3 | Unit I – 1 + Unit II – 2 |
+| Q6 | 7 | Unit II – 2 + Unit III – 5 |
+| Q7 | 7 | Unit II – 2 + Unit III – 5 |
+
+Choice rules:
+
+- Q1, Q2 and Q3 compulsory.
+- Q4 or Q5.
+- Q6 or Q7.
+
+Every valid combination must yield 5 marks per unit.
+
+## 3 Credit Courses – Sessional II
+
+| Question | Marks | Unit allocation |
+|---|---:|---|
+| Q1 | 1 | Unit IV |
+| Q2 | 1 | Unit V |
+| Q3 | 3 | Unit IV – Compulsory |
+| Q4 | 3 | Unit V |
+| Q5 | 3 | Unit V |
+| Q6 | 7 | Unit IV – 3 + Unit V – 4 |
+| Q7 | 7 | Unit IV – 3 + Unit V – 4 |
+
+Choice rules:
+
+- Q1, Q2 and Q3 compulsory.
+- Q4 or Q5.
+- Q6 or Q7.
+
+Every valid combination must yield Unit IV = 7 and Unit V = 8.
+
+## 4 Credit Courses – Sessional I
+
+| Question | Marks | Unit allocation |
+|---|---:|---|
+| Q1 | 1 | Unit I |
+| Q2 | 1 | Unit I |
+| Q3 | 1 | Unit II |
+| Q4 | 1 | Unit II |
+| Q5 | 3 | Unit I – 2 + Unit II – 1 |
+| Q6 | 3 | Unit I – 2 + Unit II – 1 |
+| Q7 | 3 | Unit I – 2 + Unit II – 1 |
+| Q8 | 10 | Unit II – 3 + Unit III – 7 |
+| Q9 | 10 | Unit II – 3 + Unit III – 7 |
+
+Choice rules:
+
+- Q1–Q4 compulsory.
+- Answer any two of Q5–Q7.
+- Answer one of Q8–Q9.
+
+Every valid combination must yield Unit I = 6, Unit II = 7 and Unit III = 7.
+
+## 4 Credit Courses – Sessional II
+
+| Question | Marks | Unit allocation |
+|---|---:|---|
+| Q1 | 1 | Unit IV |
+| Q2 | 1 | Unit IV |
+| Q3 | 1 | Unit IV |
+| Q4 | 1 | Unit V |
+| Q5 | 3 | Unit V |
+| Q6 | 3 | Unit V |
+| Q7 | 3 | Unit V |
+| Q8 | 10 | Unit IV – 7 + Unit V – 3 |
+| Q9 | 10 | Unit IV – 7 + Unit V – 3 |
+
+Choice rules:
+
+- Q1–Q4 compulsory.
+- Answer any two of Q5–Q7.
+- Answer one of Q8–Q9.
+
+Every valid combination must yield Unit IV = 10 and Unit V = 10.
+
+### Multi-unit question handling
+
+Where one question contains content from multiple units, create structured subparts.
+
+Each subpart must independently store:
+
+- Question text.
+- Unit.
+- Topic.
+- Marks.
+- CLO.
+- Assessment level.
+- Associated PO/PSO mapping.
+
+For example, a 5-mark question can consist of a 3-mark subpart from one unit and a 2-mark subpart from another.
+
+The system must not force unrelated topics into one question merely to fulfil the allocation.
+
+---
+
+# 12. COMMON DEPARTMENT QUESTION BANK
+
+The Question Bank is common to the department and organized subject-wise.
+
+Faculty must be able to access the common repository rather than maintain isolated individual question banks.
+
+### Question Bank hierarchy
+
+Programme → Regulation → Year → Semester → Subject → Unit → Topic.
+
+### Question entry fields
+
+- Question text.
+- Question type.
+- Marks.
+- Unit.
+- Topic/subtopic.
+- CLO.
+- Assessment level (L1/L2/L3).
+- Associated PO/PSO mappings.
+
+### Academic mapping
+
+When Faculty selects the subject, automatically load the academic mapping from the LOCF.
+
+When Faculty selects a Unit:
+
+- Show relevant topics and subtopics.
+
+When Faculty selects a CLO:
+
+- Retrieve the associated PO mappings.
+- Retrieve the associated PSO mappings.
+- Display the corresponding correlation values.
+- Display the LOCF depth-of-attainment information associated with the CLO.
+
+Do not ask faculty to manually enter the PO or PSO codes.
+
+### Knowledge / assessment levels
+
+Use the three grouped LOCF assessment levels.
+
+| Level | Description |
+|---|---|
+| L1 | Remember / Understand |
+| L2 | Apply / Analyze |
+| L3 | Evaluate / Create |
+
+Do not use the old K1–K6 format from the Word template.
+
+Faculty selects the relevant L1/L2/L3 level for each question.
+
+### Question Bank features
+
+- Add question.
+- Edit question.
+- Archive question.
+- Search questions.
+- Filter by unit.
+- Filter by topic.
+- Filter by marks.
+- Filter by question type.
+- Filter by CLO.
+- Filter by assessment level.
+- View associated POs/PSOs.
+- View available questions unit-wise.
+
+All faculty can view and select questions from the common bank.
+
+Faculty can manage their own entries. Admin has management access to the entire repository. Preserve questions already used in submitted papers; do not hard-delete historical records.
+
+---
+
+# 13. FACULTY DASHBOARD – SUBJECT LIST
+
+This should be one of the most important screens.
+
+After login, Faculty should see the complete list of available Theory subjects from the Admin-published B.Pharm PCI 2026 curriculum.
+
+Provide filters for:
+
+- Academic year.
+- Semester.
+- Sessional I / Sessional II.
+
+Each subject card or row should display:
+
+- Subject code.
+- Subject name.
+- Credit value.
+- Year.
+- Semester.
+- Question Bank availability.
+
+### Question Bank availability labels
+
+- Available.
+- Partially Available.
+- Not Available.
+
+Definitions:
+
+Available: Questions exist in the subject bank.
+
+Partially Available: Some syllabus units contain questions, while others do not.
+
+Not Available: No questions have been entered.
+
+These statuses must be calculated from actual records.
+
+### Subject actions
+
+For every subject, offer:
+
+1. Create / Manage Question Bank.
+2. Prepare Question Paper.
+
+Faculty should be able to start either task directly from the subject list.
+
+---
+
+# 14. QUESTION PAPER BUILDER – MOST IMPORTANT MODULE
+
+The Question Paper Builder must integrate the common Question Bank directly into the builder.
+
+Do not create a separate question import workflow.
+
+### Recommended layout
+
+Use a three-panel glassmorphism workspace.
+
+**LEFT PANEL – Question Bank**
+
+- Subject syllabus.
+- Expandable Unit I–V.
+- Topics.
+- Search existing questions.
+- Filters.
+- Multi-select questions.
+- Add selected questions to the paper.
+
+**CENTRE PANEL – Question Paper**
+
+- Section A.
+- Section B.
+- Section C.
+- Questions arranged in prescribed order.
+- Question numbering.
+- Marks.
+- Unit details.
+- Reorder functionality wherever permitted.
+- Edit question.
+- Remove question from the draft.
+- Add new question.
+
+**RIGHT PANEL – Examination Rules and Validation**
+
+Show the complete prescribed examination rules.
+
+### Examination rules panel
+
+Display:
+
+- B.Pharm PCI 2026.
+- Selected subject.
+- Course credit value.
+- Sessional I or Sessional II.
+- Maximum marks.
+- Section-wise question pattern.
+- Compulsory questions.
+- Choice combinations.
+- Applicable syllabus units.
+- Unit-wise mark allocation.
+- LOCF assessment-level distribution.
+
+All examination rules must be clearly visible while faculty prepares the paper.
+
+The panel should be read-only for faculty.
+
+### Two ways to add questions
+
+**Option 1 – Select from Question Bank**
+
+Faculty searches and selects existing questions.
+
+The question and its academic mapping are automatically carried into the paper.
+
+**Option 2 – Create New Question**
+
+Faculty creates a question directly within the builder.
+
+The same LOCF mapping fields must be available.
+
+Offer the option to save this newly created question to the common Question Bank.
+
+### Critical restriction
+
+Faculty can only populate the prescribed question slots.
+
+They cannot change:
+
+- Total marks.
+- Section patterns.
+- Number of questions.
+- Compulsory/optional arrangements.
+- Unit-wise marks.
+- Syllabus coverage.
+- Prescribed assessment structure.
+
+The system must validate every permissible student answer combination, not just the sum of all displayed questions.
+
+Where a pattern says answer any two of three, verify all possible pairs.
+
+Where a pattern says answer one of two, verify both alternatives.
+
+---
+
+# 15. LOCF-BASED ACADEMIC MAPPING IN QUESTION PAPER BUILDER
+
+Every selected question must retain its mapping from the Question Bank.
+
+For newly created questions, provide the same mapping options.
+
+### Required fields
+
+- CLO.
+- PO.
+- PSO.
+- LOCF grouped assessment level.
+- Unit.
+- Topic.
+- Marks.
+
+PO/PSO mapping must automatically derive from the selected CLO.
+
+Do not ask faculty to manually map POs and PSOs if the information already exists in the LOCF.
+
+### Subject-specific assessment distribution
+
+Retrieve the L1/L2/L3 distribution independently for each subject and examination from the LOCF.
+
+Do not use one common percentage for all subjects.
+
+The system must display:
+
+| Level | Assessment description |
+|---|---|
+| L1 | Remember / Understand |
+| L2 | Apply / Analyze |
+| L3 | Evaluate / Create |
+
+Show:
+
+- Prescribed percentage.
+- Actual marks in the current paper.
+- Percentage achieved.
+- Difference from prescribed distribution.
+
+Flag deviations clearly.
+
+Do not automatically change the questions to achieve a percentage.
+
+Allow faculty to correct the paper while respecting the examination pattern.
+
+---
+
+# 16. ACADEMIC BLUEPRINT
+
+Generate an automatic assessment blueprint for each draft question paper.
+
+Include:
+
+1. Unit-wise marks.
+2. CLO-wise marks.
+3. PO/PSO mapping.
+4. L1/L2/L3 distribution.
+5. Total question marks.
+6. Examination rule compliance.
+
+The academic blueprint is an internal assessment tool.
+
+It should not clutter the question paper itself.
+
+---
+
+# 17. PDF QUESTION PAPER GENERATOR
+
+Use the uploaded file:
+
+`Sessional qp.docx`
+
+This document is the master institutional question paper template.
+
+Preserve its original formal institutional design.
+
+Do not replace it with a newly invented generic question paper.
+
+### Preserve
+
+- SRM logo.
+- College logo.
+- Institutional heading.
+- College name.
+- B.Pharm PCI 2026 identification.
+- Existing table layout.
+- Institutional typography.
+- Borders.
+- Section arrangement.
+- Footer.
+- Signature area.
+
+### Dynamically populate
+
+- Continuous Assessment / Sessional details.
+- Date.
+- Course code.
+- Course name.
+- Duration.
+- Year/Semester.
+- Academic Year.
+- Maximum Marks.
+- Credit Points.
+- Section headings.
+- Questions.
+- Question numbering.
+- Marks.
+- CO/CLO.
+- PO.
+- Assessment level.
+
+### Template correction
+
+The existing template displays K1–K6.
+
+Replace this with the three grouped LOCF levels:
+
+- L1 – Remember / Understand.
+- L2 – Apply / Analyze.
+- L3 – Evaluate / Create.
+
+Update the question table column to display the appropriate LOCF assessment level.
+
+Update the bottom knowledge-level distribution table to show L1, L2 and L3.
+
+Retain the bottom CO-wise marks distribution table, generating its columns dynamically based on the selected subject's CLOs.
+
+### Automatic formatting
+
+- A4 print layout.
+- Correct margins.
+- Consistent fonts.
+- Proper line wrapping.
+- Automatic row height.
+- Automatic page breaks.
+- No clipped text.
+- No overlapping tables.
+- No broken questions across pages where avoidable.
+- Page numbering when more than one page is required.
+
+The PDF must be printable and institutionally professional.
+
+### Live PDF preview
+
+The faculty must see the actual question paper layout before submission.
+
+Whenever a question is edited, added or removed, the preview should update.
+
+Provide:
+
+- Preview.
+- Previous page.
+- Next page.
+- Zoom.
+- Generate PDF.
+- Download PDF.
+
+Do not use an unrelated mock PDF preview.
+
+The preview must reflect the actual institutional template and the exact paper content.
+
+---
+
+# 18. FACULTY SUBMISSION
+
+After validating the paper, Faculty should be able to submit it directly to the Sessional Committee.
+
+Submission should include:
+
+- Faculty account identifier.
+- Programme.
+- Regulation.
+- Academic year.
+- Year.
+- Semester.
+- Subject code.
+- Subject name.
+- Sessional.
+- Credit value.
+- Maximum marks.
+- Submission date/time.
+- Final PDF.
+- Question paper version.
+
+After submission:
+
+- Faculty receives a submission confirmation.
+- Submitted paper appears in My Submissions.
+- Faculty can download their submitted copy.
+- The submitted version must be preserved.
+- Later question bank changes must not modify previously submitted papers.
+
+The faculty submission is direct. Do not introduce HOD approval or intermediate reviewers.
+
+---
+
+# 19. ADMIN – SESSIONAL COMMITTEE DASHBOARD
+
+Use the same visual identity as the Faculty Portal.
+
+The Admin dashboard should provide an overview of:
+
+- Loaded curriculum.
+- Theory subjects.
+- Subjects with question banks.
+- Subjects partially covered.
+- Subjects without question banks.
+- Submitted question papers.
+
+All counts must come from actual stored records.
+
+When no data exists, show zero or appropriate empty states.
+
+### Admin modules
+
+**A. Curriculum & LOCF**
+
+Load, review, edit and publish academic curriculum.
+
+**B. Subjects**
+
+View the complete published theory subject list.
+
+**C. Examination Pattern**
+
+Maintain B.Pharm PCI 2026 examination rules.
+
+**D. Department Question Bank**
+
+View and manage all subject-wise questions.
+
+**E. Question Bank Report**
+
+Show simple subject-wise availability.
+
+Do not build a detailed analytics module.
+
+**F. Question Paper Submissions**
+
+The Sessional Committee should see all faculty submissions.
+
+Allow filtering by:
+
+- Academic year.
+- Year.
+- Semester.
+- Subject.
+- Sessional.
+
+Display:
+
+- Faculty identifier.
+- Subject.
+- Submission time.
+- Sessional.
+- PDF availability.
+
+Provide actions:
+
+- View PDF.
+- Download PDF.
+- Print PDF.
+
+There is no separate approval workflow.
+
+---
+
+# 20. DATA STORAGE AND APPLICATION ARCHITECTURE
+
+Create a clean application architecture.
+
+Recommended frontend:
+
+- React.
+- TypeScript.
+- Vite.
+- Responsive CSS.
+- Lucide icons.
+
+Keep the UI components, business rules, curriculum data, question bank and examination configurations separate.
+
+For this initial pilot, implement persistent browser-side storage using IndexedDB if no Firebase configuration is available.
+
+Requirements:
+
+- Data must survive page refresh.
+- Question bank records must persist.
+- Curriculum records must persist.
+- Draft question papers must persist.
+- Submissions must persist.
+- Preserve data when moving between modules.
+- Use stable IDs and timestamps.
+- Do not create cloud-sync claims.
+- Keep the data service layer clean so Firestore can be integrated later.
+
+Do not invent Firebase project IDs, credentials or configuration.
+
+### Data integrity
+
+- Store question paper snapshots.
+- Preserve submitted paper versions.
+- Do not allow later question edits to alter historical papers.
+- Maintain question ownership.
+- Avoid duplicate question creation where possible.
+- Validate marks before finalization.
+- Validate all permitted question combinations.
+
+---
+
+# 21. RESPONSIVENESS
+
+Build primarily for desktop use because faculty will prepare and print question papers on desktop computers.
+
+Also support:
+
+- Tablets.
+- Mobile screens.
+
+On smaller screens:
+
+- Glass sidebar can become a compact navigation drawer.
+- Question Bank should appear as a slide-out panel.
+- Question paper editor and preview should adapt to the available width.
+- Preserve readability.
+
+Never compromise the established visual language on mobile.
+
+---
+
+# 22. IMPLEMENTATION PRIORITIES
+
+Develop in this order:
+
+1. Login and role-based access.
+2. Shared glassmorphism design system.
+3. Admin curriculum loading and setup.
+4. Faculty academic subject list.
+5. Common Question Bank.
+6. LOCF-based academic mapping.
+7. Credit-based examination configuration.
+8. Locked Question Paper Builder.
+9. Automatic unit-wise and answer-combination validation.
+10. Institutional PDF generator.
+11. Faculty submission.
+12. Admin submission dashboard.
+13. Subject-wise Question Bank availability report.
+
+Complete the interconnected functionality, not just the screens.
+
+---
+
+# 23. FINAL NON-NEGOTIABLE REQUIREMENTS
+
+Before considering the build complete, verify the following:
+
+1. The application is named SRMCOP ExamSuite everywhere.
+2. Only B.Pharm PCI 2026 is included.
+3. Only Theory subjects are enabled.
+4. Faculty and Admin login work with the specified trial credentials.
+5. There is no mock data whatsoever.
+6. Admin can load the LOCF and publish academic data.
+7. Faculty sees the entire published theory subject list.
+8. Faculty can create and manage questions in the common department bank.
+9. The Question Bank is accessible inside the Question Paper Builder.
+10. Questions carry their academic mappings automatically.
+11. CLO-to-PO/PSO mappings derive from the LOCF.
+12. Three grouped assessment levels (L1/L2/L3) are used.
+13. Subject-specific assessment distributions are retrieved from the LOCF.
+14. CLA-1 covers complete Units I–III.
+15. CLA-2 covers complete Units IV–V.
+16. The old split of Unit III across two sessionals is not used.
+17. Credit-based patterns are correctly applied.
+18. Unit-wise mark distribution is enforced.
+19. All optional question combinations are validated.
+20. Faculty cannot modify prescribed examination rules.
+21. The institutional Word template is faithfully reproduced in PDF output.
+22. The PDF preview reflects actual question paper data.
+23. Faculty submissions go directly to the Sessional Committee.
+24. Admin can view, download and print submitted papers.
+25. No unnecessary analytics, approval levels or unrelated modules are added.
+26. Every module follows the exact same Apple-inspired translucent glass visual language.
+
+**Do not compromise the approved visual design in the process of implementing functionality.**
+
+The priority is to create a reliable, academically accurate B.Pharm PCI 2026 examination system with the exact approved visual identity.
+
+Build the complete working application with functional navigation, data entry, persistence, validation, PDF generation and role-based access. Do not stop at a dashboard mockup or static frontend.

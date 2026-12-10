@@ -1,0 +1,7 @@
+﻿source_sheet,course_code,course_name,department,faculty_name_source,faculty_email_source,allocation_status,matched_faculty_id,matched_faculty_name,matched_official_email,match_status
+Pharmaceutics,BP102T,General Pharmacy (Theory),Pharmaceutics,Dr Gourunga Dutta,gourangd@srmist.edu.in,source_assigned,,,,review_no_exact_email_match
+Pharmaceutics,BP107P,General Pharmacy (Practical),Pharmaceutics,Dr Gourunga Dutta,gourangd@srmist.edu.in,source_assigned,,,,review_no_exact_email_match
+Pharmaceutics,BP301T,Introduction to Machine Learning in Pharmaceutical Sciences (Theory),Pharmaceutics,Dr Gourunga Dutta,gourangd@srmist.edu.in,source_assigned,,,,review_no_exact_email_match
+Pharmaceutics,BP708T AEC2,Pharmaceutical Automation,Pharmaceutics,Dr Gourunga Dutta,gourangd@srmist.edu.in,source_assigned,,,,review_no_exact_email_match
+Pharmacology,BP101T,Basics of Python Programming for Pharmaceutical Sciences (Theory),,Dr. Gouranga Dutta,gourangd@srmist.edu.in,source_assigned,,,,review_no_exact_email_match
+Pharmacology,BP604T,AI applications in Pharmaceutical Sciences (Theory),,Dr. Gouranga Dutta,gourangd@srmist.edu.in,source_assigned,,,,review_no_exact_email_match

@@ -1,0 +1,6 @@
+{
+  "name": "SRMCOP ExamSuite",
+  "description": "Question Bank & Internal Examination Management System for SRM College of Pharmacy (B.Pharm PCI 2026).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

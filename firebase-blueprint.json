@@ -1,0 +1,431 @@
+{
+  "entities": {
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Authoritative Sessional Committee (Admin) user membership document.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "displayName": { "type": "string" },
+        "grantedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "grantedAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated faculty or admin profile record linked to canonical Faculty ID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "displayName": { "type": "string" },
+        "username": { "type": "string" },
+        "facultyCode": { "type": "string", "maxLength": 40 },
+        "facultyProfileId": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "enum": ["faculty", "admin"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "updatedAt"]
+    },
+    "CurriculumBatch": {
+      "title": "CurriculumBatch",
+      "description": "Uploaded LOCF curriculum batch managed by Sessional Committee (Admin).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "fileName": { "type": "string" },
+        "fileSize": { "type": "number" },
+        "programme": { "type": "string" },
+        "regulation": { "type": "string" },
+        "academicYear": { "type": "string" },
+        "uploadedBy": { "type": "string" },
+        "uploadedAt": { "type": "string", "format": "date-time" },
+        "publishedAt": { "type": "string" },
+        "status": { "type": "string", "enum": ["draft", "published"] },
+        "totalPages": { "type": "number" },
+        "totalExtracted": { "type": "number" },
+        "theoryCount": { "type": "number" },
+        "nonTheoryCount": { "type": "number" }
+      },
+      "required": ["id", "fileName", "programme", "regulation", "academicYear", "status", "uploadedAt"]
+    },
+    "Subject": {
+      "title": "Subject",
+      "description": "Official LOCF subject master record with Units, Syllabus Content Sessions, CLOs, and PO/PSO mappings.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "programme": { "type": "string" },
+        "regulation": { "type": "string" },
+        "academicYear": { "type": "string" },
+        "year": { "type": "number" },
+        "semester": { "type": "number" },
+        "code": { "type": "string" },
+        "name": { "type": "string" },
+        "credits": { "type": "number" },
+        "classification": { "type": "string" },
+        "published": { "type": "boolean" },
+        "units": { "type": "array" },
+        "clos": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "programme", "regulation", "code", "name", "credits", "classification", "published", "updatedAt"]
+    },
+    "FacultyProfile": {
+      "title": "FacultyProfile",
+      "description": "Faculty Master profile record with stable identity, institutional email, department, designation, and active status.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "facultyCode": { "type": "string", "maxLength": 40 },
+        "fullName": { "type": "string", "maxLength": 160 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "username": { "type": "string", "maxLength": 120 },
+        "authUid": { "type": "string", "maxLength": 128 },
+        "department": { "type": "string", "maxLength": 160 },
+        "designation": { "type": "string", "maxLength": 120 },
+        "active": { "type": "boolean" },
+        "createdBy": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "facultyCode", "fullName", "email", "username", "active", "createdAt", "updatedAt"]
+    },
+    "SubjectAllocation": {
+      "title": "SubjectAllocation",
+      "description": "Faculty teaching assignment record supporting both published active assignments (approved == true, allocationStatus == 'published') and Admin-only unpublished imported/draft allotments pending context confirmation or review.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "contextKey": { "type": "string", "maxLength": 128 },
+        "programme": { "type": "string", "maxLength": 120 },
+        "regulation": { "type": "string", "maxLength": 120 },
+        "year": { "type": "number" },
+        "semester": { "type": "number" },
+        "department": { "type": "string", "maxLength": 160 },
+        "sourceSheet": { "type": "string", "maxLength": 120 },
+        "facultyProfileId": { "type": "string", "maxLength": 128 },
+        "facultyCode": { "type": "string", "maxLength": 40 },
+        "facultyUid": { "type": "string", "maxLength": 128 },
+        "facultyEmail": { "type": "string", "maxLength": 254 },
+        "facultyUsername": { "type": "string", "maxLength": 120 },
+        "facultyDisplayName": { "type": "string", "maxLength": 160 },
+        "subjectId": { "type": "string", "maxLength": 128 },
+        "subjectCode": { "type": "string", "maxLength": 40 },
+        "subjectName": { "type": "string", "maxLength": 260 },
+        "credits": { "type": "number" },
+        "batch": { "type": "string", "maxLength": 64 },
+        "academicYear": { "type": "string", "maxLength": 40 },
+        "approved": { "type": "boolean" },
+        "allocationStatus": { "type": "string", "enum": ["published", "revoked", "imported", "draft", "not_allocated"] },
+        "publishedVersion": { "type": "number" },
+        "importSource": { "type": "string", "enum": ["manual", "institutional_import"] },
+        "importRowKey": { "type": "string", "maxLength": 128 },
+        "importBatchRef": { "type": "string", "maxLength": 128 },
+        "importedAt": { "type": "string", "format": "date-time" },
+        "matchStatus": { "type": "string", "enum": ["matched_by_exact_email", "review_no_exact_email_match", "not_allocated", "admin_resolved"] },
+        "sourceFacultyName": { "type": "string", "maxLength": 160 },
+        "sourceFacultyEmail": { "type": "string", "maxLength": 254 },
+        "matchedFacultyIdSource": { "type": "string", "maxLength": 40 },
+        "curriculumMappingStatus": { "type": "string", "enum": ["matched", "requires_curriculum_mapping"] },
+        "academicContextStatus": { "type": "string", "enum": ["verified", "requires_admin_confirmation"] },
+        "createdBy": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "publishedBy": { "type": "string", "maxLength": 160 },
+        "publishedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "subjectCode", "approved", "updatedAt"]
+    },
+    "AllocationDraft": {
+      "title": "AllocationDraft",
+      "description": "Admin-only unpublished draft allocation workspace for a specific academic context; invisible to faculty until published.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "programme": { "type": "string", "maxLength": 120 },
+        "regulation": { "type": "string", "maxLength": 120 },
+        "academicYear": { "type": "string", "maxLength": 40 },
+        "batch": { "type": "string", "maxLength": 64 },
+        "year": { "type": "number" },
+        "semester": { "type": "number" },
+        "status": { "type": "string", "enum": ["draft"] },
+        "entries": { "type": "array" },
+        "carriedFromContextKey": { "type": "string", "maxLength": 128 },
+        "carriedFromLabel": { "type": "string", "maxLength": 240 },
+        "basePublishedVersion": { "type": "number" },
+        "createdBy": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "programme", "regulation", "academicYear", "batch", "semester", "status", "entries", "createdBy", "createdAt", "updatedBy", "updatedAt"]
+    },
+    "AllocationHistoryRecord": {
+      "title": "AllocationHistoryRecord",
+      "description": "Immutable read-only audit snapshot of a published faculty allocation version for an academic context.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "contextKey": { "type": "string", "maxLength": 128 },
+        "programme": { "type": "string", "maxLength": 120 },
+        "regulation": { "type": "string", "maxLength": 120 },
+        "academicYear": { "type": "string", "maxLength": 40 },
+        "batch": { "type": "string", "maxLength": 64 },
+        "year": { "type": "number" },
+        "semester": { "type": "number" },
+        "publishedVersion": { "type": "number" },
+        "allocationStatus": { "type": "string", "enum": ["published"] },
+        "entries": { "type": "array" },
+        "createdBy": { "type": "string", "maxLength": 160 },
+        "modifiedBy": { "type": "string", "maxLength": 160 },
+        "publishedBy": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "publishedAt": { "type": "string", "format": "date-time" },
+        "notes": { "type": "string", "maxLength": 1000 }
+      },
+      "required": ["id", "contextKey", "programme", "regulation", "academicYear", "batch", "semester", "publishedVersion", "allocationStatus", "entries", "createdBy", "modifiedBy", "publishedBy", "createdAt", "updatedAt", "publishedAt"]
+    },
+    "CurriculumSubjectMapping": {
+      "title": "CurriculumSubjectMapping",
+      "description": "Persistent Admin-verified mapping from an imported source subject code (and optional academic context) to an official Academic Curriculum Theory Subject ID so subsequent imports reuse mappings automatically.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "sourceCourseCode": { "type": "string", "maxLength": 60 },
+        "normalizedSourceCode": { "type": "string", "maxLength": 60 },
+        "programme": { "type": "string", "maxLength": 120 },
+        "regulation": { "type": "string", "maxLength": 120 },
+        "academicYear": { "type": "string", "maxLength": 40 },
+        "semester": { "type": "number" },
+        "subjectId": { "type": "string", "maxLength": 128 },
+        "subjectCode": { "type": "string", "maxLength": 40 },
+        "subjectName": { "type": "string", "maxLength": 260 },
+        "createdBy": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "sourceCourseCode", "normalizedSourceCode", "subjectId", "subjectCode", "subjectName", "createdBy", "createdAt", "updatedBy", "updatedAt"]
+    },
+    "QuestionRecord": {
+      "title": "QuestionRecord",
+      "description": "Common department Question Bank entry with LOCF mapping, authorship, and AI alignment verification metadata.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "programme": { "type": "string" },
+        "regulation": { "type": "string" },
+        "subjectId": { "type": "string" },
+        "subjectCode": { "type": "string" },
+        "section": { "type": "string", "enum": ["A", "B", "C"] },
+        "unitNumber": { "type": "number" },
+        "topicId": { "type": "string" },
+        "topicTitle": { "type": "string" },
+        "text": { "type": "string", "maxLength": 20000 },
+        "formattedHtml": { "type": "string", "maxLength": 100000 },
+        "questionFormat": { "type": "string", "enum": ["mcq", "descriptive"], "description": "Automatically derived from marks (1 = mcq, >1 = descriptive)." },
+        "mcqOptions": { "type": "array", "description": "Four answer options (A-D) required when marks == 1 and questionFormat == mcq." },
+        "correctOption": { "type": "string", "enum": ["A", "B", "C", "D"], "description": "Single correct answer key for 1-mark MCQs; never exposed in student preview or PDF." },
+        "mcqExplanation": { "type": "string", "maxLength": 4000, "description": "Optional faculty-only explanation for 1-mark MCQs; never exposed in student preview or PDF." },
+        "facultyNote": { "type": "string", "maxLength": 4000, "description": "Optional faculty-only note for descriptive questions; never exposed in student preview or PDF." },
+        "questionType": { "type": "string", "maxLength": 80, "description": "Deprecated optional legacy label preserved for backward compatibility only." },
+        "marks": { "type": "number" },
+        "cloId": { "type": "string" },
+        "cloCode": { "type": "string" },
+        "assessmentLevel": { "type": "string", "enum": ["L1", "L2", "L3"] },
+        "createdBy": { "type": "string" },
+        "createdByUid": { "type": "string" },
+        "createdByFacultyId": { "type": "string", "maxLength": 40 },
+        "importSource": { "type": "string", "enum": ["manual", "excel_import"], "description": "Origin of the question record for audit traceability." },
+        "importJobId": { "type": "string", "maxLength": 128, "description": "Persistent ImportJob document ID linking this question to its Excel import batch." },
+        "importRowNumber": { "type": "number", "description": "Original 1-indexed Excel worksheet row number when imported in bulk." },
+        "importContentHash": { "type": "string", "maxLength": 128, "description": "Deterministic content fingerprint preventing accidental duplicate Excel uploads." },
+        "archived": { "type": "boolean" },
+        "usedInSubmissionIds": { "type": "array" },
+        "verification": {
+          "type": "object",
+          "description": "Automatic Smart Question Alignment Checker record keeping AI Verification Result (status), Faculty Decision (facultyDecision), Displayed Status (displayedStatus), background job metadata (jobStatus, jobId, inputHash, curriculumRef), and superseded audit history (history)."
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "subjectId", "subjectCode", "unitNumber", "text", "marks", "assessmentLevel", "createdBy", "createdByUid", "archived", "createdAt", "updatedAt"]
+    },
+    "ImportJob": {
+      "title": "ImportJob",
+      "description": "Persistent Excel Question Bank import job tracking decoupled import writes and server-side background Smart Question Alignment Checker verification across sessions and devices.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "facultyId": { "type": "string", "maxLength": 64 },
+        "facultyName": { "type": "string", "maxLength": 160 },
+        "facultyUsername": { "type": "string", "maxLength": 120 },
+        "subjectId": { "type": "string", "maxLength": 128 },
+        "subjectCode": { "type": "string", "maxLength": 40 },
+        "subjectName": { "type": "string", "maxLength": 260 },
+        "programme": { "type": "string", "maxLength": 120 },
+        "regulation": { "type": "string", "maxLength": 120 },
+        "academicYear": { "type": "string", "maxLength": 40 },
+        "section": { "type": "string", "enum": ["A", "B", "C"] },
+        "fileName": { "type": "string", "maxLength": 260 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "importCompletedAt": { "type": "string", "format": "date-time" },
+        "verificationCompletedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "lastHeartbeatAt": { "type": "string", "format": "date-time" },
+        "totalRows": { "type": "number" },
+        "validRows": { "type": "number" },
+        "invalidRows": { "type": "number" },
+        "importedCount": { "type": "number" },
+        "failedWriteCount": { "type": "number" },
+        "verificationTotal": { "type": "number" },
+        "verificationCompletedCount": { "type": "number" },
+        "verificationInProgressCount": { "type": "number" },
+        "verificationPendingCount": { "type": "number" },
+        "verificationFailedCount": { "type": "number" },
+        "importStatus": { "type": "string", "enum": ["uploading", "validating", "ready_for_import", "importing", "completed", "completed_with_errors", "failed"] },
+        "verificationStatus": { "type": "string", "enum": ["pending", "in_progress", "partially_completed", "completed", "completed_with_warnings", "failed"] },
+        "questionIds": { "type": "array" },
+        "warnings": { "type": "array" },
+        "errors": { "type": "array" },
+        "workbookFingerprint": { "type": "string", "maxLength": 128 },
+        "summaryCounts": { "type": "object" }
+      },
+      "required": ["id", "ownerUid", "facultyId", "subjectId", "subjectCode", "subjectName", "section", "fileName", "createdAt", "updatedAt", "totalRows", "validRows", "invalidRows", "importedCount", "failedWriteCount", "verificationTotal", "verificationCompletedCount", "verificationPendingCount", "verificationFailedCount", "importStatus", "verificationStatus", "questionIds"]
+    },
+    "DraftPaper": {
+      "title": "DraftPaper",
+      "description": "Faculty-owned sessional question paper draft with optimistic concurrency revision and submission lock status.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "examContextId": { "type": "string" },
+        "subjectId": { "type": "string" },
+        "subjectCode": { "type": "string" },
+        "sessional": { "type": "string", "enum": ["CLA-1", "CLA-2", "CLA-3"] },
+        "batch": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "createdBy": { "type": "string" },
+        "revision": { "type": "number" },
+        "status": { "type": "string", "enum": ["draft", "submitted", "reopened"] },
+        "slots": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "subjectId", "subjectCode", "sessional", "ownerUid", "createdBy", "revision", "status", "slots", "createdAt", "updatedAt"]
+    },
+    "SubmittedPaper": {
+      "title": "SubmittedPaper",
+      "description": "Immutable versioned question paper submission sent directly to the Sessional Committee with committee review, correction, and approval audit metadata.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "examContextId": { "type": "string" },
+        "version": { "type": "number" },
+        "status": { "type": "string", "enum": ["submitted", "under_review", "approved", "reopened", "resubmitted", "superseded"] },
+        "isLatest": { "type": "boolean" },
+        "ownerUid": { "type": "string" },
+        "facultyUsername": { "type": "string" },
+        "subjectId": { "type": "string" },
+        "subjectCode": { "type": "string" },
+        "sessional": { "type": "string", "enum": ["CLA-1", "CLA-2", "CLA-3"] },
+        "submittedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "reviewedBy": { "type": "string", "maxLength": 160 },
+        "reviewedAt": { "type": "string", "format": "date-time" },
+        "reviewNote": { "type": "string", "maxLength": 2000 },
+        "approvedBy": { "type": "string", "maxLength": 160 },
+        "approvedAt": { "type": "string", "format": "date-time" },
+        "approvalNote": { "type": "string", "maxLength": 2000 },
+        "reopenedBy": { "type": "string", "maxLength": 160 },
+        "reopenedAt": { "type": "string", "format": "date-time" },
+        "reopenNote": { "type": "string", "maxLength": 2000 },
+        "paperSnapshot": { "type": "object" },
+        "subjectSnapshot": { "type": "object" },
+        "validationSnapshot": { "type": "object" },
+        "blueprintSnapshot": { "type": "object" },
+        "verificationSnapshot": { "type": "object" },
+        "pdfFileName": { "type": "string" }
+      },
+      "required": ["id", "examContextId", "version", "status", "ownerUid", "facultyUsername", "subjectId", "sessional", "submittedAt", "paperSnapshot"]
+    },
+    "InstitutionalSettings": {
+      "title": "InstitutionalSettings",
+      "description": "Department-wide institutional branding and examination tolerance settings managed by Admin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "institutionName": { "type": "string" },
+        "universityName": { "type": "string" },
+        "defaultAcademicYear": { "type": "string" },
+        "levelDeviationTolerancePercent": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "institutionName", "universityName", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Sessional Committee Admin allowlist documents."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private authenticated user profiles."
+    },
+    "/curriculumBatches/{batchId}": {
+      "schema": { "$ref": "#/entities/CurriculumBatch" },
+      "description": "Admin-uploaded LOCF curriculum batches."
+    },
+    "/subjects/{subjectId}": {
+      "schema": { "$ref": "#/entities/Subject" },
+      "description": "Official LOCF subjects and syllabus units."
+    },
+    "/facultyProfiles/{facultyId}": {
+      "schema": { "$ref": "#/entities/FacultyProfile" },
+      "description": "Admin-managed Faculty Master directory with stable faculty identities and active/inactive lifecycle."
+    },
+    "/allocations/{allocationId}": {
+      "schema": { "$ref": "#/entities/SubjectAllocation" },
+      "description": "Published primary faculty teaching assignments controlling Faculty Portal access."
+    },
+    "/allocationDrafts/{contextKey}": {
+      "schema": { "$ref": "#/entities/AllocationDraft" },
+      "description": "Admin-only unpublished allocation drafts separated from active faculty portal visibility."
+    },
+    "/allocationHistory/{historyId}": {
+      "schema": { "$ref": "#/entities/AllocationHistoryRecord" },
+      "description": "Immutable versioned history of published faculty allocations per academic context."
+    },
+    "/subjectMappings/{mappingId}": {
+      "schema": { "$ref": "#/entities/CurriculumSubjectMapping" },
+      "description": "Admin-only persistent subject-code-to-curriculum mappings reused across subsequent allocation imports."
+    },
+    "/questions/{questionId}": {
+      "schema": { "$ref": "#/entities/QuestionRecord" },
+      "description": "Common departmental Question Bank repository."
+    },
+    "/importJobs/{jobId}": {
+      "schema": { "$ref": "#/entities/ImportJob" },
+      "description": "Persistent Excel question import jobs and background Smart Question Alignment Checker progress records."
+    },
+    "/drafts/{draftId}": {
+      "schema": { "$ref": "#/entities/DraftPaper" },
+      "description": "Faculty-private sessional question paper drafts with revision control."
+    },
+    "/submissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/SubmittedPaper" },
+      "description": "Immutable submitted question paper versions for Sessional Committee review."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/InstitutionalSettings" },
+      "description": "Institutional settings document."
+    }
+  }
+}

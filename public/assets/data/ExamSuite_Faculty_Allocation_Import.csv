@@ -1,0 +1,111 @@
+﻿source_sheet,course_code,course_name,department,faculty_name_source,faculty_email_source,allocation_status,matched_faculty_id,matched_faculty_name,matched_official_email,match_status
+Analysis,BP106T,Pharmaceutical Inorganic and Analytical Chemistry (Theory),Pharmaceutical Analysis,Dr. R. Vineetha,vineethr@srmist.edu.in,source_assigned,1810623,Dr. Vineetha R,vineethr@srmist.edu.in,matched_by_exact_email
+Analysis,BP111P,Pharmaceutical Inorganic and Analytical Chemistry (Practical),Pharmaceutical Analysis,Dr. R. Vineetha,vineethr@srmist.edu.in,source_assigned,1810623,Dr. Vineetha R,vineethr@srmist.edu.in,matched_by_exact_email
+Analysis,BP312P AEC2,Food Analysis,Pharmaceutical Analysis,Dr. J. Kavitha,kavithaj@srmist.edu.in,source_assigned,1800682,Dr. J. Kavitha,kavithaj@srmist.edu.in,matched_by_exact_email
+Analysis,BP605T,Pharmaceutical Analysis (Theory),Pharmaceutical Analysis,Dr. J. Kavitha,kavithaj@srmist.edu.in,source_assigned,1800682,Dr. J. Kavitha,kavithaj@srmist.edu.in,matched_by_exact_email
+Analysis,BP609P,Pharmaceutical Analysis (Practical),Pharmaceutical Analysis,Dr.J.Kavitha,kavithaj@srmist.edu.in,source_assigned,1800682,Dr. J. Kavitha,kavithaj@srmist.edu.in,matched_by_exact_email
+Analysis,BP610P SEC2,Analytical Method Development and Validation,Pharmaceutical Analysis,Dr. K.Manikandan,manikank2@srmist.edu.in,source_assigned,1800681,Dr. K. Manikandan,manikank2@srmist.edu.in,matched_by_exact_email
+Analysis,BP704T,Modern Analytical Techniques (Theory),Pharmaceutical Analysis,Dr. K. S. Kokilambigai,Kokilams@srmist.edu.in,source_assigned,1800944,Dr.. K.S. Kokilambigai,kokilams@srmist.edu.in,matched_by_exact_email
+Analysis,BP709P,Modern Analytical Techniques (Practical),Pharmaceutical Analysis,Dr. K. S. Kokilambigai,Kokilams@srmist.edu.in,source_assigned,1800944,Dr.. K.S. Kokilambigai,kokilams@srmist.edu.in,matched_by_exact_email
+Analysis,BP809P VAC3,Impurity Profiling,Pharmaceutical Analysis,Dr. R. Vineetha,vineethr@srmist.edu.in,source_assigned,1810623,Dr. Vineetha R,vineethr@srmist.edu.in,matched_by_exact_email
+Analysis,BP611P VAC2,Process Analytical Technology (PAT) and QbD in Formulation Science,General,Dr. K.Manikandan,manikank2@srmist.edu.in,source_assigned,1800681,Dr. K. Manikandan,manikank2@srmist.edu.in,matched_by_exact_email
+Analysis,BP603T,Intellectual Property Rights (Theory),General,Dr. K.Manikandan,manikank2@srmist.edu.in,source_assigned,1800681,Dr. K. Manikandan,manikank2@srmist.edu.in,matched_by_exact_email
+Analysis,BP303T,Ethics and Universal Human Values (Theory),General,Dr. K. S. Kokilambigai,Kokilams@srmist.edu.in,source_assigned,1800944,Dr.. K.S. Kokilambigai,kokilams@srmist.edu.in,matched_by_exact_email
+Chemistry,BP202T,Biochemistry (Theory),Pharmaceutical Chemistry,Dr GANDI SONY PEARS,gandip@srmist.edu.in,source_assigned,1809427,Dr. Gandi Sony Pears,gandip@srmist.edu.in,matched_by_exact_email
+Chemistry,BP204T,Pharmaceutical Organic Chemistry (Theory),Pharmaceutical Chemistry,Dr T SUNDARRAJAN,sundarrt@srmist.edu.in,source_assigned,1802470,Dr. T. Sundarrajan,sundarrt@srmist.edu.in,matched_by_exact_email
+Chemistry,BP207P,Biochemistry (Practical),Pharmaceutical Chemistry,Dr GANDI SONY PEARS,gandip@srmist.edu.in,source_assigned,1809427,Dr. Gandi Sony Pears,gandip@srmist.edu.in,matched_by_exact_email
+Chemistry,BP209P,Pharmaceutical Organic Chemistry (Practical),Pharmaceutical Chemistry,Dr T SUNDARRAJAN,sundarrt@srmist.edu.in,source_assigned,1802470,Dr. T. Sundarrajan,sundarrt@srmist.edu.in,matched_by_exact_email
+Chemistry,BP305T,Heterocyclic Compounds and Stereochemistry (Theory),Pharmaceutical Chemistry,Dr B SHANTHAKUMAR,Shanthab@srmist.edu.in,source_assigned,1803567,Dr. B. ShanthaKumar,shanthab@srmist.edu.in,matched_by_exact_email
+Chemistry,BP310P,Heterocyclic Compounds and Stereochemistry (Practical),Pharmaceutical Chemistry,Dr B SHANTHAKUMAR,Shanthab@srmist.edu.in,source_assigned,1803567,Dr. B. ShanthaKumar,shanthab@srmist.edu.in,matched_by_exact_email
+Chemistry,BP402T,Medicinal Chemistry (Theory),Pharmaceutical Chemistry,Dr GV ANJANA,anjanag@srmist.edu.in,source_assigned,1803942,Dr. G.V. Anjana,anjanag@srmist.edu.in,matched_by_exact_email
+Chemistry,BP407P,Medicinal Chemistry (Practical),Pharmaceutical Chemistry,Dr GV ANJANA,anjanag@srmist.edu.in,source_assigned,1803942,Dr. G.V. Anjana,anjanag@srmist.edu.in,matched_by_exact_email
+Chemistry,BP501T,Biomedicinal Chemistry (Theory),Pharmaceutical Chemistry,Dr D PRIYA,priyad@srmist.edu.in,source_assigned,1801772,Dr. D.Priya,priyad@srmist.edu.in,matched_by_exact_email
+Chemistry,BP507P,Biomedicinal Chemistry (Practical),Pharmaceutical Chemistry,Dr D PRIYA,priyad@srmist.edu.in,source_assigned,1801772,Dr. D.Priya,priyad@srmist.edu.in,matched_by_exact_email
+Chemistry,BP607T AEC1,Green Chemistry,Pharmaceutical Chemistry,Dr BHARATH KUMAR CHAGALETI,chagalek@srmist.edu.in,source_assigned,1810163,Dr. Chagaleti Bharath Kumar,chagalek@srmist.edu.in,matched_by_exact_email
+Chemistry,BP610P SEC1,Computer-Aided Drug Design,Pharmaceutical Chemistry,Dr V VELMURUGAN,velmuruv@srmist.edu.in,source_assigned,1801779,Dr. V. Velmurugan,velmuruv@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP102T,General Pharmacy (Theory),Pharmaceutics,Dr Gourunga Dutta,gourangd@srmist.edu.in,source_assigned,,,,review_no_exact_email_match
+Pharmaceutics,BP107P,General Pharmacy (Practical),Pharmaceutics,Dr Gourunga Dutta,gourangd@srmist.edu.in,source_assigned,,,,review_no_exact_email_match
+Pharmaceutics,BP206T,Physical Pharmaceutics (Theory),Pharmaceutics,Dr P N Remya,remyan@srmist.edu.in,source_assigned,1800404,Dr. P.N. Remya,remyan@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP211P,Physical Pharmaceutics (Practical),Pharmaceutics,Dr P N Remya,remyan@srmist.edu.in,source_assigned,1800404,Dr. P.N. Remya,remyan@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP301T,Introduction to Machine Learning in Pharmaceutical Sciences (Theory),Pharmaceutics,Dr Gourunga Dutta,gourangd@srmist.edu.in,source_assigned,,,,review_no_exact_email_match
+Pharmaceutics,BP306T,Pharmaceutical Dosage Forms I (Theory),Pharmaceutics,Dr S Sangeetha,sangeets2@srmist.edu.in,source_assigned,1800708,Prof. S. Sangeetha,sangeets2@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP307T,Pharmaceutical Engineering (Theory),Pharmaceutics,Dr Sruthi Laakshmi,sruthim@srmist.edu.in,source_assigned,1810592,Dr. Sruthi Laakshmi M,sruthim@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP308T,Pharmaceutical Microbiology (Theory),Pharmaceutics,Dr R Kavitha,kavithar@srmist.edu.in,source_assigned,1800391,Dr. R. Kavitha,kavithar@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP311P,Pharmaceutical Dosage Forms I (Practical),Pharmaceutics,Dr S Sangeetha,sangeets2@srmist.edu.in,source_assigned,1800708,Prof. S. Sangeetha,sangeets2@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP312P AEC1,Nutraceuticals and Functional Foods,Pharmaceutics,Dr V Manimaran,manimarv@srmist.edu.in,source_assigned,1800390,Dr. V. Manimaran,manimarv@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP403T,Pharmaceutical Biotechnology (Theory),Pharmaceutics,Dr R Kavitha,kavithar@srmist.edu.in,source_assigned,1800391,Dr. R. Kavitha,kavithar@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP408P,Pharmaceutical Biotechnology (Practical),Pharmaceutics,Dr R Kavitha,kavithar@srmist.edu.in,source_assigned,1800391,Dr. R. Kavitha,kavithar@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP504T,Pharmaceutical Dosage Form II (Theory),Pharmaceutics,Dr Farhath Sherin,farhaths@srmist.edu.in,source_assigned,1809500,Dr. Farhath Sherin,farhaths@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP509P,Pharmaceutical Dosage Form II (Practical),Pharmaceutics,Dr Farhath Sherin,farhaths@srmist.edu.in,source_assigned,1809500,Dr. Farhath Sherin,farhaths@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP602T,Biopharmaceutics and Pharmacokinetics (Theory),Pharmaceutics,Dr M S Uma Shankar,umashans@srmist.edu.in,source_assigned,1802073,Prof. M.S. Umashankar,umashans@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP607T AEC6,Active Pharmaceutical Ingredients and Excipient Sciences,Pharmaceutics,Dr S Soji,sojis@srmist.edu.in,source_assigned,1809604,Dr. Soji S,sojis@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP608P,Biopharmaceutics and Pharmacokinetics (Practical),Pharmaceutics,Dr M S Uma Shankar,umashans@srmist.edu.in,source_assigned,1802073,Prof. M.S. Umashankar,umashans@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP702T,Cosmetics and Cosmeceuticals (Theory),Pharmaceutics,Dr S Sangeetha,sangeets2@srmist.edu.in,source_assigned,1800708,Prof. S. Sangeetha,sangeets2@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP708T AEC2,Pharmaceutical Automation,Pharmaceutics,Dr Gourunga Dutta,gourangd@srmist.edu.in,source_assigned,,,,review_no_exact_email_match
+Pharmaceutics,BP801T,Ethical Considerations and Translational Applications of AI in Pharmacy (Theory),Pharmaceutics,Dr Sruthi Laakshmi,sruthim@srmist.edu.in,source_assigned,1810592,Dr. Sruthi Laakshmi M,sruthim@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP803T,Industrial Pharmacy and Facility Design (Theory),Pharmaceutics,Dr P N Remya,remyan@srmist.edu.in,source_assigned,1800404,Dr. P.N. Remya,remyan@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP804T,Pharmaceutical Management (Theory),Pharmaceutics,Dr Sruthi Laakshmi,sruthim@srmist.edu.in,source_assigned,1810592,Dr. Sruthi Laakshmi M,sruthim@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP805T,Sterile Dosage Forms and Novel Drug Delivery System (Theory),Pharmaceutics,Dr M S Uma Shankar,umashans@srmist.edu.in,source_assigned,1802073,Prof. M.S. Umashankar,umashans@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP806T AEC1,Pharmaceutical Packaging,Pharmaceutics,Dr S Soji,sojis@srmist.edu.in,source_assigned,1809604,Dr. Soji S,sojis@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP806T AEC2,Supply Chain Management,Pharmaceutics,Dr S Soji,sojis@srmist.edu.in,source_assigned,1809604,Dr. Soji S,sojis@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP806T AEC3,Industrial Safety and Waste Management,Pharmaceutics,Dr Farhath Sherin,farhaths@srmist.edu.in,source_assigned,1809500,Dr. Farhath Sherin,farhaths@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP806T AEC4,Traditional Healing Practices of India,Pharmaceutics,Dr Sruthi Laakshmi,sruthim@srmist.edu.in,source_assigned,1810592,Dr. Sruthi Laakshmi M,sruthim@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP807P,Pharmaceutical Marketing Skills (Practical),Pharmaceutics,Dr S Soji,sojis@srmist.edu.in,source_assigned,1809604,Dr. Soji S,sojis@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP808P,Sterile Dosage Forms and Novel Drug Delivery System (Practical),Pharmaceutics,Dr M S Uma Shankar,umashans@srmist.edu.in,source_assigned,1802073,Prof. M.S. Umashankar,umashans@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP809P VAC2,Basic Training in Aseptic Handling Techniques,Pharmaceutics,Dr R Kavitha,kavithar@srmist.edu.in,source_assigned,1800391,Dr. R. Kavitha,kavithar@srmist.edu.in,matched_by_exact_email
+Pharmaceutics,BP606T,Pharmaceutical Jurisprudence (Theory),General,Dr Kanakaparvathy,kanakapk@srmist.edu.in,source_assigned,1808015,Dr. K. Kanaka Parvathi,kanakapk@srmist.edu.in,matched_by_exact_email
+Pharmacognosy,BP105T,Introduction to Pharmacognosy (Theory),Pharmacognosy,Mrs Sukanya Vijayan,sukanyav@srmist.edu.in,source_assigned,1810622,Mrs. Sukanya Vijayan,sukanyav@srmist.edu.in,matched_by_exact_email
+Pharmacognosy,BP110P,Introduction to Pharmacognosy (Practical),Pharmacognosy,Mrs Sukanya Vijayan,sukanyav@srmist.edu.in,source_assigned,1810622,Mrs. Sukanya Vijayan,sukanyav@srmist.edu.in,matched_by_exact_email
+Pharmacognosy,BP205T,Pharmacognosy and Phytochemistry (Theory),Pharmacognosy,Dr S. Sakthi Priyadarsini,sakthips1@srmist.edu.in,source_assigned,1804271,Dr. Sakthi Priyadarsini S,sakthips1@srmist.edu.in,matched_by_exact_email
+Pharmacognosy,BP210P,Pharmacognosy and Phytochemistry (Practical),Pharmacognosy,Dr S. Sakthi Priyadarsini,sakthips1@srmist.edu.in,source_assigned,1804271,Dr. Sakthi Priyadarsini S,sakthips1@srmist.edu.in,matched_by_exact_email
+Pharmacognosy,BP401T,Herbal Drug Technology (Theory),Pharmacognosy,Dr. M. Thirumal,thirumam@srmist.edu.in,source_assigned,1803295,Dr. M. Thirumal,thirumam@srmist.edu.in,matched_by_exact_email
+Pharmacognosy,BP406P,Herbal Drug Technology (Practical),Pharmacognosy,Dr. M. Thirumal,thirumam@srmist.edu.in,source_assigned,1803295,Dr. M. Thirumal,thirumam@srmist.edu.in,matched_by_exact_email
+Pharmacognosy,BP502T,Industrial Pharmacognosy (Theory),Pharmacognosy,Mrs Sukanya Vijayan,sukanyav@srmist.edu.in,source_assigned,1810622,Mrs. Sukanya Vijayan,sukanyav@srmist.edu.in,matched_by_exact_email
+Pharmacognosy,BP508P,Industrial Pharmacognosy (Practical),Pharmacognosy,Mrs Sukanya Vijayan,sukanyav@srmist.edu.in,source_assigned,1810622,Mrs. Sukanya Vijayan,sukanyav@srmist.edu.in,matched_by_exact_email
+Pharmacognosy,BP601T,Advanced Pharmacognosy (Theory),Pharmacognosy,Dr. M. Thirumal,thirumam@srmist.edu.in,source_assigned,1803295,Dr. M. Thirumal,thirumam@srmist.edu.in,matched_by_exact_email
+Pharmacognosy,BP607T AEC5,Career Building in Cultivation of Medicinal Plants,Pharmacognosy,Dr S. Sakthi Priyadarsini,sakthips1@srmist.edu.in,source_assigned,1804271,Dr. Sakthi Priyadarsini S,sakthips1@srmist.edu.in,matched_by_exact_email
+Pharmacognosy,BP806T AEC6,Herbal Cosmetics for Industry Perspective,General,Dr S. Sakthi Priyadarsini,sakthips1@srmist.edu.in,source_assigned,1804271,Dr. Sakthi Priyadarsini S,sakthips1@srmist.edu.in,matched_by_exact_email
+Pharmacology,BP104T,"Human Anatomy, Physiology and Pathophysiology I (Theory)",Pharmacology,Dr. Nirenjen S,nirenjes@srmist.edu.in,source_assigned,1810313,Dr. Nirenjen S,nirenjes@srmist.edu.in,matched_by_exact_email
+Pharmacology,BP109P,"Human Anatomy, Physiology and Pathophysiology I (Practical)",Pharmacology,Dr. Nirenjen S,nirenjes@srmist.edu.in,source_assigned,1810313,Dr. Nirenjen S,nirenjes@srmist.edu.in,matched_by_exact_email
+Pharmacology,BP203T,"Human Anatomy, Physiology and Pathophysiology II (Theory)",Pharmacology,R.Sridevi,sridevir@srmist.edu.in,source_assigned,1806037,Dr. R Sridevi,sridevir@srmist.edu.in,matched_by_exact_email
+Pharmacology,BP208P,"Human Anatomy, Physiology and Pathophysiology II (Practical)",Pharmacology,R.Sridevi,sridevir@srmist.edu.in,source_assigned,1806037,Dr. R Sridevi,sridevir@srmist.edu.in,matched_by_exact_email
+Pharmacology,BP304T,General Pharmacology (Theory),Pharmacology,Dr.N. Krishna Prabha,krishnan4@srmist.edu.in,source_assigned,1808476,Dr. N. Krishna Prabha,krishnan4@srmist.edu.in,matched_by_exact_email
+Pharmacology,BP309P,General Pharmacology (Practical),Pharmacology,Dr.N. Krishna Prabha,krishnan4@srmist.edu.in,source_assigned,1808476,Dr. N. Krishna Prabha,krishnan4@srmist.edu.in,matched_by_exact_email
+Pharmacology,BP405T,Systemic Pharmacology I (Theory),Pharmacology,Dr. K. Gowri,gowrik@srmist.edu.in,source_assigned,1800943,Dr. K. Gowri,gowrik@srmist.edu.in,matched_by_exact_email
+Pharmacology,BP410P,Systemic Pharmacology I (Practical),Pharmacology,Dr. K. Gowri,gowrik@srmist.edu.in,source_assigned,1800943,Dr. K. Gowri,gowrik@srmist.edu.in,matched_by_exact_email
+Pharmacology,BP506T,Systemic Pharmacology II (Theory),Pharmacology,Dr.K.Gayathiri,gayathik@srmist.edu.in,source_assigned,1804020,Dr. K. Gayathiri,gayathik@srmist.edu.in,matched_by_exact_email
+Pharmacology,BP510P,Systemic Pharmacology II(Practical),Pharmacology,Dr.K.Gayathiri,gayathik@srmist.edu.in,source_assigned,1804020,Dr. K. Gayathiri,gayathik@srmist.edu.in,matched_by_exact_email
+Pharmacology,BP708T AEC3,Modern Techniques in Cellular Biology,Pharmacology,Dr. J. Narayanan,narayanj@srmist.edu.in,source_assigned,1805447,Dr. J. Narayanan,narayanj@srmist.edu.in,matched_by_exact_email
+Pharmacology,BP610P SEC3,Principles of Preclinical Studies,General,Dr. R. Rushendran,rushendr@srmist.edu.in,source_assigned,1809719,Dr. Rapuru Rushendran,rushendr@srmist.edu.in,matched_by_exact_email
+Pharmacology,BP708T AEC6,"Biosimilars, Vaccines & Macromolecules",General,Dr. R. Rushendran,rushendr@srmist.edu.in,source_assigned,1809719,Dr. Rapuru Rushendran,rushendr@srmist.edu.in,matched_by_exact_email
+Pharmacology,BP101T,Basics of Python Programming for Pharmaceutical Sciences (Theory),,Dr. Gouranga Dutta,gourangd@srmist.edu.in,source_assigned,,,,review_no_exact_email_match
+Pharmacology,BP604T,AI applications in Pharmaceutical Sciences (Theory),,Dr. Gouranga Dutta,gourangd@srmist.edu.in,source_assigned,,,,review_no_exact_email_match
+Practice,BP607T AEC2,Materiovigilance and Hemovigilance,Pharmacy Practice,Dr Marina A,marinaa@srmist.edu.in,source_assigned,1809675,Dr Marina A,marinaa@srmist.edu.in,matched_by_exact_email
+Practice,BP703T,AI in Clinical applications (Theory),Pharmacy Practice,Dr Sai Supra Siddhu N,nandimak1@srmist.edu.in,source_assigned,1807856,Dr. Nandimandalam Sai Supra Siddhu,nandimak1@srmist.edu.in,matched_by_exact_email
+Practice,BP706T,Pharmacy Practice (Theory),Pharmacy Practice,Dr Marina A,marinaa@srmist.edu.in,source_assigned,1809675,Dr Marina A,marinaa@srmist.edu.in,matched_by_exact_email
+Practice,BP802T,Clinical Pharmacotherapeutics (Theory),Pharmacy Practice,Dr Sai Supra Siddhu N,nandimak1@srmist.edu.in,source_assigned,1807856,Dr. Nandimandalam Sai Supra Siddhu,nandimak1@srmist.edu.in,matched_by_exact_email
+Practice,BP607T AEC4,Drug Store and Business Management,General,Dr Sai Supra Siddhu N,nandimak1@srmist.edu.in,source_assigned,1807856,Dr. Nandimandalam Sai Supra Siddhu,nandimak1@srmist.edu.in,matched_by_exact_email
+Practice,BP705T,Pharmacovigilance (Theory),General,Dr Marina A,marinaa@srmist.edu.in,source_assigned,1809675,Dr Marina A,marinaa@srmist.edu.in,matched_by_exact_email
+Practice,BP312P AEC3,Yoga and Life Sciences,General,Dr Sai Supra Siddhu N,nandimak1@srmist.edu.in,source_assigned,1807856,Dr. Nandimandalam Sai Supra Siddhu,nandimak1@srmist.edu.in,matched_by_exact_email
+QA,BP505T,Pharmaceutical Quality Assurance (Theory),Quality Assurance,Dr. K. Kanaka Parvathi,kanakapk@srmist.edu.in,source_assigned,1808015,Dr. K. Kanaka Parvathi,kanakapk@srmist.edu.in,matched_by_exact_email
+QA,BP708T AEC1,Current Good Manufacturing Practices (cGMP),Quality Assurance,Dr. K. Alekhya,kellaals@srmist.edu.in,source_assigned,1807662,Dr. Kella Alekhya,kellaals@srmist.edu.in,matched_by_exact_email
+QA,BP809P VAC1,Cleaning Validation,Quality Assurance,Dr. K. Alekhya,kellaals@srmist.edu.in,source_assigned,1807662,Dr. Kella Alekhya,kellaals@srmist.edu.in,matched_by_exact_email
+RA,BP707T,Regulatory Affairs (Theory),Regulatory Affairs,,,not_allocated,,,,not_allocated
+RA,BP708T AEC4,Medical Devices,General,,,not_allocated,,,,not_allocated
+General,BP103T,Healthcare Psychology and Communication Skills (Theory),General,Dr BHARATH KUMAR CHAGALETI,chagalek@srmist.edu.in,source_assigned,1810163,Dr. Chagaleti Bharath Kumar,chagalek@srmist.edu.in,matched_by_exact_email
+General,BP108P,Healthcare Psychology and Communication Skills (Practical),General,Dr BHARATH KUMAR CHAGALETI,chagalek@srmist.edu.in,source_assigned,1810163,Dr. Chagaleti Bharath Kumar,chagalek@srmist.edu.in,matched_by_exact_email
+General,BP201T,Applied Biostatistics and Data Analytics for Pharmaceutical Sciences (Theory),General,Dr C H  Hemanth Kumar,hemanthk@srmist.edu.in,source_assigned,1807591,Dr. CH Hemanth Kumar,hemanthk@srmist.edu.in,matched_by_exact_email
+General,BP212P SEC1,Communication Skills,General,Dr BHARATH KUMAR CHAGALETI,chagalek@srmist.edu.in,source_assigned,1810163,Dr. Chagaleti Bharath Kumar,chagalek@srmist.edu.in,matched_by_exact_email
+General,BP212P SEC2,"Mental Well-Being, Stress & Conflict Management",General,Dr D PRIYA,priyad@srmist.edu.in,source_assigned,1801772,Dr. D.Priya,priyad@srmist.edu.in,matched_by_exact_email
+General,BP212P SEC3,Fundamentals of Computer Operations,General,Dr GANDI SONY PEARS,gandip@srmist.edu.in,source_assigned,1809427,Dr. Gandi Sony Pears,gandip@srmist.edu.in,matched_by_exact_email
+General,BP302T,Environmental Sciences (Theory),General,Dr. K. S. Kokilambigai,Kokilams@srmist.edu.in,source_assigned,1800944,Dr.. K.S. Kokilambigai,kokilams@srmist.edu.in,matched_by_exact_email
+General,BP404T,Social Pharmacy and Public Health (Theory),General,Dr. M. Sumithra,sumithrm@srmist.edu.in,source_assigned,1802074,Dr. M. Sumithra,sumithrm@srmist.edu.in,matched_by_exact_email
+General,BP409P,Social Pharmacy and Public Health (Practical),General,Dr. M. Sumithra,sumithrm@srmist.edu.in,source_assigned,1802074,Dr. M. Sumithra,sumithrm@srmist.edu.in,matched_by_exact_email
+General,BP503T,Innovation and Startup Ecosystem (Theory),General,Dr. M. S. Umashankar,umashans@srmist.edu.in,source_assigned,1802073,Prof. M.S. Umashankar,umashans@srmist.edu.in,matched_by_exact_email
+General,BP607T AEC3,Scientific Writing,General,Dr.R.Rushendran,rushendr@srmist.edu.in,source_assigned,1809719,Dr. Rapuru Rushendran,rushendr@srmist.edu.in,matched_by_exact_email
+General,BP611P VAC1,Professional Skills,General,Dr.R.Rushendran,rushendr@srmist.edu.in,source_assigned,1809719,Dr. Rapuru Rushendran,rushendr@srmist.edu.in,matched_by_exact_email
+General,BP701T,Biostatistics Research methodology (Theory),General,Dr. CH. Hemanth Kumar,hemanthk@srmist.edu.in,source_assigned,1807591,Dr. CH Hemanth Kumar,hemanthk@srmist.edu.in,matched_by_exact_email
+General,BP708T AEC5,Transformation of Food Waste into Medicinal Products,General,Dr. K. Alekhya,kellaals@srmist.edu.in,source_assigned,1807662,Dr. Kella Alekhya,kellaals@srmist.edu.in,matched_by_exact_email
+General,BP710RP,Research Project,General,,,not_allocated,,,,not_allocated
+General,BP806T AEC5,Futuristic Pharma through AR/VR: Pharma 4.0,General,Dr. A. Priyadharsini,priyadha@srmist.edu.in,source_assigned,1804609,Dr. A.  Priyadharshini,priyadha@srmist.edu.in,matched_by_exact_email
+General,BP810RP,Research Project,General,,,not_allocated,,,,not_allocated

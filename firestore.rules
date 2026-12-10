@@ -1,0 +1,948 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // Helper Functions
+    // =========================================================================
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn()
+        && request.auth.token.email != null
+        && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedEmail() && (
+        request.auth.token.email == 'one.narayanan@gmail.com'
+        || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[A-Za-z0-9_.-]+$');
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalIntRange(data, field, minVal, maxVal) {
+      return !(field in data) || data[field] == null || (data[field] is int && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isValidRole(role) {
+      return role == 'faculty' || role == 'admin';
+    }
+
+    function isValidAssessmentLevel(level) {
+      return level == 'L1' || level == 'L2' || level == 'L3';
+    }
+
+    function isValidSessional(s) {
+      return s == 'CLA-1' || s == 'CLA-2' || s == 'CLA-3';
+    }
+
+    function isValidDraftStatus(status) {
+      return status == 'draft' || status == 'submitted' || status == 'reopened';
+    }
+
+    function isValidSubmissionStatus(status) {
+      return status == 'submitted'
+        || status == 'under_review'
+        || status == 'approved'
+        || status == 'reopened'
+        || status == 'resubmitted'
+        || status == 'superseded';
+    }
+
+    // =========================================================================
+    // Entity Validators
+    // =========================================================================
+
+    function isValidAdminRecord(data, adminUid) {
+      return data.keys().hasOnly(['uid', 'email', 'displayName', 'grantedAt'])
+        && data.keys().hasAll(['uid', 'email', 'grantedAt'])
+        && data.uid == adminUid
+        && isNonEmptyString(data.email, 254)
+        && isOptionalString(data, 'displayName', 160)
+        && isNonEmptyString(data.grantedAt, 64);
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'username', 'facultyCode', 'facultyProfileId',
+          'role', 'updatedAt'
+        ])
+        && data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'updatedAt'])
+        && data.uid == userId
+        && isNonEmptyString(data.email, 254)
+        && isNonEmptyString(data.displayName, 160)
+        && isOptionalString(data, 'username', 120)
+        && isOptionalString(data, 'facultyCode', 40)
+        && isOptionalString(data, 'facultyProfileId', 128)
+        && isValidRole(data.role)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    // Prevents a faculty user from spoofing another faculty member's Faculty ID on /users/{uid}.
+    // A facultyCode claim is accepted only if an active Admin-managed /facultyProfiles record
+    // binds that exact facultyCode to request.auth.uid or verified request.auth.token.email.
+    function isVerifiedFacultyIdentityClaim(data) {
+      return (
+        (!('facultyCode' in data) || data.facultyCode == null)
+        && (!('facultyProfileId' in data) || data.facultyProfileId == null)
+      ) || (
+        'facultyCode' in data
+        && 'facultyProfileId' in data
+        && isNonEmptyString(data.facultyCode, 40)
+        && isNonEmptyString(data.facultyProfileId, 128)
+        && exists(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId))
+        && get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data.active == true
+        && get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data.facultyCode == data.facultyCode
+        && (
+          get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data.authUid == request.auth.uid
+          || (
+            isVerifiedEmail()
+            && get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data.email == request.auth.token.email
+          )
+        )
+      );
+    }
+
+    function currentUserFacultyCode() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && 'facultyCode' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data
+        ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.facultyCode
+        : null;
+    }
+
+    function isValidFacultyProfile(data, facultyId) {
+      return data.keys().hasOnly([
+          'id', 'facultyCode', 'fullName', 'email', 'username', 'authUid',
+          'department', 'designation', 'active', 'createdBy', 'createdAt',
+          'updatedBy', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'id', 'facultyCode', 'fullName', 'email', 'username',
+          'active', 'createdAt', 'updatedAt'
+        ])
+        && data.id == facultyId
+        && isNonEmptyString(data.facultyCode, 40)
+        && isNonEmptyString(data.fullName, 160)
+        && isNonEmptyString(data.email, 254)
+        && isNonEmptyString(data.username, 120)
+        && isOptionalString(data, 'authUid', 128)
+        && isOptionalString(data, 'department', 160)
+        && isOptionalString(data, 'designation', 120)
+        && data.active is bool
+        && isOptionalString(data, 'createdBy', 160)
+        && isNonEmptyString(data.createdAt, 64)
+        && isOptionalString(data, 'updatedBy', 160)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidCurriculumBatch(data, batchId) {
+      return data.keys().hasOnly([
+          'id', 'fileName', 'fileSize', 'programme', 'regulation', 'academicYear',
+          'uploadedBy', 'uploadedAt', 'publishedAt', 'status', 'totalPages',
+          'totalExtracted', 'theoryCount', 'nonTheoryCount', 'rawTextExcerpt', 'extractionNotes'
+        ])
+        && data.keys().hasAll(['id', 'fileName', 'programme', 'regulation', 'academicYear', 'status', 'uploadedAt'])
+        && data.id == batchId
+        && isNonEmptyString(data.fileName, 260)
+        && isNonEmptyString(data.programme, 120)
+        && isNonEmptyString(data.regulation, 120)
+        && isNonEmptyString(data.academicYear, 40)
+        && (data.status == 'draft' || data.status == 'published')
+        && isNonEmptyString(data.uploadedAt, 64)
+        && isOptionalString(data, 'rawTextExcerpt', 40000);
+    }
+
+    function isValidSubject(data, subjectId) {
+      return data.keys().hasOnly([
+          'id', 'programme', 'regulation', 'academicYear', 'year', 'semester',
+          'code', 'name', 'credits', 'category', 'classification', 'units',
+          'clos', 'assessmentDistribution', 'published', 'curriculumBatchId',
+          'incompleteFields', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'id', 'programme', 'regulation', 'code', 'name', 'credits',
+          'classification', 'published', 'units', 'clos', 'updatedAt'
+        ])
+        && data.id == subjectId
+        && isNonEmptyString(data.programme, 120)
+        && isNonEmptyString(data.regulation, 120)
+        && isNonEmptyString(data.code, 40)
+        && isNonEmptyString(data.name, 260)
+        && data.credits is number && data.credits >= 0 && data.credits <= 12
+        && data.published is bool
+        && data.units is list && data.units.size() <= 10
+        && data.clos is list && data.clos.size() <= 20
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidSubjectMapping(data, mappingId) {
+      return data.keys().hasOnly([
+          'id', 'sourceCourseCode', 'normalizedSourceCode',
+          'programme', 'regulation', 'academicYear', 'semester',
+          'subjectId', 'subjectCode', 'subjectName',
+          'createdBy', 'createdAt', 'updatedBy', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'id', 'sourceCourseCode', 'normalizedSourceCode',
+          'subjectId', 'subjectCode', 'subjectName',
+          'createdBy', 'createdAt', 'updatedBy', 'updatedAt'
+        ])
+        && data.id == mappingId
+        && isNonEmptyString(data.sourceCourseCode, 60)
+        && isNonEmptyString(data.normalizedSourceCode, 60)
+        && isOptionalString(data, 'programme', 120)
+        && isOptionalString(data, 'regulation', 120)
+        && isOptionalString(data, 'academicYear', 40)
+        && isOptionalIntRange(data, 'semester', 1, 16)
+        && isNonEmptyString(data.subjectId, 128)
+        && isNonEmptyString(data.subjectCode, 40)
+        && isNonEmptyString(data.subjectName, 260)
+        && isNonEmptyString(data.createdBy, 160)
+        && isNonEmptyString(data.createdAt, 64)
+        && isNonEmptyString(data.updatedBy, 160)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidAllocationStatus(status) {
+      return status == 'published'
+        || status == 'revoked'
+        || status == 'imported'
+        || status == 'draft'
+        || status == 'not_allocated';
+    }
+
+    function isValidAllocationMatchStatus(status) {
+      return status == 'matched_by_exact_email'
+        || status == 'review_no_exact_email_match'
+        || status == 'not_allocated'
+        || status == 'admin_resolved';
+    }
+
+    function isValidAllocation(data, allocationId) {
+      return data.keys().hasOnly([
+          'id', 'contextKey', 'programme', 'regulation', 'year', 'semester',
+          'department', 'sourceSheet',
+          'facultyProfileId', 'facultyCode', 'facultyUid', 'facultyEmail',
+          'facultyUsername', 'facultyDisplayName', 'subjectId', 'subjectCode',
+          'subjectName', 'credits', 'batch', 'academicYear', 'approved',
+          'allocationStatus', 'publishedVersion',
+          'importSource', 'importRowKey', 'importBatchRef', 'importedAt',
+          'matchStatus', 'sourceFacultyName', 'sourceFacultyEmail', 'matchedFacultyIdSource',
+          'curriculumMappingStatus', 'academicContextStatus',
+          'createdBy', 'createdAt', 'updatedBy', 'updatedAt', 'publishedBy', 'publishedAt'
+        ])
+        && data.keys().hasAll(['id', 'approved', 'updatedAt'])
+        && data.id == allocationId
+        && isOptionalString(data, 'contextKey', 128)
+        && isOptionalString(data, 'programme', 120)
+        && isOptionalString(data, 'regulation', 120)
+        && isOptionalIntRange(data, 'year', 1, 8)
+        && isOptionalIntRange(data, 'semester', 1, 16)
+        && isOptionalString(data, 'department', 160)
+        && isOptionalString(data, 'sourceSheet', 120)
+        && isOptionalString(data, 'facultyProfileId', 128)
+        && isOptionalString(data, 'facultyCode', 40)
+        && isOptionalString(data, 'facultyUid', 128)
+        && isOptionalString(data, 'facultyEmail', 254)
+        && isOptionalString(data, 'facultyUsername', 120)
+        && isOptionalString(data, 'facultyDisplayName', 160)
+        && isOptionalString(data, 'subjectId', 128)
+        && isOptionalString(data, 'subjectCode', 40)
+        && isOptionalString(data, 'subjectName', 260)
+        && (!('credits' in data) || data.credits == null || (data.credits is number && data.credits >= 0 && data.credits <= 12))
+        && isOptionalString(data, 'batch', 64)
+        && isOptionalString(data, 'academicYear', 40)
+        && data.approved is bool
+        && (!('allocationStatus' in data) || data.allocationStatus == null || isValidAllocationStatus(data.allocationStatus))
+        && isOptionalIntRange(data, 'publishedVersion', 1, 1000)
+        && (!('importSource' in data) || data.importSource == null || data.importSource == 'manual' || data.importSource == 'institutional_import')
+        && isOptionalString(data, 'importRowKey', 128)
+        && isOptionalString(data, 'importBatchRef', 128)
+        && isOptionalString(data, 'importedAt', 64)
+        && (!('matchStatus' in data) || data.matchStatus == null || isValidAllocationMatchStatus(data.matchStatus))
+        && isOptionalString(data, 'sourceFacultyName', 160)
+        && isOptionalString(data, 'sourceFacultyEmail', 254)
+        && isOptionalString(data, 'matchedFacultyIdSource', 40)
+        && (!('curriculumMappingStatus' in data) || data.curriculumMappingStatus == null || data.curriculumMappingStatus == 'matched' || data.curriculumMappingStatus == 'requires_curriculum_mapping')
+        && (!('academicContextStatus' in data) || data.academicContextStatus == null || data.academicContextStatus == 'verified' || data.academicContextStatus == 'requires_admin_confirmation')
+        && isOptionalString(data, 'createdBy', 160)
+        && isOptionalString(data, 'createdAt', 64)
+        && isOptionalString(data, 'updatedBy', 160)
+        && isNonEmptyString(data.updatedAt, 64)
+        && isOptionalString(data, 'publishedBy', 160)
+        && isOptionalString(data, 'publishedAt', 64)
+        && (
+          // Published allocations MUST bind a real subjectId, non-empty facultyUsername, and published status
+          (
+            data.approved == true
+            && (!('allocationStatus' in data) || data.allocationStatus == null || data.allocationStatus == 'published')
+            && 'subjectId' in data && isNonEmptyString(data.subjectId, 128)
+            && 'facultyUsername' in data && isNonEmptyString(data.facultyUsername, 120)
+          )
+          || (
+            // Unpublished / imported / draft / not_allocated / revoked allocations MUST NOT be approved
+            data.approved == false
+            && 'subjectCode' in data && isNonEmptyString(data.subjectCode, 40)
+            && (!('allocationStatus' in data) || data.allocationStatus != 'published')
+          )
+        );
+    }
+
+    function isValidAllocationDraft(data, contextKey) {
+      return data.keys().hasOnly([
+          'id', 'programme', 'regulation', 'academicYear', 'batch', 'year',
+          'semester', 'status', 'entries', 'carriedFromContextKey',
+          'carriedFromLabel', 'basePublishedVersion', 'createdBy',
+          'createdAt', 'updatedBy', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'id', 'programme', 'regulation', 'academicYear', 'batch',
+          'semester', 'status', 'entries', 'basePublishedVersion',
+          'createdBy', 'createdAt', 'updatedBy', 'updatedAt'
+        ])
+        && data.id == contextKey
+        && isNonEmptyString(data.programme, 120)
+        && isNonEmptyString(data.regulation, 120)
+        && isNonEmptyString(data.academicYear, 40)
+        && isNonEmptyString(data.batch, 64)
+        && isOptionalIntRange(data, 'year', 1, 8)
+        && data.semester is int && data.semester >= 1 && data.semester <= 16
+        && data.status == 'draft'
+        && data.entries is list && data.entries.size() <= 100
+        && isOptionalString(data, 'carriedFromContextKey', 128)
+        && isOptionalString(data, 'carriedFromLabel', 240)
+        && data.basePublishedVersion is int && data.basePublishedVersion >= 0 && data.basePublishedVersion <= 1000
+        && isNonEmptyString(data.createdBy, 160)
+        && isNonEmptyString(data.createdAt, 64)
+        && isNonEmptyString(data.updatedBy, 160)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidAllocationHistory(data, historyId) {
+      return data.keys().hasOnly([
+          'id', 'contextKey', 'programme', 'regulation', 'academicYear',
+          'batch', 'year', 'semester', 'publishedVersion', 'allocationStatus',
+          'entries', 'createdBy', 'modifiedBy', 'publishedBy',
+          'createdAt', 'updatedAt', 'publishedAt', 'notes'
+        ])
+        && data.keys().hasAll([
+          'id', 'contextKey', 'programme', 'regulation', 'academicYear',
+          'batch', 'semester', 'publishedVersion', 'allocationStatus',
+          'entries', 'createdBy', 'modifiedBy', 'publishedBy',
+          'createdAt', 'updatedAt', 'publishedAt'
+        ])
+        && data.id == historyId
+        && isNonEmptyString(data.contextKey, 128)
+        && isNonEmptyString(data.programme, 120)
+        && isNonEmptyString(data.regulation, 120)
+        && isNonEmptyString(data.academicYear, 40)
+        && isNonEmptyString(data.batch, 64)
+        && isOptionalIntRange(data, 'year', 1, 8)
+        && data.semester is int && data.semester >= 1 && data.semester <= 16
+        && data.publishedVersion is int && data.publishedVersion >= 1 && data.publishedVersion <= 1000
+        && data.allocationStatus == 'published'
+        && data.entries is list && data.entries.size() >= 1 && data.entries.size() <= 100
+        && isNonEmptyString(data.createdBy, 160)
+        && isNonEmptyString(data.modifiedBy, 160)
+        && isNonEmptyString(data.publishedBy, 160)
+        && isNonEmptyString(data.createdAt, 64)
+        && isNonEmptyString(data.updatedAt, 64)
+        && isNonEmptyString(data.publishedAt, 64)
+        && isOptionalString(data, 'notes', 1000);
+    }
+
+    function isValidMcqOptionKey(key) {
+      return key == 'A' || key == 'B' || key == 'C' || key == 'D';
+    }
+
+    function isValidMcqOption(opt, expectedKey) {
+      return opt is map
+        && opt.keys().hasOnly(['key', 'text', 'formattedHtml'])
+        && opt.keys().hasAll(['key', 'text'])
+        && opt.key == expectedKey
+        && isNonEmptyString(opt.text, 4000)
+        && isOptionalString(opt, 'formattedHtml', 20000);
+    }
+
+    function isValidMcqOptionsList(options) {
+      return options is list
+        && options.size() == 4
+        && isValidMcqOption(options[0], 'A')
+        && isValidMcqOption(options[1], 'B')
+        && isValidMcqOption(options[2], 'C')
+        && isValidMcqOption(options[3], 'D');
+    }
+
+    function isValidQuestionFormatConsistency(data) {
+      return (
+        !('questionFormat' in data)
+        || (
+          data.questionFormat == 'mcq'
+          && data.marks == 1
+          && ('mcqOptions' in data)
+          && isValidMcqOptionsList(data.mcqOptions)
+          && ('correctOption' in data)
+          && isValidMcqOptionKey(data.correctOption)
+        )
+        || (
+          data.questionFormat == 'descriptive'
+          && data.marks > 1
+          && (!('mcqOptions' in data) || data.mcqOptions == null)
+          && (!('correctOption' in data) || data.correctOption == null)
+        )
+      );
+    }
+
+    function isValidVerificationStatusValue(s) {
+      return s == 'aligned'
+        || s == 'review_recommended'
+        || s == 'mismatch_detected'
+        || s == 'not_fully_verified'
+        || s == 'verification_failed'
+        || s == 'not_configured'
+        || s == 'not_yet_verified';
+    }
+
+    function isValidDisplayedVerificationStatusValue(s) {
+      return isValidVerificationStatusValue(s)
+        || s == 'verification_pending'
+        || s == 'verification_in_progress'
+        || s == 'retained_by_faculty';
+    }
+
+    function isValidVerificationJobStatusValue(s) {
+      return s == 'idle'
+        || s == 'pending'
+        || s == 'in_progress'
+        || s == 'completed'
+        || s == 'failed';
+    }
+
+    function isValidFacultyDecisionActionValue(a) {
+      return a == 'not_reviewed'
+        || a == 'retained_with_justification'
+        || a == 'mapping_corrected'
+        || a == 'question_edited'
+        || a == 'mapping_reviewed';
+    }
+
+    function isValidFacultyDecisionMap(d) {
+      return d is map
+        && d.keys().hasOnly([
+          'action', 'justification', 'decidedBy', 'facultyId',
+          'decidedByUid', 'decidedAt', 'appliesToInputHash'
+        ])
+        && 'action' in d && isValidFacultyDecisionActionValue(d.action)
+        && isOptionalString(d, 'justification', 2000)
+        && isOptionalString(d, 'decidedBy', 120)
+        && isOptionalString(d, 'facultyId', 40)
+        && isOptionalString(d, 'decidedByUid', 128)
+        && 'decidedAt' in d && isNonEmptyString(d.decidedAt, 64)
+        && isOptionalString(d, 'appliesToInputHash', 128)
+        && (
+          d.action != 'retained_with_justification'
+          || (
+            'justification' in d
+            && d.justification is string
+            && d.justification.size() >= 1
+            && d.justification.size() <= 2000
+          )
+        );
+    }
+
+    function isValidVerificationRecord(v) {
+      return v is map
+        && v.keys().hasOnly([
+          'status', 'displayedStatus', 'jobStatus', 'jobId',
+          'inputHash', 'curriculumRef', 'checkedAt', 'modelName',
+          'isAiAssessment', 'summaryExplanation',
+          'unitAlignment', 'syllabusRelevance', 'sloAlignment', 'cloAlignment',
+          'cognitiveLevelCheck', 'clarityCheck', 'duplicateCheck',
+          'marksSuitability', 'scientificNotationCheck',
+          'suggestedAlternativeUnit', 'suggestedAlternativeTopicId',
+          'suggestedAlternativeTopicLabel', 'suggestedAlternativeCloId',
+          'suggestedAlternativeCloCode', 'facultyDecision', 'history',
+          'unavailableReason'
+        ])
+        && 'status' in v && isValidVerificationStatusValue(v.status)
+        && (!('displayedStatus' in v) || v.displayedStatus == null || isValidDisplayedVerificationStatusValue(v.displayedStatus))
+        && (!('jobStatus' in v) || v.jobStatus == null || isValidVerificationJobStatusValue(v.jobStatus))
+        && isOptionalString(v, 'jobId', 180)
+        && isOptionalString(v, 'summaryExplanation', 2000)
+        && isOptionalString(v, 'inputHash', 128)
+        && (!('curriculumRef' in v) || v.curriculumRef == null || v.curriculumRef is map)
+        && isOptionalString(v, 'checkedAt', 64)
+        && isOptionalString(v, 'modelName', 120)
+        && (!('isAiAssessment' in v) || v.isAiAssessment is bool)
+        && (!('facultyDecision' in v) || v.facultyDecision == null || isValidFacultyDecisionMap(v.facultyDecision))
+        && (!('history' in v) || v.history == null || (v.history is list && v.history.size() <= 10))
+        && isOptionalString(v, 'unavailableReason', 1000);
+    }
+
+    function isAuthorizedFacultyDecisionWrite(data) {
+      return isAdmin()
+        || !('verification' in data)
+        || data.verification == null
+        || !('facultyDecision' in data.verification)
+        || data.verification.facultyDecision == null
+        || !('decidedByUid' in data.verification.facultyDecision)
+        || data.verification.facultyDecision.decidedByUid == null
+        || data.verification.facultyDecision.decidedByUid == request.auth.uid;
+    }
+
+    function isValidQuestion(data, questionId) {
+      return data.keys().hasOnly([
+          'id', 'programme', 'regulation', 'subjectId', 'subjectCode', 'section',
+          'unitNumber', 'topicId', 'sessionCode', 'topicTitle', 'slo', 'text',
+          'formattedHtml', 'questionFormat', 'mcqOptions', 'correctOption',
+          'mcqExplanation', 'facultyNote', 'questionType', 'marks', 'cloId',
+          'cloCode', 'cloLevel', 'expectedProficiency', 'expectedAttainment',
+          'assessmentLevel', 'poMappings', 'psoMappings', 'depthOfAttainment',
+          'createdBy', 'createdByUid', 'createdByFacultyId', 'importSource',
+          'importJobId', 'importRowNumber', 'importContentHash', 'createdAt', 'updatedAt',
+          'archived', 'usedInSubmissionIds', 'verification'
+        ])
+        && data.keys().hasAll([
+          'id', 'subjectId', 'subjectCode', 'unitNumber', 'text', 'marks',
+          'assessmentLevel', 'createdBy', 'createdByUid', 'archived',
+          'usedInSubmissionIds', 'createdAt', 'updatedAt'
+        ])
+        && data.id == questionId
+        && isNonEmptyString(data.subjectId, 128)
+        && isNonEmptyString(data.subjectCode, 40)
+        && (!('section' in data) || data.section == null || data.section == 'A' || data.section == 'B' || data.section == 'C')
+        && data.unitNumber is int && data.unitNumber >= 1 && data.unitNumber <= 5
+        && isNonEmptyString(data.text, 20000)
+        && isOptionalString(data, 'formattedHtml', 100000)
+        && isOptionalString(data, 'questionType', 80)
+        && isOptionalString(data, 'mcqExplanation', 4000)
+        && isOptionalString(data, 'facultyNote', 4000)
+        && (!('mcqOptions' in data) || data.mcqOptions == null || isValidMcqOptionsList(data.mcqOptions))
+        && (!('correctOption' in data) || data.correctOption == null || isValidMcqOptionKey(data.correctOption))
+        && isValidQuestionFormatConsistency(data)
+        && isOptionalString(data, 'topicTitle', 500)
+        && isOptionalString(data, 'slo', 500)
+        && data.marks is number && data.marks >= 1 && data.marks <= 20
+        && isValidAssessmentLevel(data.assessmentLevel)
+        && isNonEmptyString(data.createdBy, 120)
+        && isNonEmptyString(data.createdByUid, 128)
+        && isOptionalString(data, 'createdByFacultyId', 40)
+        && (!('importSource' in data) || data.importSource == null || data.importSource == 'manual' || data.importSource == 'excel_import')
+        && isOptionalString(data, 'importJobId', 128)
+        && isOptionalIntRange(data, 'importRowNumber', 1, 10000)
+        && isOptionalString(data, 'importContentHash', 128)
+        && data.archived is bool
+        && data.usedInSubmissionIds is list && data.usedInSubmissionIds.size() <= 200
+        && (!('verification' in data) || data.verification == null || isValidVerificationRecord(data.verification))
+        && isNonEmptyString(data.createdAt, 64)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidImportLifecycleStatus(s) {
+      return s == 'uploading'
+        || s == 'validating'
+        || s == 'ready_for_import'
+        || s == 'importing'
+        || s == 'completed'
+        || s == 'completed_with_errors'
+        || s == 'failed';
+    }
+
+    function isValidImportVerificationStatus(s) {
+      return s == 'pending'
+        || s == 'in_progress'
+        || s == 'partially_completed'
+        || s == 'completed'
+        || s == 'completed_with_warnings'
+        || s == 'failed';
+    }
+
+    function isValidImportJob(data, jobId) {
+      return data.keys().hasOnly([
+          'id', 'ownerUid', 'facultyId', 'facultyName', 'facultyUsername',
+          'subjectId', 'subjectCode', 'subjectName', 'programme', 'regulation',
+          'academicYear', 'section', 'fileName', 'createdAt', 'importCompletedAt',
+          'verificationCompletedAt', 'updatedAt', 'lastHeartbeatAt',
+          'totalRows', 'validRows', 'invalidRows', 'importedCount', 'failedWriteCount',
+          'verificationTotal', 'verificationCompletedCount',
+          'verificationInProgressCount', 'verificationPendingCount',
+          'verificationFailedCount', 'importStatus', 'verificationStatus',
+          'questionIds', 'warnings', 'errors', 'workbookFingerprint', 'summaryCounts'
+        ])
+        && data.keys().hasAll([
+          'id', 'ownerUid', 'facultyId', 'subjectId', 'subjectCode', 'subjectName',
+          'section', 'fileName', 'createdAt', 'updatedAt',
+          'totalRows', 'validRows', 'invalidRows', 'importedCount', 'failedWriteCount',
+          'verificationTotal', 'verificationCompletedCount',
+          'verificationPendingCount', 'verificationFailedCount',
+          'importStatus', 'verificationStatus', 'questionIds'
+        ])
+        && data.id == jobId
+        && isNonEmptyString(data.ownerUid, 128)
+        && isNonEmptyString(data.facultyId, 64)
+        && isOptionalString(data, 'facultyName', 160)
+        && isOptionalString(data, 'facultyUsername', 120)
+        && isNonEmptyString(data.subjectId, 128)
+        && isNonEmptyString(data.subjectCode, 40)
+        && isNonEmptyString(data.subjectName, 260)
+        && isOptionalString(data, 'programme', 120)
+        && isOptionalString(data, 'regulation', 120)
+        && isOptionalString(data, 'academicYear', 40)
+        && (data.section == 'A' || data.section == 'B' || data.section == 'C')
+        && isNonEmptyString(data.fileName, 260)
+        && isNonEmptyString(data.createdAt, 64)
+        && isOptionalString(data, 'importCompletedAt', 64)
+        && isOptionalString(data, 'verificationCompletedAt', 64)
+        && isNonEmptyString(data.updatedAt, 64)
+        && isOptionalString(data, 'lastHeartbeatAt', 64)
+        && data.totalRows is int && data.totalRows >= 0 && data.totalRows <= 5000
+        && data.validRows is int && data.validRows >= 0 && data.validRows <= 5000
+        && data.invalidRows is int && data.invalidRows >= 0 && data.invalidRows <= 5000
+        && data.importedCount is int && data.importedCount >= 0 && data.importedCount <= 5000
+        && data.failedWriteCount is int && data.failedWriteCount >= 0 && data.failedWriteCount <= 5000
+        && data.verificationTotal is int && data.verificationTotal >= 0 && data.verificationTotal <= 5000
+        && data.verificationCompletedCount is int && data.verificationCompletedCount >= 0 && data.verificationCompletedCount <= 5000
+        && (!('verificationInProgressCount' in data) || (data.verificationInProgressCount is int && data.verificationInProgressCount >= 0 && data.verificationInProgressCount <= 5000))
+        && data.verificationPendingCount is int && data.verificationPendingCount >= 0 && data.verificationPendingCount <= 5000
+        && data.verificationFailedCount is int && data.verificationFailedCount >= 0 && data.verificationFailedCount <= 5000
+        && isValidImportLifecycleStatus(data.importStatus)
+        && isValidImportVerificationStatus(data.verificationStatus)
+        && data.questionIds is list && data.questionIds.size() <= 500
+        && (!('warnings' in data) || (data.warnings is list && data.warnings.size() <= 50))
+        && (!('errors' in data) || (data.errors is list && data.errors.size() <= 50))
+        && isOptionalString(data, 'workbookFingerprint', 128)
+        && (!('summaryCounts' in data) || data.summaryCounts == null || data.summaryCounts is map);
+    }
+
+    function isValidDraft(data, draftId) {
+      return data.keys().hasOnly([
+          'id', 'examContextId', 'programme', 'regulation', 'academicYear', 'batch',
+          'subjectId', 'subjectCode', 'subjectName', 'year', 'semester', 'credits',
+          'creditTier', 'sessional', 'examDate', 'duration', 'maxMarks',
+          'instructionsNote', 'slots', 'createdBy', 'ownerUid', 'createdAt',
+          'updatedAt', 'revision', 'status', 'activeSubmissionId',
+          'reopenedBy', 'reopenedAt', 'reopenNote', 'paperQualitySnapshot'
+        ])
+        && data.keys().hasAll([
+          'id', 'subjectId', 'subjectCode', 'sessional', 'slots',
+          'createdBy', 'ownerUid', 'revision', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.id == draftId
+        && isNonEmptyString(data.subjectId, 128)
+        && isNonEmptyString(data.subjectCode, 40)
+        && isValidSessional(data.sessional)
+        && isOptionalString(data, 'batch', 64)
+        && isOptionalString(data, 'instructionsNote', 2000)
+        && data.slots is list && data.slots.size() <= 30
+        && isNonEmptyString(data.createdBy, 120)
+        && isNonEmptyString(data.ownerUid, 128)
+        && data.revision is int && data.revision >= 1 && data.revision <= 1000000
+        && isValidDraftStatus(data.status)
+        && isNonEmptyString(data.createdAt, 64)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidSubmission(data, submissionId) {
+      return data.keys().hasOnly([
+          'id', 'examContextId', 'version', 'status', 'isLatest',
+          'facultyUsername', 'facultyDisplayName', 'ownerUid',
+          'programme', 'regulation', 'academicYear', 'batch',
+          'year', 'semester', 'subjectId', 'subjectCode', 'subjectName',
+          'sessional', 'credits', 'creditTier', 'maxMarks', 'examDate',
+          'duration', 'submittedAt', 'updatedAt',
+          'reviewedBy', 'reviewedAt', 'reviewNote',
+          'approvedBy', 'approvedAt', 'approvalNote',
+          'reopenedBy', 'reopenedAt', 'reopenNote',
+          'paperSnapshot', 'subjectSnapshot', 'validationSnapshot',
+          'blueprintSnapshot', 'verificationSnapshot', 'pdfDataUrl', 'pdfFileName'
+        ])
+        && data.keys().hasAll([
+          'id', 'examContextId', 'version', 'status', 'ownerUid',
+          'facultyUsername', 'subjectId', 'subjectCode', 'sessional',
+          'submittedAt', 'paperSnapshot', 'subjectSnapshot', 'pdfFileName'
+        ])
+        && data.id == submissionId
+        && isNonEmptyString(data.examContextId, 160)
+        && data.version is int && data.version >= 1 && data.version <= 100
+        && isValidSubmissionStatus(data.status)
+        && isNonEmptyString(data.ownerUid, 128)
+        && isNonEmptyString(data.facultyUsername, 120)
+        && isNonEmptyString(data.subjectId, 128)
+        && isNonEmptyString(data.subjectCode, 40)
+        && isValidSessional(data.sessional)
+        && isNonEmptyString(data.submittedAt, 64)
+        && isOptionalString(data, 'updatedAt', 64)
+        && isOptionalString(data, 'reviewedBy', 160)
+        && isOptionalString(data, 'reviewedAt', 64)
+        && isOptionalString(data, 'reviewNote', 2000)
+        && isOptionalString(data, 'approvedBy', 160)
+        && isOptionalString(data, 'approvedAt', 64)
+        && isOptionalString(data, 'approvalNote', 2000)
+        && isOptionalString(data, 'reopenedBy', 160)
+        && isOptionalString(data, 'reopenedAt', 64)
+        && isOptionalString(data, 'reopenNote', 2000)
+        && isNonEmptyString(data.pdfFileName, 260)
+        && isOptionalString(data, 'pdfDataUrl', 200000);
+    }
+
+    function isValidSettings(data, settingId) {
+      return settingId == 'default'
+        && data.keys().hasOnly([
+          'id', 'institutionName', 'universityName', 'campusLocation',
+          'departmentHeader', 'defaultAcademicYear', 'sessionalCommitteeTitle',
+          'defaultDurations', 'srmLogoDataUrl', 'collegeLogoDataUrl',
+          'footerLeftText', 'footerRightText', 'levelDeviationTolerancePercent',
+          'updatedAt'
+        ])
+        && data.keys().hasAll(['id', 'institutionName', 'universityName', 'updatedAt'])
+        && data.id == 'default'
+        && isNonEmptyString(data.institutionName, 200)
+        && isNonEmptyString(data.universityName, 200)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    // =========================================================================
+    // Collection Rules
+    // =========================================================================
+
+    match /admins/{adminUid} {
+      allow get: if isVerifiedEmail() && (request.auth.uid == adminUid || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(adminUid) && isValidAdminRecord(request.resource.data, adminUid);
+      allow delete: if isAdmin() && adminUid != request.auth.uid;
+    }
+
+    match /users/{userId} {
+      allow get: if isVerifiedEmail() && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerifiedEmail()
+        && request.auth.uid == userId
+        && isValidId(userId)
+        && isValidUserProfile(request.resource.data, userId)
+        && (request.resource.data.role == 'faculty' || isAdmin())
+        && (isAdmin() || isVerifiedFacultyIdentityClaim(request.resource.data));
+      allow update: if isVerifiedEmail()
+        && isValidId(userId)
+        && isValidUserProfile(request.resource.data, userId)
+        && request.resource.data.uid == resource.data.uid
+        && (
+          isAdmin()
+          || (
+            request.auth.uid == userId
+            && request.resource.data.role == resource.data.role
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'displayName', 'username', 'facultyCode', 'facultyProfileId', 'updatedAt'
+            ])
+            && isVerifiedFacultyIdentityClaim(request.resource.data)
+          )
+        );
+      allow delete: if isAdmin();
+    }
+
+    match /facultyProfiles/{facultyId} {
+      allow get, list: if isAdmin() || (
+        isVerifiedEmail()
+        && (resource.data.authUid == request.auth.uid || resource.data.email == request.auth.token.email)
+      );
+      allow create, update: if isAdmin() && isValidId(facultyId) && isValidFacultyProfile(request.resource.data, facultyId);
+      allow delete: if isAdmin();
+    }
+
+    match /curriculumBatches/{batchId} {
+      allow get, list: if isVerifiedEmail();
+      allow create, update: if isAdmin() && isValidId(batchId) && isValidCurriculumBatch(request.resource.data, batchId);
+      allow delete: if isAdmin();
+    }
+
+    match /subjects/{subjectId} {
+      allow get, list: if isVerifiedEmail();
+      allow create, update: if isAdmin() && isValidId(subjectId) && isValidSubject(request.resource.data, subjectId);
+      allow delete: if isAdmin();
+    }
+
+    match /allocations/{allocationId} {
+      allow get, list: if isVerifiedEmail() && (
+        isAdmin()
+        || (
+          resource.data.approved == true
+          && (!('allocationStatus' in resource.data) || resource.data.allocationStatus == 'published')
+          && (
+            resource.data.facultyUid == request.auth.uid
+            || resource.data.facultyEmail == request.auth.token.email
+            || (
+              currentUserFacultyCode() != null
+              && 'facultyCode' in resource.data
+              && resource.data.facultyCode == currentUserFacultyCode()
+            )
+          )
+        )
+      );
+      allow create, update: if isAdmin() && isValidId(allocationId) && isValidAllocation(request.resource.data, allocationId);
+      allow delete: if isAdmin();
+    }
+
+    match /allocationDrafts/{contextKey} {
+      allow get, list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(contextKey) && isValidAllocationDraft(request.resource.data, contextKey);
+      allow delete: if isAdmin();
+    }
+
+    match /allocationHistory/{historyId} {
+      allow get, list: if isAdmin();
+      allow create: if isAdmin() && isValidId(historyId) && isValidAllocationHistory(request.resource.data, historyId);
+      allow update, delete: if false;
+    }
+
+    match /subjectMappings/{mappingId} {
+      allow get, list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(mappingId) && isValidSubjectMapping(request.resource.data, mappingId);
+      allow delete: if isAdmin();
+    }
+
+    match /questions/{questionId} {
+      allow get, list: if isVerifiedEmail();
+      allow create: if isVerifiedEmail()
+        && isValidId(questionId)
+        && isValidQuestion(request.resource.data, questionId)
+        && request.resource.data.createdByUid == request.auth.uid
+        && (
+          isAdmin()
+          || (
+            exists(/databases/$(database)/documents/subjects/$(request.resource.data.subjectId))
+            && get(/databases/$(database)/documents/subjects/$(request.resource.data.subjectId)).data.published == true
+            && (
+              !('createdByFacultyId' in request.resource.data)
+              || request.resource.data.createdByFacultyId == null
+              || request.resource.data.createdByFacultyId == currentUserFacultyCode()
+            )
+          )
+        );
+      allow update: if isVerifiedEmail()
+        && isValidId(questionId)
+        && isValidQuestion(request.resource.data, questionId)
+        && isAuthorizedFacultyDecisionWrite(request.resource.data)
+        && request.resource.data.createdByUid == resource.data.createdByUid
+        && request.resource.data.createdBy == resource.data.createdBy
+        && request.resource.data.createdAt == resource.data.createdAt
+        && (
+          isAdmin()
+          || resource.data.createdByUid == request.auth.uid
+          || (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['usedInSubmissionIds', 'verification', 'updatedAt'])
+            && request.resource.data.usedInSubmissionIds.size() >= resource.data.usedInSubmissionIds.size()
+          )
+        );
+      allow delete: if isAdmin()
+        || (
+          isVerifiedEmail()
+          && resource.data.createdByUid == request.auth.uid
+          && resource.data.usedInSubmissionIds.size() == 0
+        );
+    }
+
+    match /importJobs/{jobId} {
+      allow get, list: if isVerifiedEmail() && (isAdmin() || resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedEmail()
+        && isValidId(jobId)
+        && isValidImportJob(request.resource.data, jobId)
+        && request.resource.data.ownerUid == request.auth.uid;
+      allow update: if isVerifiedEmail()
+        && isValidId(jobId)
+        && isValidImportJob(request.resource.data, jobId)
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && (isAdmin() || resource.data.ownerUid == request.auth.uid);
+      allow delete: if isAdmin();
+    }
+
+    match /drafts/{draftId} {
+      allow get, list: if isVerifiedEmail() && (isAdmin() || resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedEmail()
+        && isValidId(draftId)
+        && isValidDraft(request.resource.data, draftId)
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.status == 'draft'
+        && request.resource.data.revision == 1;
+      allow update: if isVerifiedEmail()
+        && isValidId(draftId)
+        && isValidDraft(request.resource.data, draftId)
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.createdBy == resource.data.createdBy
+        && request.resource.data.createdAt == resource.data.createdAt
+        && (
+          (
+            isAdmin()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'status', 'reopenedBy', 'reopenedAt', 'reopenNote', 'updatedAt', 'revision'
+            ])
+          )
+          || (
+            resource.data.ownerUid == request.auth.uid
+            && resource.data.status != 'submitted'
+            && (request.resource.data.status == resource.data.status || request.resource.data.status == 'submitted')
+            && request.resource.data.revision >= resource.data.revision
+            && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['reopenedBy', 'reopenedAt', 'reopenNote'])
+          )
+        );
+      allow delete: if isAdmin() || (isVerifiedEmail() && resource.data.ownerUid == request.auth.uid && resource.data.status != 'submitted');
+    }
+
+    match /submissions/{submissionId} {
+      allow get, list: if isVerifiedEmail() && (isAdmin() || resource.data.ownerUid == request.auth.uid);
+      allow create: if isVerifiedEmail()
+        && isValidId(submissionId)
+        && isValidSubmission(request.resource.data, submissionId)
+        && request.resource.data.ownerUid == request.auth.uid
+        && (
+          request.resource.data.status == 'submitted'
+          || (request.resource.data.status == 'resubmitted' && request.resource.data.version > 1)
+        )
+        && (!('approvedBy' in request.resource.data) || request.resource.data.approvedBy == null)
+        && (!('approvedAt' in request.resource.data) || request.resource.data.approvedAt == null)
+        && (!('reviewedBy' in request.resource.data) || request.resource.data.reviewedBy == null)
+        && (!('reopenedBy' in request.resource.data) || request.resource.data.reopenedBy == null);
+      allow update: if isAdmin()
+        && isValidId(submissionId)
+        && isValidSubmission(request.resource.data, submissionId)
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.version == resource.data.version
+        && request.resource.data.submittedAt == resource.data.submittedAt
+        && request.resource.data.subjectId == resource.data.subjectId
+        && request.resource.data.examContextId == resource.data.examContextId
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'isLatest', 'updatedAt',
+          'reviewedBy', 'reviewedAt', 'reviewNote',
+          'approvedBy', 'approvedAt', 'approvalNote',
+          'reopenedBy', 'reopenedAt', 'reopenNote'
+        ]);
+      allow delete: if false;
+    }
+
+    match /settings/{settingId} {
+      allow get, list: if isVerifiedEmail();
+      allow create, update: if isAdmin() && isValidSettings(request.resource.data, settingId);
+      allow delete: if false;
+    }
+
+    // Strict default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
