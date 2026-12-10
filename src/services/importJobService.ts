@@ -1,6 +1,7 @@
 import type {
   AuthUser,
   ImportJobRecord,
+  ImportVerificationLifecycleStatus,
   QuestionRecord,
   Subject,
 } from '../types/exam';
@@ -20,11 +21,14 @@ import { auth } from './firebase';
 import { isCloudSyncEnabled, syncEngine } from './syncEngine';
 
 const activeLocalImportJobWorkers = new Map<string, Promise<void>>();
+const activeServerBatchCoordinators = new Map<string, Promise<void>>();
 
 export const IMPORT_CONFIRMATION_MESSAGE =
   'Questions imported successfully. Smart Question Alignment Checker is now verifying your questions in the background. You can continue using ExamSuite and return to Import Activity to view progress.';
 
-export function isImportJobVerificationActive(job: Pick<ImportJobRecord, 'verificationStatus'>): boolean {
+export function isImportJobVerificationActive(
+  job: Pick<ImportJobRecord, 'verificationStatus'>
+): boolean {
   return job.verificationStatus === 'pending' || job.verificationStatus === 'in_progress';
 }
 
@@ -47,18 +51,35 @@ export function isImportJobStale(job: ImportJobRecord, staleAfterMs = 45_000): b
   return Date.now() - parsed >= staleAfterMs;
 }
 
+export interface ServerImportBatchResponse {
+  ok: boolean;
+  httpStatus?: number;
+  started?: boolean;
+  alreadyRunning?: boolean;
+  mode?: 'batched';
+  verificationStatus?: ImportVerificationLifecycleStatus;
+  processedCount?: number;
+  remainingCount?: number;
+  inFlightSkippedCount?: number;
+  attemptedQuestionIds?: string[];
+  hasMore?: boolean;
+  done?: boolean;
+  error?: string;
+}
+
 /**
- * Triggers the persistent server-side background verification worker via Express + Firestore REST API.
- * Continues independently even if the user navigates away, refreshes, or closes the browser tab.
+ * Invokes a single durable, time-budgeted server verification batch via `/api/import-jobs/:jobId/*`.
+ * Works identically on Vercel Node.js serverless functions and the local Express server.
  */
 export async function triggerServerImportJobVerification(params: {
   jobId: string;
   subject: Subject;
   mode: 'start' | 'retry';
-}): Promise<{ ok: boolean; started?: boolean; alreadyRunning?: boolean; error?: string }> {
+  skipQuestionIds?: string[];
+}): Promise<ServerImportBatchResponse> {
   const currentUser = auth.currentUser;
   if (!currentUser) {
-    return { ok: false, error: 'Firebase session unavailable for server worker.' };
+    return { ok: false, error: 'Firebase session unavailable for server verification.' };
   }
   try {
     const idToken = await currentUser.getIdToken();
@@ -72,24 +93,37 @@ export async function triggerServerImportJobVerification(params: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${idToken}`,
       },
-      body: JSON.stringify({ subject: params.subject }),
+      body: JSON.stringify({
+        subject: params.subject,
+        ...(params.skipQuestionIds && params.skipQuestionIds.length > 0
+          ? { skipQuestionIds: params.skipQuestionIds }
+          : {}),
+      }),
     });
-    const data = (await resp.json().catch(() => ({}))) as {
-      ok?: boolean;
-      started?: boolean;
-      alreadyRunning?: boolean;
-      error?: string;
-    };
+    const data = (await resp.json().catch(() => ({}))) as Partial<ServerImportBatchResponse>;
     if (!resp.ok || !data.ok) {
       return {
         ok: false,
+        httpStatus: resp.status,
         error: data.error || `Background verification endpoint returned status ${resp.status}.`,
       };
     }
     return {
       ok: true,
+      httpStatus: resp.status,
       started: Boolean(data.started),
       alreadyRunning: Boolean(data.alreadyRunning),
+      mode: data.mode,
+      verificationStatus: data.verificationStatus,
+      processedCount: typeof data.processedCount === 'number' ? data.processedCount : 0,
+      remainingCount: typeof data.remainingCount === 'number' ? data.remainingCount : 0,
+      inFlightSkippedCount:
+        typeof data.inFlightSkippedCount === 'number' ? data.inFlightSkippedCount : 0,
+      attemptedQuestionIds: Array.isArray(data.attemptedQuestionIds)
+        ? data.attemptedQuestionIds
+        : [],
+      hasMore: Boolean(data.hasMore),
+      done: Boolean(data.done),
     };
   } catch (err) {
     return {
@@ -100,8 +134,97 @@ export async function triggerServerImportJobVerification(params: {
 }
 
 /**
- * App-root fallback background verification worker for Pilot (local-only) sessions or
- * when the Firebase server REST route cannot be reached. Runs at the application root so
+ * App-root durable batch coordinator for Vercel serverless functions.
+ * Runs outside any individual page component so faculty can navigate across ExamSuite while
+ * bounded server batches verify questions and persist every result durably to Firestore.
+ * If interrupted (e.g., browser closed), Firestore holds the exact remaining state and the next
+ * session automatically resumes from remaining unverified questions.
+ */
+function runServerBatchedImportVerification(params: {
+  job: ImportJobRecord;
+  subject: Subject;
+  user: AuthUser;
+  mode: 'start' | 'retry';
+  onProgressTick: () => Promise<void>;
+}): Promise<void> {
+  const { job, subject, user, mode, onProgressTick } = params;
+  const existing = activeServerBatchCoordinators.get(job.id);
+  if (existing) {
+    return existing;
+  }
+
+  const coordinator = (async () => {
+    const attemptedIds = new Set<string>();
+    const totalQuestions = Math.max(1, Array.isArray(job.questionIds) ? job.questionIds.length : 1);
+    const maxBatches = totalQuestions + 10;
+    let consecutiveInFlightWaits = 0;
+
+    for (let batchIdx = 0; batchIdx < maxBatches; batchIdx++) {
+      // Stop cleanly if user signed out or went offline
+      if (!auth.currentUser || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        break;
+      }
+
+      const resp = await triggerServerImportJobVerification({
+        jobId: job.id,
+        subject,
+        mode,
+        skipQuestionIds: mode === 'retry' && attemptedIds.size > 0 ? Array.from(attemptedIds) : undefined,
+      });
+
+      if (!resp.ok) {
+        // On auth errors (401/403) or missing job (404), do not fall back or spam retries
+        if (resp.httpStatus === 401 || resp.httpStatus === 403 || resp.httpStatus === 404) {
+          break;
+        }
+        // If the first server batch endpoint is unreachable, fall back to the app-root local worker
+        if (batchIdx === 0) {
+          await runAppBackgroundImportVerification({
+            job,
+            subject,
+            user,
+            retryFailedOnly: mode === 'retry',
+            onProgressTick,
+          });
+        }
+        break;
+      }
+
+      if (resp.attemptedQuestionIds) {
+        for (const id of resp.attemptedQuestionIds) {
+          attemptedIds.add(id);
+        }
+      }
+
+      await onProgressTick();
+
+      if (resp.done || !resp.hasMore) {
+        break;
+      }
+
+      // If another serverless invocation holds short-lived leases on remaining questions, wait briefly
+      if ((resp.processedCount ?? 0) === 0 && (resp.inFlightSkippedCount ?? 0) > 0) {
+        consecutiveInFlightWaits += 1;
+        if (consecutiveInFlightWaits > 12) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 3000));
+      } else {
+        consecutiveInFlightWaits = 0;
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+  })().finally(() => {
+    activeServerBatchCoordinators.delete(job.id);
+  });
+
+  activeServerBatchCoordinators.set(job.id, coordinator);
+  return coordinator;
+}
+
+/**
+ * App-root fallback background verification worker for offline / local development sessions or
+ * when the `/api/import-jobs/*` route cannot be reached. Runs at the application root so
  * navigating away from the Excel Import page never cancels verification.
  */
 export async function runAppBackgroundImportVerification(params: {
@@ -128,13 +251,15 @@ export async function runAppBackgroundImportVerification(params: {
       const latestJob = (await examRepository.getImportJob(job.id)) || job;
       const computed = computeImportJobProgressFromQuestions(latestJob, getJobQuestions());
       const now = new Date().toISOString();
+      const hasUnfinished =
+        computed.verificationPendingCount > 0 || computed.verificationInProgressCount > 0;
       const effectiveStatus =
-        forceInProgress &&
-        (computed.verificationPendingCount > 0 || computed.verificationInProgressCount > 0)
-          ? 'in_progress'
-          : computed.verificationStatus;
+        forceInProgress && hasUnfinished ? 'in_progress' : computed.verificationStatus;
       const isTerminal =
-        isFinal && effectiveStatus !== 'pending' && effectiveStatus !== 'in_progress';
+        isFinal &&
+        !hasUnfinished &&
+        effectiveStatus !== 'pending' &&
+        effectiveStatus !== 'in_progress';
 
       const nextJob: ImportJobRecord = {
         ...latestJob,
@@ -324,10 +449,10 @@ export async function runAppBackgroundImportVerification(params: {
 }
 
 /**
- * Starts or retries background verification for an ImportJob:
- * - For Firebase-authenticated users: triggers the persistent Express + Firestore REST server worker
- *   (independent of the browser tab), falling back to the app-root worker only if unreachable.
- * - For local Pilot users: runs the decoupled app-root background worker directly.
+ * Starts or retries background verification for an ImportJob without blocking the calling screen:
+ * - For Firebase-authenticated users: dispatches the app-root durable server batch coordinator
+ *   calling `/api/import-jobs/:jobId/start-verification` or `/retry-failed` in bounded batches.
+ * - For offline / local development sessions: runs the app-root background worker directly.
  */
 export async function dispatchImportJobVerification(params: {
   job: ImportJobRecord;
@@ -338,22 +463,28 @@ export async function dispatchImportJobVerification(params: {
 }): Promise<{ dispatchedVia: 'server' | 'local'; alreadyRunning?: boolean; error?: string }> {
   const { job, subject, user, mode, onProgressTick } = params;
   if (isCloudSyncEnabled(user) && (typeof navigator === 'undefined' || navigator.onLine)) {
-    const serverResp = await triggerServerImportJobVerification({
-      jobId: job.id,
-      subject,
-      mode,
-    });
-    if (serverResp.ok) {
-      return { dispatchedVia: 'server', alreadyRunning: serverResp.alreadyRunning };
+    const alreadyRunning = activeServerBatchCoordinators.has(job.id);
+    if (!alreadyRunning) {
+      void runServerBatchedImportVerification({
+        job,
+        subject,
+        user,
+        mode,
+        onProgressTick,
+      });
     }
+    return { dispatchedVia: 'server', alreadyRunning };
   }
 
-  void runAppBackgroundImportVerification({
-    job,
-    subject,
-    user,
-    retryFailedOnly: mode === 'retry',
-    onProgressTick,
-  });
-  return { dispatchedVia: 'local' };
+  const alreadyRunning = activeLocalImportJobWorkers.has(job.id);
+  if (!alreadyRunning) {
+    void runAppBackgroundImportVerification({
+      job,
+      subject,
+      user,
+      retryFailedOnly: mode === 'retry',
+      onProgressTick,
+    });
+  }
+  return { dispatchedVia: 'local', alreadyRunning };
 }

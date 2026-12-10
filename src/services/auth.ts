@@ -33,26 +33,33 @@ interface PilotAccount {
   roleLabel: string;
 }
 
-const PILOT_ACCOUNTS: readonly PilotAccount[] = [
-  {
-    id: 'usr_faculty_pilot',
-    username: 'faculty',
-    password: '123',
-    displayName: 'Faculty Account',
-    role: 'faculty',
-    roleLabel: 'Faculty',
-  },
-  {
-    id: 'usr_admin_pilot',
-    username: 'admin',
-    password: '123',
-    displayName: 'Sessional Committee – Admin',
-    role: 'admin',
-    roleLabel: 'Sessional Committee – Admin',
-  },
-] as const;
+/**
+ * Local pilot/demo credentials are strictly restricted to Vite development mode (`import.meta.env.DEV`).
+ * In production builds (`vite build` / Vercel), `import.meta.env.DEV` is statically replaced with `false`,
+ * disabling local pilot login and stripping these entries from the compiled production bundle.
+ */
+const PILOT_ACCOUNTS: readonly PilotAccount[] = import.meta.env.DEV
+  ? [
+      {
+        id: 'usr_faculty_pilot',
+        username: 'faculty',
+        password: '123',
+        displayName: 'Faculty Account',
+        role: 'faculty',
+        roleLabel: 'Faculty',
+      },
+      {
+        id: 'usr_admin_pilot',
+        username: 'admin',
+        password: '123',
+        displayName: 'Sessional Committee – Admin',
+        role: 'admin',
+        roleLabel: 'Sessional Committee – Admin',
+      },
+    ]
+  : [];
 
-const EXISTING_PILOT_FACULTY_PASSWORD = '123';
+const EXISTING_PILOT_FACULTY_PASSWORD = import.meta.env.DEV ? '123' : '';
 
 export type FacultyIdResolutionResult =
   | { status: 'ok'; profile: FacultyProfile }
@@ -151,6 +158,7 @@ function buildPilotFacultyAuthUser(profile: FacultyProfile): AuthUser {
 }
 
 function persistLocalSession(user: AuthUser): void {
+  if (!import.meta.env.DEV) return;
   try {
     localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(user));
   } catch {
@@ -159,10 +167,9 @@ function persistLocalSession(user: AuthUser): void {
 }
 
 /**
- * Authenticates a user using either:
- * 1) Institutional Faculty ID (resolved against Faculty Master) + existing password, or
- * 2) Existing admin/pilot account credentials (`admin`, `faculty`).
- * Does NOT require institutional email as mandatory username and adds no new login method.
+ * Authenticates a user using:
+ * 1) Institutional email or Faculty ID (resolved against Faculty Master) via Firebase Auth Email/Password,
+ * 2) Local development-only pilot accounts (strictly disabled & stripped in production builds).
  */
 export async function authenticateCredentials(
   rawUsername: string,
@@ -172,53 +179,82 @@ export async function authenticateCredentials(
   const trimmed = rawUsername.trim();
   const normalizedLower = trimmed.toLowerCase();
   if (!trimmed || !password) {
-    return { ok: false, error: 'Please enter both Faculty ID / username and password.' };
+    return { ok: false, error: 'Please enter both Faculty ID / email and password.' };
   }
 
   const profiles =
     overrideProfiles ??
     (await examRepository.listFacultyProfiles().catch(() => [] as FacultyProfile[]));
 
-  // 1. Preserve existing pilot/admin accounts (`admin`, `faculty`)
-  const matchedPilot = PILOT_ACCOUNTS.find(
-    (acc) => acc.username.toLowerCase() === normalizedLower && acc.password === password
-  );
+  // 1. Local development-only pilot/admin accounts (never active in production builds)
+  if (import.meta.env.DEV) {
+    const matchedPilot = PILOT_ACCOUNTS.find(
+      (acc) => acc.username.toLowerCase() === normalizedLower && acc.password === password
+    );
 
-  if (matchedPilot) {
-    let linkedProfile: FacultyProfile | null = null;
-    if (matchedPilot.role === 'faculty' && profiles.length > 0) {
-      const resolution = resolveFacultyIdentityById(trimmed, profiles);
-      if (resolution.status === 'ok') {
-        linkedProfile = resolution.profile;
-      }
-    }
-
-    const user: AuthUser = linkedProfile
-      ? {
-          id: matchedPilot.id,
-          username: normalizeFacultyId(linkedProfile.facultyCode) || matchedPilot.username,
-          facultyCode: normalizeFacultyId(linkedProfile.facultyCode) || undefined,
-          facultyProfileId: linkedProfile.id,
-          displayName: linkedProfile.fullName || matchedPilot.displayName,
-          email: linkedProfile.email || undefined,
-          role: 'faculty',
-          roleLabel: 'Faculty',
-          authProvider: 'pilot',
+    if (matchedPilot) {
+      let linkedProfile: FacultyProfile | null = null;
+      if (matchedPilot.role === 'faculty' && profiles.length > 0) {
+        const resolution = resolveFacultyIdentityById(trimmed, profiles);
+        if (resolution.status === 'ok') {
+          linkedProfile = resolution.profile;
         }
-      : {
-          id: matchedPilot.id,
-          username: matchedPilot.username,
-          displayName: matchedPilot.displayName,
-          role: matchedPilot.role,
-          roleLabel: matchedPilot.roleLabel,
-          authProvider: 'pilot',
-        };
+      }
 
-    persistLocalSession(user);
-    return { ok: true, user };
+      const user: AuthUser = linkedProfile
+        ? {
+            id: matchedPilot.id,
+            username: normalizeFacultyId(linkedProfile.facultyCode) || matchedPilot.username,
+            facultyCode: normalizeFacultyId(linkedProfile.facultyCode) || undefined,
+            facultyProfileId: linkedProfile.id,
+            displayName: linkedProfile.fullName || matchedPilot.displayName,
+            email: linkedProfile.email || undefined,
+            role: 'faculty',
+            roleLabel: 'Faculty',
+            authProvider: 'pilot',
+          }
+        : {
+            id: matchedPilot.id,
+            username: matchedPilot.username,
+            displayName: matchedPilot.displayName,
+            role: matchedPilot.role,
+            roleLabel: matchedPilot.roleLabel,
+            authProvider: 'pilot',
+          };
+
+      persistLocalSession(user);
+      return { ok: true, user };
+    }
   }
 
-  // 2. Resolve Faculty ID from Faculty Master
+  // 2. Direct Firebase Email/Password authentication when an email address is entered
+  if (trimmed.includes('@') && !overrideProfiles) {
+    try {
+      const cred = await signInWithEmailAndPassword(auth, normalizedLower, password);
+      const fbUser = await resolveFirebaseAuthUser(cred.user);
+      try {
+        localStorage.removeItem(SESSION_STORAGE_KEY);
+      } catch {
+        // Ignore
+      }
+      return { ok: true, user: fbUser };
+    } catch (err) {
+      const fbCode = (err as { code?: string })?.code || '';
+      if (fbCode === 'auth/too-many-requests') {
+        return {
+          ok: false,
+          error: 'Too many failed sign-in attempts. Please wait a moment and try again.',
+        };
+      }
+      return {
+        ok: false,
+        error:
+          'Invalid email or password. You can also use "Sign in with Google" with your institutional account.',
+      };
+    }
+  }
+
+  // 3. Resolve Faculty ID from Faculty Master
   const resolution = resolveFacultyIdentityById(trimmed, profiles);
   if (
     resolution.status === 'duplicate' ||
@@ -231,7 +267,7 @@ export async function authenticateCredentials(
   if (resolution.status === 'ok') {
     const profile = resolution.profile;
 
-    // 2a. If this faculty profile has a Firebase Auth email/password account, authenticate via Firebase first
+    // 3a. Authenticate against Firebase Email/Password using the mapped institutional email
     if (profile.email && !overrideProfiles) {
       try {
         const cred = await signInWithEmailAndPassword(auth, profile.email, password);
@@ -250,19 +286,28 @@ export async function authenticateCredentials(
             error: 'Too many failed sign-in attempts. Please wait a moment and try again.',
           };
         }
-        if (fbCode === 'auth/wrong-password') {
+        if (fbCode === 'auth/wrong-password' || fbCode === 'auth/invalid-credential') {
           return {
             ok: false,
             error: 'Invalid Faculty ID or password. Please check your credentials and try again.',
           };
         }
-        // Fall through to existing pilot password check when Firebase Email/Password is not enabled
-        // or the faculty account does not have a Firebase password credential.
+        if (!import.meta.env.DEV) {
+          return {
+            ok: false,
+            error:
+              'Password sign-in is not configured for this account. Please use "Sign in with Google" with your institutional email.',
+          };
+        }
       }
     }
 
-    // 2b. Validate against existing pilot password so Faculty ID login works seamlessly with existing credentials
-    if (password === EXISTING_PILOT_FACULTY_PASSWORD) {
+    // 3b. Local development-only pilot password fallback (never enabled in production builds)
+    if (
+      import.meta.env.DEV &&
+      EXISTING_PILOT_FACULTY_PASSWORD &&
+      password === EXISTING_PILOT_FACULTY_PASSWORD
+    ) {
       const user = buildPilotFacultyAuthUser(profile);
       persistLocalSession(user);
       return { ok: true, user };
@@ -276,7 +321,9 @@ export async function authenticateCredentials(
 
   return {
     ok: false,
-    error: 'Invalid Faculty ID or password. Please check your credentials and try again.',
+    error: import.meta.env.DEV
+      ? 'Invalid Faculty ID or password. Please check your credentials and try again.'
+      : 'Account not found. Please sign in with your institutional email and password or use "Sign in with Google".',
   };
 }
 
@@ -453,6 +500,15 @@ export function subscribeFirebaseAuth(
 }
 
 export function getStoredSession(): AuthUser | null {
+  if (!import.meta.env.DEV) {
+    try {
+      localStorage.removeItem(SESSION_STORAGE_KEY);
+    } catch {
+      // Ignore storage access errors
+    }
+    return null;
+  }
+
   try {
     const raw = localStorage.getItem(SESSION_STORAGE_KEY);
     if (!raw) return null;
@@ -522,12 +578,15 @@ export function getStoredSession(): AuthUser | null {
 
 /**
  * Re-validates a restored Faculty ID pilot session against the latest Faculty Master directory.
- * Returns null if the profile was deactivated or invalidated, or the refreshed AuthUser otherwise.
+ * Returns null if the profile was deactivated or invalidated (or if pilot auth is disabled in production).
  */
 export function reconcilePilotSessionWithProfiles(
   user: AuthUser,
   facultyProfiles: FacultyProfile[]
 ): AuthUser | null {
+  if (!import.meta.env.DEV) {
+    return user.authProvider === 'pilot' ? null : user;
+  }
   if (user.authProvider !== 'pilot' || user.role !== 'faculty' || !user.facultyProfileId) {
     return user;
   }

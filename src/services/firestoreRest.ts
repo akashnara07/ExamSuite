@@ -1,5 +1,7 @@
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { QuestionRecord } from '../types/exam';
 
 export type AllowedFirestoreCollection = 'importJobs' | 'questions' | 'subjects';
@@ -20,20 +22,51 @@ interface FirebaseAppletConfig {
 
 let cachedConfig: { projectId: string; databaseId: string } | null = null;
 
+function loadFirebaseAppletConfigJson(): FirebaseAppletConfig | null {
+  // 1. Static module resolution via createRequire so serverless bundlers (Vercel NFT) trace the JSON file
+  try {
+    const require = createRequire(import.meta.url);
+    const loaded = require('../../firebase-applet-config.json') as FirebaseAppletConfig;
+    if (loaded && typeof loaded === 'object') {
+      return loaded;
+    }
+  } catch {
+    // Fall through to filesystem resolution
+  }
+
+  // 2. Filesystem fallback across module directory and process.cwd()
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidatePaths = [
+    path.resolve(moduleDir, '../../firebase-applet-config.json'),
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+  ];
+
+  for (const configPath of candidatePaths) {
+    try {
+      if (!fs.existsSync(configPath)) continue;
+      const raw = fs.readFileSync(configPath, 'utf-8');
+      const parsed = JSON.parse(raw) as FirebaseAppletConfig;
+      if (parsed && typeof parsed === 'object') {
+        return parsed;
+      }
+    } catch {
+      // Try next candidate path
+    }
+  }
+
+  return null;
+}
+
 export function getFirestoreRestConfig(): { projectId: string; databaseId: string } | null {
   if (cachedConfig) return cachedConfig;
-  try {
-    const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    const raw = fs.readFileSync(configPath, 'utf-8');
-    const parsed = JSON.parse(raw) as FirebaseAppletConfig;
-    const projectId = parsed.projectId?.trim();
-    if (!projectId) return null;
-    const databaseId = parsed.firestoreDatabaseId?.trim() || '(default)';
-    cachedConfig = { projectId, databaseId };
-    return cachedConfig;
-  } catch {
-    return null;
-  }
+  const parsed = loadFirebaseAppletConfigJson();
+  if (!parsed) return null;
+  const projectId = parsed.projectId?.trim();
+  const databaseId = parsed.firestoreDatabaseId?.trim();
+  // Never silently fall back to "(default)" — SRMCOP ExamSuite strictly uses its named Firestore database
+  if (!projectId || !databaseId) return null;
+  cachedConfig = { projectId, databaseId };
+  return cachedConfig;
 }
 
 export function validateFirestoreDocId(id: unknown): id is string {
