@@ -547,6 +547,121 @@ function logAuthEvent(
 }
 
 // =============================================================================
+// Verified ID Token Enforcement & Bootstrap Admin Firestore Verification
+// =============================================================================
+
+export interface VerifiedIdTokenCheck {
+  verified: boolean;
+  email: string;
+  userEmailVerified: boolean;
+  tokenEmailVerified: boolean;
+  errorCode?: string;
+}
+
+/**
+ * Reloads the Firebase Auth user from the server and forces a fresh ID token so Firestore
+ * Security Rules immediately receive up-to-date `email` and `email_verified: true` JWT claims
+ * (eliminating stale cached tokens right after email verification).
+ */
+export async function ensureVerifiedFirebaseIdToken(
+  fbUser: FirebaseUser
+): Promise<VerifiedIdTokenCheck> {
+  try {
+    await fbUser.reload();
+  } catch (err) {
+    const code = getFirebaseErrorCode(err);
+    // Allow offline cached check only when network is unavailable; otherwise record code
+    if (code !== 'auth/network-request-failed') {
+      logAuthEvent('email_verification', 'reload_warning', { code });
+    }
+  }
+
+  const userEmailVerified = Boolean(fbUser.emailVerified);
+  let tokenEmailVerified = false;
+  let tokenEmail = normalizeInstitutionalEmail(fbUser.email || '');
+
+  try {
+    const tokenResult = await fbUser.getIdTokenResult(true);
+    tokenEmailVerified = tokenResult.claims.email_verified === true;
+    if (typeof tokenResult.claims.email === 'string' && tokenResult.claims.email.trim()) {
+      tokenEmail = normalizeInstitutionalEmail(tokenResult.claims.email);
+    }
+  } catch (err) {
+    const code = getFirebaseErrorCode(err);
+    logAuthEvent('email_verification', 'token_refresh_failed', { code });
+    return {
+      verified: false,
+      email: tokenEmail,
+      userEmailVerified,
+      tokenEmailVerified: false,
+      errorCode: code,
+    };
+  }
+
+  return {
+    verified: userEmailVerified && tokenEmailVerified && Boolean(tokenEmail),
+    email: tokenEmail,
+    userEmailVerified,
+    tokenEmailVerified,
+  };
+}
+
+/**
+ * Ensures the verified bootstrapped Admin has a durable `/admins/{uid}` record in the named
+ * Firestore database and actively verifies that Firestore Security Rules recognize `isAdmin()`
+ * for the current ID token before admitting the session into the Admin Portal.
+ */
+async function ensureBootstrappedAdminRecord(
+  fbUser: FirebaseUser,
+  authUser: AuthUser
+): Promise<
+  | { ok: true; created: boolean; displayName?: string; adminId?: string }
+  | { ok: false; code: string; permissionDenied: boolean }
+> {
+  const adminRef = doc(db, 'admins', fbUser.uid);
+  try {
+    const snap = await getDoc(adminRef);
+    if (snap.exists()) {
+      const data = snap.data() as { displayName?: string; adminId?: string };
+      return {
+        ok: true,
+        created: false,
+        displayName: data.displayName,
+        adminId: data.adminId,
+      };
+    }
+
+    const now = new Date().toISOString();
+    const email = normalizeInstitutionalEmail(fbUser.email || authUser.email || '');
+    const adminId = (authUser.username || email.split('@')[0] || 'admin').slice(0, 40);
+    const displayName = (authUser.displayName || 'Sessional Committee – Admin').slice(0, 160);
+
+    await setDoc(adminRef, {
+      uid: fbUser.uid,
+      email,
+      adminId,
+      displayName,
+      grantedAt: now,
+    });
+
+    logAuthEvent('admin_login', 'ok', { bootstrapAdminDocCreated: true });
+    return { ok: true, created: true, displayName, adminId };
+  } catch (err) {
+    const code = getFirebaseErrorCode(err);
+    const msg = err instanceof Error ? err.message.toLowerCase() : '';
+    const permissionDenied =
+      code === 'permission-denied' ||
+      msg.includes('missing or insufficient permissions') ||
+      msg.includes('permission-denied');
+    logAuthEvent('admin_login', 'firestore_admin_check_failed', {
+      code,
+      permissionDenied,
+    });
+    return { ok: false, code, permissionDenied };
+  }
+}
+
+// =============================================================================
 // Scoped Firestore Profile Lookup & Zero-Trust Account Linking
 // =============================================================================
 
@@ -682,6 +797,9 @@ async function syncUserProfileDocument(
       username: authUser.username,
       updatedAt: now,
     };
+    if (authUser.role === 'admin') {
+      identityPatch.role = 'admin';
+    }
     if (canonicalFacultyCode && linkedProfile?.id) {
       identityPatch.facultyCode = canonicalFacultyCode;
       identityPatch.facultyProfileId = linkedProfile.id;
@@ -962,23 +1080,23 @@ export async function signInFaculty(params: {
   activeAuthTransactionCount++;
   try {
     const cred = await signInWithEmailAndPassword(auth, resolvedEmail, password);
-    await cred.user.reload();
 
-    // 1. Mandatory Email Verification Gate
-    if (!cred.user.emailVerified) {
-      logAuthEvent('email_verification', 'unverified_blocked');
+    // 1 & 2. Mandatory Email Verification Gate + Forced Fresh JWT Claim Verification
+    const tokenCheck = await ensureVerifiedFirebaseIdToken(cred.user);
+    if (!tokenCheck.verified) {
+      logAuthEvent('email_verification', 'unverified_blocked', {
+        userEmailVerified: tokenCheck.userEmailVerified,
+        tokenEmailVerified: tokenCheck.tokenEmailVerified,
+      });
       await signOut(auth).catch(() => undefined);
       return {
         ok: false,
         code: 'email_not_verified',
         resolvedEmailForResend: resolvedEmail,
         error:
-          'Your institutional email is not verified yet. Please click the verification link in your inbox and sign in again.',
+          'Your institutional email is not verified yet (or your verification token has not refreshed). Please click the verification link in your inbox and sign in again.',
       };
     }
-
-    // 2. Refresh ID token so Firestore Security Rules immediately see `email_verified: true`
-    await cred.user.getIdToken(true);
 
     // 3. Query ONLY own matching Faculty Master records (enforced by Firestore rules)
     const candidates = await fetchOwnFacultyProfileCandidates(cred.user);
@@ -986,7 +1104,7 @@ export async function signInFaculty(params: {
       candidates,
       enteredFacultyId: canonicalEnteredId,
       firebaseUid: cred.user.uid,
-      verifiedEmail: cred.user.email || resolvedEmail,
+      verifiedEmail: tokenCheck.email || cred.user.email || resolvedEmail,
     });
 
     if (evaluation.outcome === 'uid_conflict' && evaluation.profile) {
@@ -1168,27 +1286,55 @@ export async function signInAdmin(params: {
   activeAuthTransactionCount++;
   try {
     const cred = await signInWithEmailAndPassword(auth, normalizedEmail, password);
-    await cred.user.reload();
+    const tokenCheck = await ensureVerifiedFirebaseIdToken(cred.user);
 
-    if (!cred.user.emailVerified) {
+    if (!tokenCheck.verified) {
+      logAuthEvent('admin_login', 'unverified_blocked', {
+        userEmailVerified: tokenCheck.userEmailVerified,
+        tokenEmailVerified: tokenCheck.tokenEmailVerified,
+      });
       await signOut(auth).catch(() => undefined);
       return {
         ok: false,
         code: 'email_not_verified',
         resolvedEmailForResend: normalizedEmail,
         error:
-          'Your Administrator email address is not verified yet. Please verify your email and sign in again.',
+          'Your Administrator email address is not verified yet in your Firebase ID token. Please complete email verification and sign in again.',
       };
     }
 
-    await cred.user.getIdToken(true);
-
-    const isBootstrapped = normalizedEmail === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
+    const verifiedEmail = tokenCheck.email || normalizedEmail;
+    const isBootstrapped = verifiedEmail === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
     let isFirestoreAdmin = false;
     let adminDisplayName = cred.user.displayName || 'Sessional Committee – Admin';
-    let adminUsername = normalizedEmail.split('@')[0] || 'admin';
+    let adminUsername = verifiedEmail.split('@')[0] || 'admin';
 
-    if (!isBootstrapped) {
+    if (isBootstrapped) {
+      const bootstrapCheck = await ensureBootstrappedAdminRecord(cred.user, {
+        id: cred.user.uid,
+        username: adminUsername,
+        displayName: adminDisplayName,
+        email: verifiedEmail,
+        role: 'admin',
+        roleLabel: 'Sessional Committee – Admin',
+        authProvider: 'firebase',
+        emailVerified: true,
+      });
+      if (!bootstrapCheck.ok && bootstrapCheck.permissionDenied) {
+        await signOut(auth).catch(() => undefined);
+        return {
+          ok: false,
+          code: 'not_authorized',
+          error:
+            'Signed in with Firebase Auth, but Firestore denied Administrator permissions for this account. Confirm your email is verified and Firestore security rules are deployed to the named database, then sign in again.',
+        };
+      }
+      if (bootstrapCheck.ok) {
+        isFirestoreAdmin = true;
+        if (bootstrapCheck.displayName) adminDisplayName = bootstrapCheck.displayName;
+        if (bootstrapCheck.adminId) adminUsername = bootstrapCheck.adminId;
+      }
+    } else {
       try {
         const adminSnap = await getDoc(doc(db, 'admins', cred.user.uid));
         if (adminSnap.exists()) {
@@ -1216,14 +1362,17 @@ export async function signInAdmin(params: {
       id: cred.user.uid,
       username: adminUsername,
       displayName: adminDisplayName,
-      email: normalizedEmail,
+      email: verifiedEmail,
       role: 'admin',
       roleLabel: 'Sessional Committee – Admin',
       authProvider: 'firebase',
       emailVerified: true,
     };
 
-    await syncUserProfileDocument(cred.user, authUser, null);
+    const synced = await syncUserProfileDocument(cred.user, authUser, null);
+    if (!synced) {
+      logAuthEvent('admin_login', 'user_profile_sync_warning');
+    }
     try {
       localStorage.removeItem(SESSION_STORAGE_KEY);
     } catch {
@@ -1327,8 +1476,15 @@ export async function requestPasswordReset(params: {
 // =============================================================================
 
 export async function resolveFirebaseAuthUser(fbUser: FirebaseUser): Promise<AuthUser | null> {
-  const email = normalizeInstitutionalEmail(fbUser.email || '');
-  if (!email || !fbUser.emailVerified) {
+  // Always reload user & force-refresh ID token so Firestore Security Rules immediately see
+  // up-to-date `email` and `email_verified: true` JWT claims after page reload or email verification.
+  const tokenCheck = await ensureVerifiedFirebaseIdToken(fbUser);
+  const email = tokenCheck.email;
+  if (!tokenCheck.verified || !email) {
+    logAuthEvent('session_restore', 'unverified_token_rejected', {
+      userEmailVerified: tokenCheck.userEmailVerified,
+      tokenEmailVerified: tokenCheck.tokenEmailVerified,
+    });
     return null;
   }
 
@@ -1345,7 +1501,17 @@ export async function resolveFirebaseAuthUser(fbUser: FirebaseUser): Promise<Aut
       authProvider: 'firebase',
       emailVerified: true,
     };
+    const bootstrapCheck = await ensureBootstrappedAdminRecord(fbUser, adminUser);
+    if (!bootstrapCheck.ok && bootstrapCheck.permissionDenied) {
+      logAuthEvent('session_restore', 'admin_firestore_denied');
+      return null;
+    }
+    if (bootstrapCheck.ok) {
+      if (bootstrapCheck.displayName) adminUser.displayName = bootstrapCheck.displayName;
+      if (bootstrapCheck.adminId) adminUser.username = bootstrapCheck.adminId;
+    }
     await syncUserProfileDocument(fbUser, adminUser, null);
+    logAuthEvent('session_restore', 'restored', { role: 'admin' });
     return adminUser;
   }
 
@@ -1364,6 +1530,7 @@ export async function resolveFirebaseAuthUser(fbUser: FirebaseUser): Promise<Aut
         emailVerified: true,
       };
       await syncUserProfileDocument(fbUser, adminUser, null);
+      logAuthEvent('session_restore', 'restored', { role: 'admin' });
       return adminUser;
     }
   } catch {
@@ -1416,14 +1583,10 @@ export function subscribeFirebaseAuth(
       onUserChanged(null);
       return;
     }
-    if (!fbUser.emailVerified) {
-      logAuthEvent('email_verification', 'unverified_session_ignored');
-      onUserChanged(null);
-      return;
-    }
+    // Always resolve through ensureVerifiedFirebaseIdToken (which calls reload() + getIdTokenResult(true))
+    // so recently verified accounts refresh their JWT claims immediately and unverified accounts stay blocked.
     const resolved = await resolveFirebaseAuthUser(fbUser);
     if (!resolved) {
-      // Do not keep an unauthorized/unlinked/suspended Firebase session active
       onUserChanged(null);
       return;
     }

@@ -14,12 +14,13 @@ service cloud.firestore {
     function isVerifiedEmail() {
       return isSignedIn()
         && request.auth.token.email != null
+        && request.auth.token.email is string
         && request.auth.token.email_verified == true;
     }
 
     function isAdmin() {
       return isVerifiedEmail() && (
-        request.auth.token.email == 'one.narayanan@gmail.com'
+        request.auth.token.email.lower() == 'one.narayanan@gmail.com'
         || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
@@ -839,7 +840,7 @@ service cloud.firestore {
         isVerifiedEmail()
         && (
           resource.data.authUid == request.auth.uid
-          || resource.data.email == request.auth.token.email
+          || resource.data.email == request.auth.token.email.lower()
         )
       );
       allow create: if isAdmin() && isValidId(facultyId) && isValidFacultyProfile(request.resource.data, facultyId);
@@ -898,7 +899,7 @@ service cloud.firestore {
         && (!('allocationStatus' in resource.data) || resource.data.allocationStatus == 'published')
         && (
           resource.data.facultyUid == request.auth.uid
-          || resource.data.facultyEmail == request.auth.token.email
+          || resource.data.facultyEmail == request.auth.token.email.lower()
           || (
             currentUserFacultyCode() != null
             && 'facultyCode' in resource.data

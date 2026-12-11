@@ -118,6 +118,68 @@ function isOnline(): boolean {
   return typeof navigator === 'undefined' ? true : navigator.onLine;
 }
 
+function isPermissionDeniedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+  const message =
+    err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  return (
+    code === 'permission-denied' ||
+    code === 'firestore/permission-denied' ||
+    message.includes('missing or insufficient permissions') ||
+    message.includes('permission-denied')
+  );
+}
+
+async function refreshIdTokenForFirestoreWrite(): Promise<{
+  refreshed: boolean;
+  emailVerifiedClaim: boolean;
+}> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) {
+    return { refreshed: false, emailVerifiedClaim: false };
+  }
+  try {
+    await currentUser.reload().catch(() => undefined);
+    const tokenResult = await currentUser.getIdTokenResult(true);
+    return {
+      refreshed: true,
+      emailVerifiedClaim: tokenResult.claims.email_verified === true,
+    };
+  } catch {
+    return { refreshed: false, emailVerifiedClaim: false };
+  }
+}
+
+async function executeWithPermissionRetry<T>(
+  operation: () => Promise<T>,
+  contextPath: string
+): Promise<T> {
+  try {
+    return await operation();
+  } catch (err) {
+    if (!isPermissionDeniedError(err) || !auth.currentUser) {
+      throw err;
+    }
+    const tokenState = await refreshIdTokenForFirestoreWrite();
+    if (!tokenState.refreshed) {
+      throw err;
+    }
+    try {
+      return await operation();
+    } catch (retryErr) {
+      if (isPermissionDeniedError(retryErr)) {
+        console.warn('[ExamSuite Firestore]', {
+          stage: 'write_permission_denied',
+          path: contextPath,
+          emailVerifiedClaim: tokenState.emailVerifiedClaim,
+        });
+      }
+      throw retryErr;
+    }
+  }
+}
+
 /**
  * Keeps Firestore submission documents well below the 1 MiB limit by omitting large base64 PDF
  * blobs from cloud storage; SubmissionsView regenerates the exact institutional A4 PDF on demand
@@ -763,7 +825,10 @@ export const syncEngine = {
       return;
     }
     try {
-      await setDoc(doc(db, 'subjects', subject.id), stripUndefined(subject));
+      await executeWithPermissionRetry(
+        () => setDoc(doc(db, 'subjects', subject.id), stripUndefined(subject)),
+        `subjects/${subject.id}`
+      );
       await examRepository.removePendingSync(`subjects:${subject.id}`);
     } catch (err) {
       await queueMutation(
@@ -780,12 +845,18 @@ export const syncEngine = {
   async saveSubjectsBulkWithSync(subjects: Subject[], user: AuthUser): Promise<void> {
     await examRepository.saveSubjectsBulk(subjects);
     if (!isCloudSyncEnabled(user) || user.role !== 'admin') return;
+    if (isOnline()) {
+      await refreshIdTokenForFirestoreWrite();
+    }
     for (const s of subjects) {
       if (!isOnline()) {
         await queueMutation('subjects', s.id, 'upsert', s);
       } else {
         try {
-          await setDoc(doc(db, 'subjects', s.id), stripUndefined(s));
+          await executeWithPermissionRetry(
+            () => setDoc(doc(db, 'subjects', s.id), stripUndefined(s)),
+            `subjects/${s.id}`
+          );
         } catch (err) {
           await queueMutation(
             'subjects',
@@ -808,7 +879,10 @@ export const syncEngine = {
       return;
     }
     try {
-      await deleteDoc(doc(db, 'subjects', id));
+      await executeWithPermissionRetry(
+        () => deleteDoc(doc(db, 'subjects', id)),
+        `subjects/${id}`
+      );
     } catch (err) {
       await queueMutation('subjects', id, 'delete', undefined, undefined, String(err));
     }
@@ -822,7 +896,10 @@ export const syncEngine = {
       return;
     }
     try {
-      await setDoc(doc(db, 'curriculumBatches', batch.id), stripUndefined(batch));
+      await executeWithPermissionRetry(
+        () => setDoc(doc(db, 'curriculumBatches', batch.id), stripUndefined(batch)),
+        `curriculumBatches/${batch.id}`
+      );
     } catch (err) {
       await queueMutation('curriculumBatches', batch.id, 'upsert', batch, undefined, String(err));
     }
@@ -836,7 +913,10 @@ export const syncEngine = {
       return;
     }
     try {
-      await deleteDoc(doc(db, 'curriculumBatches', id));
+      await executeWithPermissionRetry(
+        () => deleteDoc(doc(db, 'curriculumBatches', id)),
+        `curriculumBatches/${id}`
+      );
     } catch (err) {
       await queueMutation('curriculumBatches', id, 'delete', undefined, undefined, String(err));
     }
@@ -854,7 +934,10 @@ export const syncEngine = {
       return;
     }
     try {
-      await setDoc(doc(db, 'facultyProfiles', normalized.id), stripUndefined(normalized));
+      await executeWithPermissionRetry(
+        () => setDoc(doc(db, 'facultyProfiles', normalized.id), stripUndefined(normalized)),
+        `facultyProfiles/${normalized.id}`
+      );
       await examRepository.removePendingSync(`facultyProfiles:${normalized.id}`);
     } catch (err) {
       await queueMutation(
@@ -876,12 +959,18 @@ export const syncEngine = {
     const normalized = profiles.map(normalizeFacultyProfileRecord);
     await examRepository.saveFacultyProfilesBulk(normalized);
     if (!isCloudSyncEnabled(user)) return;
+    if (isOnline()) {
+      await refreshIdTokenForFirestoreWrite();
+    }
     for (const p of normalized) {
       if (!isOnline()) {
         await queueMutation('facultyProfiles', p.id, 'upsert', p);
       } else {
         try {
-          await setDoc(doc(db, 'facultyProfiles', p.id), stripUndefined(p));
+          await executeWithPermissionRetry(
+            () => setDoc(doc(db, 'facultyProfiles', p.id), stripUndefined(p)),
+            `facultyProfiles/${p.id}`
+          );
           await examRepository.removePendingSync(`facultyProfiles:${p.id}`);
         } catch (err) {
           await queueMutation('facultyProfiles', p.id, 'upsert', p, undefined, String(err));
@@ -1047,7 +1136,10 @@ export const syncEngine = {
       return;
     }
     try {
-      await setDoc(doc(db, 'allocations', allocation.id), stripUndefined(allocation));
+      await executeWithPermissionRetry(
+        () => setDoc(doc(db, 'allocations', allocation.id), stripUndefined(allocation)),
+        `allocations/${allocation.id}`
+      );
       await examRepository.removePendingSync(`allocations:${allocation.id}`);
     } catch (err) {
       await queueMutation('allocations', allocation.id, 'upsert', allocation, undefined, String(err));
@@ -1093,6 +1185,11 @@ export const syncEngine = {
     const cloudEnabled = isCloudSyncEnabled(adminUser);
     const online = isOnline();
 
+    // Ensure Firestore receives a fresh verified ID token before committing bulk Admin writes
+    if (cloudEnabled && online) {
+      await refreshIdTokenForFirestoreWrite();
+    }
+
     // 1. Delete any stale invalid Practical / Research Project allocations first
     if (deleteInvalidIds.length > 0) {
       const uniqueDeleteIds = Array.from(new Set(deleteInvalidIds));
@@ -1101,11 +1198,13 @@ export const syncEngine = {
         for (let i = 0; i < uniqueDeleteIds.length; i += CHUNK_SIZE) {
           const chunk = uniqueDeleteIds.slice(i, i + CHUNK_SIZE);
           try {
-            const batch = writeBatch(db);
-            for (const delId of chunk) {
-              batch.delete(doc(db, 'allocations', delId));
-            }
-            await batch.commit();
+            await executeWithPermissionRetry(async () => {
+              const batch = writeBatch(db);
+              for (const delId of chunk) {
+                batch.delete(doc(db, 'allocations', delId));
+              }
+              await batch.commit();
+            }, `allocations/batch_delete(${chunk.length})`);
             for (const delId of chunk) {
               await examRepository.deleteAllocation(delId);
               await examRepository.removePendingSync(`allocations:${delId}`);
@@ -1114,7 +1213,10 @@ export const syncEngine = {
           } catch {
             for (const delId of chunk) {
               try {
-                await deleteDoc(doc(db, 'allocations', delId));
+                await executeWithPermissionRetry(
+                  () => deleteDoc(doc(db, 'allocations', delId)),
+                  `allocations/${delId}`
+                );
                 await examRepository.deleteAllocation(delId);
                 await examRepository.removePendingSync(`allocations:${delId}`);
                 removedInvalidCount++;
@@ -1142,11 +1244,13 @@ export const syncEngine = {
         for (let i = 0; i < safeRecordsToWrite.length; i += CHUNK_SIZE) {
           const chunk = safeRecordsToWrite.slice(i, i + CHUNK_SIZE);
           try {
-            const batch = writeBatch(db);
-            for (const rec of chunk) {
-              batch.set(doc(db, 'allocations', rec.id), stripUndefined(rec));
-            }
-            await batch.commit();
+            await executeWithPermissionRetry(async () => {
+              const batch = writeBatch(db);
+              for (const rec of chunk) {
+                batch.set(doc(db, 'allocations', rec.id), stripUndefined(rec));
+              }
+              await batch.commit();
+            }, `allocations/batch_set(${chunk.length})`);
             await examRepository.saveAllocationsBulk(chunk);
             for (const rec of chunk) {
               await examRepository.removePendingSync(`allocations:${rec.id}`);
@@ -1155,7 +1259,10 @@ export const syncEngine = {
           } catch {
             for (const rec of chunk) {
               try {
-                await setDoc(doc(db, 'allocations', rec.id), stripUndefined(rec));
+                await executeWithPermissionRetry(
+                  () => setDoc(doc(db, 'allocations', rec.id), stripUndefined(rec)),
+                  `allocations/${rec.id}`
+                );
                 await examRepository.saveAllocation(rec);
                 await examRepository.removePendingSync(`allocations:${rec.id}`);
                 writtenIds.push(rec.id);
@@ -2095,7 +2202,10 @@ export const syncEngine = {
       return;
     }
     try {
-      await deleteDoc(doc(db, 'allocations', id));
+      await executeWithPermissionRetry(
+        () => deleteDoc(doc(db, 'allocations', id)),
+        `allocations/${id}`
+      );
     } catch (err) {
       await queueMutation('allocations', id, 'delete', undefined, undefined, String(err));
     }
@@ -2116,7 +2226,10 @@ export const syncEngine = {
       return;
     }
     try {
-      await setDoc(doc(db, 'allocationDrafts', draft.id), stripUndefined(draft));
+      await executeWithPermissionRetry(
+        () => setDoc(doc(db, 'allocationDrafts', draft.id), stripUndefined(draft)),
+        `allocationDrafts/${draft.id}`
+      );
       await examRepository.removePendingSync(`allocationDrafts:${draft.id}`);
     } catch (err) {
       await queueMutation('allocationDrafts', draft.id, 'upsert', draft, undefined, String(err));
@@ -2391,7 +2504,10 @@ export const syncEngine = {
       return;
     }
     try {
-      await setDoc(doc(db, 'settings', 'default'), stripUndefined(settings));
+      await executeWithPermissionRetry(
+        () => setDoc(doc(db, 'settings', 'default'), stripUndefined(settings)),
+        'settings/default'
+      );
     } catch (err) {
       await queueMutation('settings', 'default', 'upsert', settings, undefined, String(err));
     }
@@ -2685,9 +2801,15 @@ export const syncEngine = {
 
         const ref = doc(db, item.collection, item.docId);
         if (item.operation === 'delete') {
-          await deleteDoc(ref);
+          await executeWithPermissionRetry(
+            () => deleteDoc(ref),
+            `${item.collection}/${item.docId}`
+          );
         } else if (item.payload) {
-          await setDoc(ref, stripUndefined(item.payload as Record<string, unknown>));
+          await executeWithPermissionRetry(
+            () => setDoc(ref, stripUndefined(item.payload as Record<string, unknown>)),
+            `${item.collection}/${item.docId}`
+          );
         }
         await examRepository.removePendingSync(item.id);
         syncedCount++;
