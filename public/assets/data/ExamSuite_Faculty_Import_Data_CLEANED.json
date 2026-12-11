@@ -8,7 +8,8 @@
     "Faculty matching was performed by exact normalized email only.",
     "Name-based uncertain matches were not automatically assigned.",
     "Academic year, batch, programme and regulation were not inferred from these workbooks.",
-    "Allocations must remain unpublished until Admin confirms the academic context and reviews records."
+    "Allocations must remain unpublished until Admin confirms the academic context and reviews records.",
+    "Cleaned import dataset: removed 29 Practical/Research Project allotment rows; retained 81 eligible theory allocation rows. Faculty Master remains 46 records. These exclusions must also be enforced centrally by the application on every import path."
   ],
   "faculty_master": [
     {
@@ -442,6 +443,19 @@
     },
     {
       "source_sheet": "Analysis",
+      "course_code": "BP312P AEC2",
+      "course_name": "Food Analysis",
+      "department": "Pharmaceutical Analysis",
+      "faculty_name_source": "Dr. J. Kavitha",
+      "faculty_email_source": "kavithaj@srmist.edu.in",
+      "allocation_status": "source_assigned",
+      "matched_faculty_id": "1800682",
+      "matched_faculty_name": "Dr. J. Kavitha",
+      "matched_official_email": "kavithaj@srmist.edu.in",
+      "match_status": "matched_by_exact_email"
+    },
+    {
+      "source_sheet": "Analysis",
       "course_code": "BP605T",
       "course_name": "Pharmaceutical Analysis (Theory)",
       "department": "Pharmaceutical Analysis",
@@ -455,6 +469,19 @@
     },
     {
       "source_sheet": "Analysis",
+      "course_code": "BP610P SEC2",
+      "course_name": "Analytical Method Development and Validation",
+      "department": "Pharmaceutical Analysis",
+      "faculty_name_source": "Dr. K.Manikandan",
+      "faculty_email_source": "manikank2@srmist.edu.in",
+      "allocation_status": "source_assigned",
+      "matched_faculty_id": "1800681",
+      "matched_faculty_name": "Dr. K. Manikandan",
+      "matched_official_email": "manikank2@srmist.edu.in",
+      "match_status": "matched_by_exact_email"
+    },
+    {
+      "source_sheet": "Analysis",
       "course_code": "BP704T",
       "course_name": "Modern Analytical Techniques (Theory)",
       "department": "Pharmaceutical Analysis",
@@ -464,6 +491,32 @@
       "matched_faculty_id": "1800944",
       "matched_faculty_name": "Dr.. K.S. Kokilambigai",
       "matched_official_email": "kokilams@srmist.edu.in",
+      "match_status": "matched_by_exact_email"
+    },
+    {
+      "source_sheet": "Analysis",
+      "course_code": "BP809P VAC3",
+      "course_name": "Impurity Profiling",
+      "department": "Pharmaceutical Analysis",
+      "faculty_name_source": "Dr. R. Vineetha",
+      "faculty_email_source": "vineethr@srmist.edu.in",
+      "allocation_status": "source_assigned",
+      "matched_faculty_id": "1810623",
+      "matched_faculty_name": "Dr. Vineetha R",
+      "matched_official_email": "vineethr@srmist.edu.in",
+      "match_status": "matched_by_exact_email"
+    },
+    {
+      "source_sheet": "Analysis",
+      "course_code": "BP611P VAC2",
+      "course_name": "Process Analytical Technology (PAT) and QbD in Formulation Science",
+      "department": "General",
+      "faculty_name_source": "Dr. K.Manikandan",
+      "faculty_email_source": "manikank2@srmist.edu.in",
+      "allocation_status": "source_assigned",
+      "matched_faculty_id": "1800681",
+      "matched_faculty_name": "Dr. K. Manikandan",
+      "matched_official_email": "manikank2@srmist.edu.in",
       "match_status": "matched_by_exact_email"
     },
     {
@@ -571,6 +624,19 @@
       "match_status": "matched_by_exact_email"
     },
     {
+      "source_sheet": "Chemistry",
+      "course_code": "BP610P SEC1",
+      "course_name": "Computer-Aided Drug Design",
+      "department": "Pharmaceutical Chemistry",
+      "faculty_name_source": "Dr V VELMURUGAN",
+      "faculty_email_source": "velmuruv@srmist.edu.in",
+      "allocation_status": "source_assigned",
+      "matched_faculty_id": "1801779",
+      "matched_faculty_name": "Dr. V. Velmurugan",
+      "matched_official_email": "velmuruv@srmist.edu.in",
+      "match_status": "matched_by_exact_email"
+    },
+    {
       "source_sheet": "Pharmaceutics",
       "course_code": "BP102T",
       "course_name": "General Pharmacy (Theory)",
@@ -646,6 +712,19 @@
       "matched_faculty_id": "1800391",
       "matched_faculty_name": "Dr. R. Kavitha",
       "matched_official_email": "kavithar@srmist.edu.in",
+      "match_status": "matched_by_exact_email"
+    },
+    {
+      "source_sheet": "Pharmaceutics",
+      "course_code": "BP312P AEC1",
+      "course_name": "Nutraceuticals and Functional Foods",
+      "department": "Pharmaceutics",
+      "faculty_name_source": "Dr V Manimaran",
+      "faculty_email_source": "manimarv@srmist.edu.in",
+      "allocation_status": "source_assigned",
+      "matched_faculty_id": "1800390",
+      "matched_faculty_name": "Dr. V. Manimaran",
+      "matched_official_email": "manimarv@srmist.edu.in",
       "match_status": "matched_by_exact_email"
     },
     {
@@ -832,6 +911,19 @@
     },
     {
       "source_sheet": "Pharmaceutics",
+      "course_code": "BP809P VAC2",
+      "course_name": "Basic Training in Aseptic Handling Techniques",
+      "department": "Pharmaceutics",
+      "faculty_name_source": "Dr R Kavitha",
+      "faculty_email_source": "kavithar@srmist.edu.in",
+      "allocation_status": "source_assigned",
+      "matched_faculty_id": "1800391",
+      "matched_faculty_name": "Dr. R. Kavitha",
+      "matched_official_email": "kavithar@srmist.edu.in",
+      "match_status": "matched_by_exact_email"
+    },
+    {
+      "source_sheet": "Pharmaceutics",
       "course_code": "BP606T",
       "course_name": "Pharmaceutical Jurisprudence (Theory)",
       "department": "General",
@@ -1014,6 +1106,19 @@
     },
     {
       "source_sheet": "Pharmacology",
+      "course_code": "BP610P SEC3",
+      "course_name": "Principles of Preclinical Studies",
+      "department": "General",
+      "faculty_name_source": "Dr. R. Rushendran",
+      "faculty_email_source": "rushendr@srmist.edu.in",
+      "allocation_status": "source_assigned",
+      "matched_faculty_id": "1809719",
+      "matched_faculty_name": "Dr. Rapuru Rushendran",
+      "matched_official_email": "rushendr@srmist.edu.in",
+      "match_status": "matched_by_exact_email"
+    },
+    {
+      "source_sheet": "Pharmacology",
       "course_code": "BP708T AEC6",
       "course_name": "Biosimilars, Vaccines & Macromolecules",
       "department": "General",
@@ -1130,6 +1235,19 @@
       "match_status": "matched_by_exact_email"
     },
     {
+      "source_sheet": "Practice",
+      "course_code": "BP312P AEC3",
+      "course_name": "Yoga and Life Sciences",
+      "department": "General",
+      "faculty_name_source": "Dr Sai Supra Siddhu N",
+      "faculty_email_source": "nandimak1@srmist.edu.in",
+      "allocation_status": "source_assigned",
+      "matched_faculty_id": "1807856",
+      "matched_faculty_name": "Dr. Nandimandalam Sai Supra Siddhu",
+      "matched_official_email": "nandimak1@srmist.edu.in",
+      "match_status": "matched_by_exact_email"
+    },
+    {
       "source_sheet": "QA",
       "course_code": "BP505T",
       "course_name": "Pharmaceutical Quality Assurance (Theory)",
@@ -1146,6 +1264,19 @@
       "source_sheet": "QA",
       "course_code": "BP708T AEC1",
       "course_name": "Current Good Manufacturing Practices (cGMP)",
+      "department": "Quality Assurance",
+      "faculty_name_source": "Dr. K. Alekhya",
+      "faculty_email_source": "kellaals@srmist.edu.in",
+      "allocation_status": "source_assigned",
+      "matched_faculty_id": "1807662",
+      "matched_faculty_name": "Dr. Kella Alekhya",
+      "matched_official_email": "kellaals@srmist.edu.in",
+      "match_status": "matched_by_exact_email"
+    },
+    {
+      "source_sheet": "QA",
+      "course_code": "BP809P VAC1",
+      "course_name": "Cleaning Validation",
       "department": "Quality Assurance",
       "faculty_name_source": "Dr. K. Alekhya",
       "faculty_email_source": "kellaals@srmist.edu.in",
@@ -1209,6 +1340,45 @@
     },
     {
       "source_sheet": "General",
+      "course_code": "BP212P SEC1",
+      "course_name": "Communication Skills",
+      "department": "General",
+      "faculty_name_source": "Dr BHARATH KUMAR CHAGALETI",
+      "faculty_email_source": "chagalek@srmist.edu.in",
+      "allocation_status": "source_assigned",
+      "matched_faculty_id": "1810163",
+      "matched_faculty_name": "Dr. Chagaleti Bharath Kumar",
+      "matched_official_email": "chagalek@srmist.edu.in",
+      "match_status": "matched_by_exact_email"
+    },
+    {
+      "source_sheet": "General",
+      "course_code": "BP212P SEC2",
+      "course_name": "Mental Well-Being, Stress & Conflict Management",
+      "department": "General",
+      "faculty_name_source": "Dr D PRIYA",
+      "faculty_email_source": "priyad@srmist.edu.in",
+      "allocation_status": "source_assigned",
+      "matched_faculty_id": "1801772",
+      "matched_faculty_name": "Dr. D.Priya",
+      "matched_official_email": "priyad@srmist.edu.in",
+      "match_status": "matched_by_exact_email"
+    },
+    {
+      "source_sheet": "General",
+      "course_code": "BP212P SEC3",
+      "course_name": "Fundamentals of Computer Operations",
+      "department": "General",
+      "faculty_name_source": "Dr GANDI SONY PEARS",
+      "faculty_email_source": "gandip@srmist.edu.in",
+      "allocation_status": "source_assigned",
+      "matched_faculty_id": "1809427",
+      "matched_faculty_name": "Dr. Gandi Sony Pears",
+      "matched_official_email": "gandip@srmist.edu.in",
+      "match_status": "matched_by_exact_email"
+    },
+    {
+      "source_sheet": "General",
       "course_code": "BP302T",
       "course_name": "Environmental Sciences (Theory)",
       "department": "General",
@@ -1250,6 +1420,19 @@
       "source_sheet": "General",
       "course_code": "BP607T AEC3",
       "course_name": "Scientific Writing",
+      "department": "General",
+      "faculty_name_source": "Dr.R.Rushendran",
+      "faculty_email_source": "rushendr@srmist.edu.in",
+      "allocation_status": "source_assigned",
+      "matched_faculty_id": "1809719",
+      "matched_faculty_name": "Dr. Rapuru Rushendran",
+      "matched_official_email": "rushendr@srmist.edu.in",
+      "match_status": "matched_by_exact_email"
+    },
+    {
+      "source_sheet": "General",
+      "course_code": "BP611P VAC1",
+      "course_name": "Professional Skills",
       "department": "General",
       "faculty_name_source": "Dr.R.Rushendran",
       "faculty_email_source": "rushendr@srmist.edu.in",

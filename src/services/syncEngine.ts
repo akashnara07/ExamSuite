@@ -5,6 +5,7 @@ import {
   getDoc,
   getDocFromServer,
   getDocs,
+  getDocsFromServer,
   limit,
   onSnapshot,
   query,
@@ -3113,16 +3114,30 @@ export const syncEngine = {
   },
 };
 
-export interface AdminWriteProbeStepResult {
-  step: string;
-  path: string;
-  passed: boolean;
-  code: string;
+export type DiagnosticCheckStatus = 'PASS' | 'FAIL' | 'NOT_RUN';
+
+export interface DiagnosticCheckItem {
+  key:
+    | 'emailVerified'
+    | 'adminAuthorization'
+    | 'allocationCreation'
+    | 'serverReadback'
+    | 'idAssertion'
+    | 'approvedAssertion'
+    | 'subjectCodeAssertion'
+    | 'timestampAssertion'
+    | 'documentDeletion'
+    | 'postDeleteVerification';
+  label: string;
+  status: DiagnosticCheckStatus;
   detail: string;
+  errorCode?: string;
+  errorMessage?: string;
 }
 
 export interface AdminAllocationDiagnosticReport {
   executedAt: string;
+  overallStatus: 'PASS' | 'FAIL';
   identity: {
     hasCurrentUser: boolean;
     uid: string | null;
@@ -3135,23 +3150,33 @@ export interface AdminAllocationDiagnosticReport {
     projectId: string;
     databaseId: string;
   };
-  probes: AdminWriteProbeStepResult[];
   disposableDocId: string;
-  cleanedUp: boolean;
+  disposableDocPath: string;
+  checks: DiagnosticCheckItem[];
+  cleanedUp: boolean | null;
   cleanupDetail: string;
   verdict: string;
 }
 
 /**
- * Admin-only live Firestore write diagnostic runner.
- * Captures safe non-secret live identity claims, verifies `/admins/{uid}` authorization,
- * runs a minimal schema-valid disposable write on `/allocations/diag_admin_probe_<ts>`,
- * optionally isolates field groups if minimal write passes, and ALWAYS cleans up disposable docs.
- * Never touches real allocation records or logs secrets/tokens.
+ * Admin-only live Firestore allocation write diagnostic runner.
+ * Uses the existing authenticated Firebase Client SDK session and the configured
+ * named Firestore database (never "(default)").
+ *
+ * Sequentially verifies:
+ *   A. Authentication, email verification, and read-only server Admin authorization
+ *   B. Creation of a unique disposable `/allocations/{id}` doc with exactly 4 fields
+ *      (`id`, `approved: false`, `subjectCode: "DIAG_TEST"`, `updatedAt`)
+ *   C. Immediate `getDocFromServer()` readback with separate assertions for existence
+ *      and all 4 fields
+ *   D. `deleteDoc()` cleanup in a guaranteed `finally` path whenever creation succeeded,
+ *      followed by a second `getDocFromServer()` confirming `exists() === false`
+ *
+ * Never writes real faculty allocations, never modifies existing records, and never
+ * creates or mutates Admin accounts.
  */
 export async function runAdminAllocationWriteDiagnostic(
-  adminUser: AuthUser,
-  sampleRecord?: SubjectAllocation | null
+  adminUser: AuthUser
 ): Promise<AdminAllocationDiagnosticReport> {
   if (adminUser.role !== 'admin') {
     throw new Error('Only Sessional Committee administrators can run Firestore write diagnostics.');
@@ -3159,13 +3184,10 @@ export async function runAdminAllocationWriteDiagnostic(
 
   const executedAt = new Date().toISOString();
   const tokenState = await refreshIdTokenForFirestoreWrite();
-  const probes: AdminWriteProbeStepResult[] = [];
-  const disposableDocId = `diag_admin_probe_${Date.now()}`;
-  const disposableFullId = `diag_admin_probe_full_${Date.now()}`;
-  let createdDisposable = false;
-  let createdFullDisposable = false;
-  let cleanedUp = true;
-  const cleanupNotes: string[] = [];
+  const uniqueSuffix = Math.random().toString(36).slice(2, 8);
+  const disposableDocId = `diag_admin_probe_${Date.now()}_${uniqueSuffix}`;
+  const disposableDocPath = `allocations/${disposableDocId}`;
+  const disposableRef = doc(db, 'allocations', disposableDocId);
 
   const identity = {
     hasCurrentUser: tokenState.hasCurrentUser,
@@ -3180,273 +3202,470 @@ export async function runAdminAllocationWriteDiagnostic(
     databaseId: tokenState.databaseId,
   };
 
-  if (!tokenState.hasCurrentUser || !tokenState.uid) {
+  const checks: Record<DiagnosticCheckItem['key'], DiagnosticCheckItem> = {
+    emailVerified: {
+      key: 'emailVerified',
+      label: 'Email verified',
+      status: 'NOT_RUN',
+      detail: 'Not run.',
+    },
+    adminAuthorization: {
+      key: 'adminAuthorization',
+      label: 'Admin authorization',
+      status: 'NOT_RUN',
+      detail: 'Not run.',
+    },
+    allocationCreation: {
+      key: 'allocationCreation',
+      label: 'Allocation document creation',
+      status: 'NOT_RUN',
+      detail: 'Not run.',
+    },
+    serverReadback: {
+      key: 'serverReadback',
+      label: 'Server readback',
+      status: 'NOT_RUN',
+      detail: 'Not run.',
+    },
+    idAssertion: {
+      key: 'idAssertion',
+      label: 'ID assertion',
+      status: 'NOT_RUN',
+      detail: 'Not run.',
+    },
+    approvedAssertion: {
+      key: 'approvedAssertion',
+      label: 'Approved assertion',
+      status: 'NOT_RUN',
+      detail: 'Not run.',
+    },
+    subjectCodeAssertion: {
+      key: 'subjectCodeAssertion',
+      label: 'Subject code assertion',
+      status: 'NOT_RUN',
+      detail: 'Not run.',
+    },
+    timestampAssertion: {
+      key: 'timestampAssertion',
+      label: 'Timestamp assertion',
+      status: 'NOT_RUN',
+      detail: 'Not run.',
+    },
+    documentDeletion: {
+      key: 'documentDeletion',
+      label: 'Document deletion',
+      status: 'NOT_RUN',
+      detail: 'Not run.',
+    },
+    postDeleteVerification: {
+      key: 'postDeleteVerification',
+      label: 'Post-delete server verification',
+      status: 'NOT_RUN',
+      detail: 'Not run.',
+    },
+  };
+
+  const orderedCheckKeys: DiagnosticCheckItem['key'][] = [
+    'emailVerified',
+    'adminAuthorization',
+    'allocationCreation',
+    'serverReadback',
+    'idAssertion',
+    'approvedAssertion',
+    'subjectCodeAssertion',
+    'timestampAssertion',
+    'documentDeletion',
+    'postDeleteVerification',
+  ];
+
+  // Guard: strictly refuse to operate on "(default)" or misconfigured database
+  if (
+    !tokenState.databaseId ||
+    tokenState.databaseId === '(default)' ||
+    tokenState.projectId !== ACTIVE_FIREBASE_PROJECT_ID ||
+    tokenState.databaseId !== ACTIVE_FIRESTORE_DATABASE_ID
+  ) {
+    const errMsg = `Refused to run diagnostic: expected project "${ACTIVE_FIREBASE_PROJECT_ID}" and named database "${ACTIVE_FIRESTORE_DATABASE_ID}", but got project "${tokenState.projectId}" and database "${tokenState.databaseId}".`;
+    checks.emailVerified = {
+      key: 'emailVerified',
+      label: 'Email verified',
+      status: 'NOT_RUN',
+      detail: 'Skipped due to database binding mismatch.',
+    };
+    checks.allocationCreation = {
+      key: 'allocationCreation',
+      label: 'Allocation document creation',
+      status: 'FAIL',
+      detail: errMsg,
+      errorCode: 'invalid-database-binding',
+      errorMessage: errMsg,
+    };
     return {
       executedAt,
+      overallStatus: 'FAIL',
       identity,
-      probes,
       disposableDocId,
-      cleanedUp: true,
-      cleanupDetail: 'No test document created (no active Firebase Auth user).',
-      verdict:
-        'Authorization failure: auth.currentUser is null in the active browser session. Sign out and sign in with your verified Admin email/password.',
+      disposableDocPath,
+      checks: orderedCheckKeys.map((k) => checks[k]),
+      cleanedUp: null,
+      cleanupDetail: 'No diagnostic document was created.',
+      verdict: errMsg,
     };
   }
 
-  // Probe 1: Server-verified read + write of /admins/{uid} to test live deployed isAdmin()
-  const adminPath = `admins/${tokenState.uid}`;
-  let existingAdminData: { displayName?: string; adminId?: string; grantedAt?: string } | null =
-    null;
-  try {
-    const snap = await getDocFromServer(doc(db, 'admins', tokenState.uid));
-    if (snap.exists()) {
-      existingAdminData = snap.data() as {
-        displayName?: string;
-        adminId?: string;
-        grantedAt?: string;
+  // Step A.1: Authentication & email verification
+  if (!tokenState.hasCurrentUser || !tokenState.uid) {
+    checks.emailVerified = {
+      key: 'emailVerified',
+      label: 'Email verified',
+      status: 'FAIL',
+      detail: 'No active Firebase Authentication session found (auth.currentUser is null).',
+      errorCode: 'unauthenticated',
+      errorMessage: 'Firebase Auth currentUser is null in the active browser session.',
+    };
+    return {
+      executedAt,
+      overallStatus: 'FAIL',
+      identity,
+      disposableDocId,
+      disposableDocPath,
+      checks: orderedCheckKeys.map((k) => checks[k]),
+      cleanedUp: null,
+      cleanupDetail: 'No diagnostic document was created (unauthenticated session).',
+      verdict:
+        'Authentication failure: auth.currentUser is null in this browser session. Sign in with your verified Admin account and re-run.',
+    };
+  }
+
+  const emailVerifiedOk = tokenState.emailVerifiedClaim === true && tokenState.userEmailVerified === true;
+  checks.emailVerified = emailVerifiedOk
+    ? {
+        key: 'emailVerified',
+        label: 'Email verified',
+        status: 'PASS',
+        detail: `ID token email_verified claim is true (user.emailVerified=${String(tokenState.userEmailVerified)}).`,
+      }
+    : {
+        key: 'emailVerified',
+        label: 'Email verified',
+        status: 'FAIL',
+        detail: `ID token email_verified=${String(tokenState.emailVerifiedClaim)}, user.emailVerified=${String(tokenState.userEmailVerified)}.`,
+        errorCode: 'email-not-verified',
+        errorMessage: 'Firebase Auth ID token does not have email_verified === true.',
       };
-      probes.push({
-        step: 'Read /admins/{uid} (server)',
-        path: adminPath,
-        passed: true,
-        code: 'ok',
-        detail: 'Document exists on named Firestore database.',
-      });
-    } else {
-      probes.push({
-        step: 'Read /admins/{uid} (server)',
-        path: adminPath,
-        passed: true,
-        code: 'not-found',
-        detail: 'Readable, but /admins/{uid} document does not yet exist.',
-      });
+
+  // Step A.2: Read-only server-verified Admin authorization probe (never creates/modifies /admins)
+  // `match /admins/{adminUid}` enforces `allow list: if isAdmin();`.
+  try {
+    await getDocsFromServer(query(collection(db, 'admins'), limit(1)));
+    let adminRecordNote = tokenState.emailMatchesBootstrap
+      ? 'Bootstrap Admin email recognized'
+      : 'Admin role recognized';
+    try {
+      const ownAdminSnap = await getDocFromServer(doc(db, 'admins', tokenState.uid));
+      adminRecordNote += ownAdminSnap.exists()
+        ? `; /admins/${tokenState.uid} record exists.`
+        : `; /admins/${tokenState.uid} record not present (authorized via verified bootstrap email).`;
+    } catch {
+      adminRecordNote += '.';
     }
+    checks.adminAuthorization = {
+      key: 'adminAuthorization',
+      label: 'Admin authorization',
+      status: 'PASS',
+      detail: `Server isAdmin() check passed on /admins list query. ${adminRecordNote}`,
+    };
   } catch (err) {
-    probes.push({
-      step: 'Read /admins/{uid} (server)',
-      path: adminPath,
-      passed: false,
-      code: getFirestoreErrorCode(err),
-      detail: err instanceof Error ? err.message : String(err),
-    });
+    const code = getFirestoreErrorCode(err);
+    const message = err instanceof Error ? err.message : String(err);
+    checks.adminAuthorization = {
+      key: 'adminAuthorization',
+      label: 'Admin authorization',
+      status: 'FAIL',
+      detail: `Server isAdmin() check failed on /admins list query.`,
+      errorCode: code,
+      errorMessage: message,
+    };
   }
 
-  let adminWritePassed = false;
-  try {
-    const email = (tokenState.email || adminUser.email || '').trim().toLowerCase();
-    await setDoc(doc(db, 'admins', tokenState.uid), {
-      uid: tokenState.uid,
-      email,
-      adminId: (existingAdminData?.adminId || adminUser.username || 'admin').slice(0, 40),
-      displayName: (
-        existingAdminData?.displayName ||
-        adminUser.displayName ||
-        'Sessional Committee – Admin'
-      ).slice(0, 160),
-      grantedAt: (existingAdminData?.grantedAt || executedAt).slice(0, 64),
-    });
-    adminWritePassed = true;
-    probes.push({
-      step: 'Write /admins/{uid} (live isAdmin() check)',
-      path: adminPath,
-      passed: true,
-      code: 'ok',
-      detail: 'Deployed Firestore rules accepted isAdmin() write on /admins/{uid}.',
-    });
-  } catch (err) {
-    probes.push({
-      step: 'Write /admins/{uid} (live isAdmin() check)',
-      path: adminPath,
-      passed: false,
-      code: getFirestoreErrorCode(err),
-      detail: err instanceof Error ? err.message : String(err),
-    });
-  }
+  // Step B: Disposable document creation with EXACTLY 4 fields (no unrelated fields)
+  const submittedUpdatedAt = new Date().toISOString();
+  let createdDisposable = false;
+  let cleanedUp: boolean | null = null;
+  let cleanupDetail = 'No diagnostic document was created; cleanup not required.';
 
-  // Probe 2: Minimal 4-field schema-valid disposable write on /allocations/{disposableDocId}
-  const minimalPath = `allocations/${disposableDocId}`;
-  let minimalWritePassed = false;
   try {
-    await setDoc(doc(db, 'allocations', disposableDocId), {
+    await setDoc(disposableRef, {
       id: disposableDocId,
       approved: false,
       subjectCode: 'DIAG_TEST',
-      updatedAt: executedAt,
+      updatedAt: submittedUpdatedAt,
     });
     createdDisposable = true;
-    minimalWritePassed = true;
-    probes.push({
-      step: 'Minimal unpublished allocation write (4 required fields)',
-      path: minimalPath,
-      passed: true,
-      code: 'ok',
-      detail: 'Minimal schema-valid allocation write succeeded on named database.',
-    });
+    checks.allocationCreation = {
+      key: 'allocationCreation',
+      label: 'Allocation document creation',
+      status: 'PASS',
+      detail: `Created ${disposableDocPath} with exact 4-field payload { id, approved: false, subjectCode: "DIAG_TEST", updatedAt }.`,
+    };
   } catch (err) {
-    probes.push({
-      step: 'Minimal unpublished allocation write (4 required fields)',
-      path: minimalPath,
-      passed: false,
-      code: getFirestoreErrorCode(err),
-      detail: err instanceof Error ? err.message : String(err),
-    });
+    const code = getFirestoreErrorCode(err);
+    const message = err instanceof Error ? err.message : String(err);
+    checks.allocationCreation = {
+      key: 'allocationCreation',
+      label: 'Allocation document creation',
+      status: 'FAIL',
+      detail: `Failed to create ${disposableDocPath} on named database.`,
+      errorCode: code,
+      errorMessage: message,
+    };
+    const skipReason = 'Skipped because allocation document creation failed.';
+    checks.serverReadback.detail = skipReason;
+    checks.idAssertion.detail = skipReason;
+    checks.approvedAssertion.detail = skipReason;
+    checks.subjectCodeAssertion.detail = skipReason;
+    checks.timestampAssertion.detail = skipReason;
+    checks.documentDeletion.detail = skipReason;
+    checks.postDeleteVerification.detail = skipReason;
   }
 
-  // Probe 3: Progressive field-group checks on disposable doc if minimal write succeeded
-  let numericPassed = false;
-  let importFieldsPassed = false;
-  let fullSamplePassed = false;
-  if (minimalWritePassed) {
-    const fullPath = `allocations/${disposableFullId}`;
+  // Step C & Step D: Run server readback + 4 assertions, and ALWAYS execute cleanup + post-delete verification in finally
+  if (createdDisposable) {
     try {
-      await setDoc(doc(db, 'allocations', disposableFullId), {
-        id: disposableFullId,
-        approved: false,
-        subjectCode: 'DIAG_TEST',
-        updatedAt: executedAt,
-        year: 1,
-        semester: 1,
-        credits: 4,
-      });
-      createdFullDisposable = true;
-      numericPassed = true;
-      probes.push({
-        step: 'Field group: numeric (year, semester, credits)',
-        path: fullPath,
-        passed: true,
-        code: 'ok',
-        detail: 'Numeric int/number fields accepted.',
-      });
-    } catch (err) {
-      probes.push({
-        step: 'Field group: numeric (year, semester, credits)',
-        path: fullPath,
-        passed: false,
-        code: getFirestoreErrorCode(err),
-        detail: err instanceof Error ? err.message : String(err),
-      });
-    }
+      const readbackSnap = await getDocFromServer(disposableRef);
+      if (!readbackSnap.exists()) {
+        checks.serverReadback = {
+          key: 'serverReadback',
+          label: 'Server readback',
+          status: 'FAIL',
+          detail: `getDocFromServer(${disposableDocPath}) returned exists() === false.`,
+          errorCode: 'not-found',
+          errorMessage: `Created document ${disposableDocPath} was not returned by getDocFromServer().`,
+        };
+        const noDocReason = 'Skipped because server readback did not find the document.';
+        checks.idAssertion.detail = noDocReason;
+        checks.approvedAssertion.detail = noDocReason;
+        checks.subjectCodeAssertion.detail = noDocReason;
+        checks.timestampAssertion.detail = noDocReason;
+      } else {
+        const data = readbackSnap.data();
+        checks.serverReadback = {
+          key: 'serverReadback',
+          label: 'Server readback',
+          status: 'PASS',
+          detail: `getDocFromServer(${disposableDocPath}) confirmed document exists on named database.`,
+        };
 
-    try {
-      await setDoc(doc(db, 'allocations', disposableFullId), {
-        id: disposableFullId,
-        approved: false,
-        subjectCode: 'DIAG_TEST',
-        updatedAt: executedAt,
-        allocationStatus: 'imported',
-        importSource: 'institutional_import',
-        importRowKey: 'BP106T',
-        importBatchRef: 'ExamSuite_Faculty_Import_Data.json',
-        importedAt: executedAt,
-        matchStatus: 'matched_by_exact_email',
-        sourceFacultyName: 'Dr. R. Vineetha',
-        sourceFacultyEmail: 'vineethr@srmist.edu.in',
-        matchedFacultyIdSource: '1810623',
-        curriculumMappingStatus: 'matched',
-        academicContextStatus: 'requires_admin_confirmation',
-      });
-      createdFullDisposable = true;
-      importFieldsPassed = true;
-      probes.push({
-        step: 'Field group: institutional import metadata',
-        path: fullPath,
-        passed: true,
-        code: 'ok',
-        detail: 'Import status/enum/source fields accepted.',
-      });
-    } catch (err) {
-      probes.push({
-        step: 'Field group: institutional import metadata',
-        path: fullPath,
-        passed: false,
-        code: getFirestoreErrorCode(err),
-        detail: err instanceof Error ? err.message : String(err),
-      });
-    }
+        // Assertion 1: id matches document ID
+        const idMatches = typeof data.id === 'string' && data.id === disposableDocId;
+        checks.idAssertion = idMatches
+          ? {
+              key: 'idAssertion',
+              label: 'ID assertion',
+              status: 'PASS',
+              detail: `id === "${disposableDocId}" (type: string).`,
+            }
+          : {
+              key: 'idAssertion',
+              label: 'ID assertion',
+              status: 'FAIL',
+              detail: `Expected id === "${disposableDocId}".`,
+              errorCode: 'assertion-failed',
+              errorMessage: `Expected string "${disposableDocId}", received ${typeof data.id} (${JSON.stringify(data.id)}).`,
+            };
 
-    if (sampleRecord) {
+        // Assertion 2: approved is strictly boolean false
+        const approvedMatches = typeof data.approved === 'boolean' && data.approved === false;
+        checks.approvedAssertion = approvedMatches
+          ? {
+              key: 'approvedAssertion',
+              label: 'Approved assertion',
+              status: 'PASS',
+              detail: 'approved === false (type: boolean).',
+            }
+          : {
+              key: 'approvedAssertion',
+              label: 'Approved assertion',
+              status: 'FAIL',
+              detail: 'Expected approved === false (boolean).',
+              errorCode: 'assertion-failed',
+              errorMessage: `Expected boolean false, received ${typeof data.approved} (${JSON.stringify(data.approved)}).`,
+            };
+
+        // Assertion 3: subjectCode is strictly "DIAG_TEST"
+        const subjectCodeMatches =
+          typeof data.subjectCode === 'string' && data.subjectCode === 'DIAG_TEST';
+        checks.subjectCodeAssertion = subjectCodeMatches
+          ? {
+              key: 'subjectCodeAssertion',
+              label: 'Subject code assertion',
+              status: 'PASS',
+              detail: 'subjectCode === "DIAG_TEST" (type: string).',
+            }
+          : {
+              key: 'subjectCodeAssertion',
+              label: 'Subject code assertion',
+              status: 'FAIL',
+              detail: 'Expected subjectCode === "DIAG_TEST" (string).',
+              errorCode: 'assertion-failed',
+              errorMessage: `Expected string "DIAG_TEST", received ${typeof data.subjectCode} (${JSON.stringify(data.subjectCode)}).`,
+            };
+
+        // Assertion 4: updatedAt matches submitted ISO timestamp value & string type
+        const timestampMatches =
+          typeof data.updatedAt === 'string' &&
+          data.updatedAt === submittedUpdatedAt &&
+          !Number.isNaN(Date.parse(data.updatedAt));
+        checks.timestampAssertion = timestampMatches
+          ? {
+              key: 'timestampAssertion',
+              label: 'Timestamp assertion',
+              status: 'PASS',
+              detail: `updatedAt === "${submittedUpdatedAt}" (valid ISO string matching Firestore rule).`,
+            }
+          : {
+              key: 'timestampAssertion',
+              label: 'Timestamp assertion',
+              status: 'FAIL',
+              detail: `Expected ISO string "${submittedUpdatedAt}".`,
+              errorCode: 'assertion-failed',
+              errorMessage: `Expected ISO string "${submittedUpdatedAt}", received ${typeof data.updatedAt} (${JSON.stringify(data.updatedAt)}).`,
+            };
+      }
+    } catch (err) {
+      const code = getFirestoreErrorCode(err);
+      const message = err instanceof Error ? err.message : String(err);
+      checks.serverReadback = {
+        key: 'serverReadback',
+        label: 'Server readback',
+        status: 'FAIL',
+        detail: `getDocFromServer(${disposableDocPath}) failed.`,
+        errorCode: code,
+        errorMessage: message,
+      };
+      const readbackFailReason = 'Skipped because server readback failed.';
+      checks.idAssertion.detail = readbackFailReason;
+      checks.approvedAssertion.detail = readbackFailReason;
+      checks.subjectCodeAssertion.detail = readbackFailReason;
+      checks.timestampAssertion.detail = readbackFailReason;
+    } finally {
+      // Step D: Mandatory cleanup + post-delete server verification
+      let deleteSucceeded = false;
       try {
-        const sanitizedSample = sanitizeAllocationForFirestore({
-          ...sampleRecord,
-          id: disposableFullId,
-        });
-        await setDoc(doc(db, 'allocations', disposableFullId), sanitizedSample);
-        createdFullDisposable = true;
-        fullSamplePassed = true;
-        probes.push({
-          step: `Exact sanitized payload (${sampleRecord.subjectCode}) on disposable ID`,
-          path: fullPath,
-          passed: true,
-          code: 'ok',
-          detail: 'Complete sanitized allocation payload accepted by deployed rules.',
-        });
+        await deleteDoc(disposableRef);
+        deleteSucceeded = true;
+        checks.documentDeletion = {
+          key: 'documentDeletion',
+          label: 'Document deletion',
+          status: 'PASS',
+          detail: `deleteDoc(${disposableDocPath}) completed.`,
+        };
       } catch (err) {
-        probes.push({
-          step: `Exact sanitized payload (${sampleRecord.subjectCode}) on disposable ID`,
-          path: fullPath,
-          passed: false,
-          code: getFirestoreErrorCode(err),
-          detail: err instanceof Error ? err.message : String(err),
-        });
+        const code = getFirestoreErrorCode(err);
+        const message = err instanceof Error ? err.message : String(err);
+        cleanedUp = false;
+        cleanupDetail = `deleteDoc(${disposableDocPath}) failed (${code}): ${message}`;
+        checks.documentDeletion = {
+          key: 'documentDeletion',
+          label: 'Document deletion',
+          status: 'FAIL',
+          detail: `Failed to delete ${disposableDocPath}.`,
+          errorCode: code,
+          errorMessage: message,
+        };
+        checks.postDeleteVerification = {
+          key: 'postDeleteVerification',
+          label: 'Post-delete server verification',
+          status: 'NOT_RUN',
+          detail: 'Skipped because document deletion failed.',
+        };
+      }
+
+      if (deleteSucceeded) {
+        try {
+          const postDeleteSnap = await getDocFromServer(disposableRef);
+          if (!postDeleteSnap.exists()) {
+            cleanedUp = true;
+            cleanupDetail = `Server readback confirmed ${disposableDocPath} no longer exists.`;
+            checks.postDeleteVerification = {
+              key: 'postDeleteVerification',
+              label: 'Post-delete server verification',
+              status: 'PASS',
+              detail: `getDocFromServer(${disposableDocPath}) confirmed exists() === false.`,
+            };
+          } else {
+            cleanedUp = false;
+            cleanupDetail = `Cleanup verification failed: ${disposableDocPath} still exists on server after deleteDoc().`;
+            checks.postDeleteVerification = {
+              key: 'postDeleteVerification',
+              label: 'Post-delete server verification',
+              status: 'FAIL',
+              detail: `${disposableDocPath} still exists on server after deletion.`,
+              errorCode: 'cleanup-incomplete',
+              errorMessage: `getDocFromServer(${disposableDocPath}) returned exists() === true after deleteDoc().`,
+            };
+          }
+        } catch (err) {
+          const code = getFirestoreErrorCode(err);
+          const message = err instanceof Error ? err.message : String(err);
+          cleanedUp = false;
+          cleanupDetail = `Post-delete server read failed (${code}): ${message}`;
+          checks.postDeleteVerification = {
+            key: 'postDeleteVerification',
+            label: 'Post-delete server verification',
+            status: 'FAIL',
+            detail: `Unable to verify absence of ${disposableDocPath} via getDocFromServer().`,
+            errorCode: code,
+            errorMessage: message,
+          };
+        }
       }
     }
   }
 
-  // Mandatory cleanup of all disposable test docs
-  if (createdDisposable) {
-    try {
-      await deleteDoc(doc(db, 'allocations', disposableDocId));
-      cleanupNotes.push(`Deleted ${minimalPath}`);
-    } catch (err) {
-      cleanedUp = false;
-      cleanupNotes.push(
-        `Failed to delete ${minimalPath}: ${err instanceof Error ? err.message : String(err)}`
-      );
-    }
-  }
-  if (createdFullDisposable) {
-    try {
-      await deleteDoc(doc(db, 'allocations', disposableFullId));
-      cleanupNotes.push(`Deleted allocations/${disposableFullId}`);
-    } catch (err) {
-      cleanedUp = false;
-      cleanupNotes.push(
-        `Failed to delete allocations/${disposableFullId}: ${err instanceof Error ? err.message : String(err)}`
-      );
-    }
-  }
+  const orderedChecks = orderedCheckKeys.map((k) => checks[k]);
+  const allPassed = orderedChecks.every((c) => c.status === 'PASS');
+  const overallStatus: 'PASS' | 'FAIL' = allPassed ? 'PASS' : 'FAIL';
 
   let verdict: string;
-  if (!tokenState.emailVerifiedClaim) {
+  if (allPassed) {
     verdict =
-      'Authorization failure: Firebase Auth ID token has email_verified != true. Sign out and sign in again after verifying email.';
-  } else if (!adminWritePassed) {
+      'PASS: Live authenticated Admin write, server readback, all 4 field assertions, deletion, and post-delete server verification all succeeded on the named Firestore database.';
+  } else if (checks.emailVerified.status !== 'PASS') {
     verdict =
-      'Authorization / Deployed Rules failure: Live Firestore denied isAdmin() write on /admins/{uid}. Either the deployed ruleset on the named database does not recognize this verified Admin email/UID, or rules are not deployed to this named database.';
-  } else if (!minimalWritePassed) {
-    verdict =
-      'Deployed Rule Mismatch on /allocations/{allocationId}: isAdmin() PASSED on /admins/{uid}, yet a minimal 4-field unpublished allocation ({ id, approved: false, subjectCode, updatedAt }) was DENIED. The ruleset deployed to the named database differs from repository /firestore.rules (e.g., an older isValidAllocation requiring approved == true).';
-  } else if (!numericPassed) {
-    verdict =
-      'Payload validation failure: Minimal write PASSED, but numeric fields (year/semester/credits) were DENIED by deployed rules.';
-  } else if (!importFieldsPassed) {
-    verdict =
-      'Payload validation failure: Minimal write PASSED, but institutional import metadata fields were DENIED by deployed rules.';
-  } else if (sampleRecord && !fullSamplePassed) {
-    verdict = `Payload validation failure: Minimal & field-group writes PASSED, but full sanitized payload for ${sampleRecord.subjectCode} was DENIED.`;
+      'FAIL: Firebase Auth ID token does not report email_verified === true. Verify the Admin email and sign in again.';
+  } else if (checks.adminAuthorization.status !== 'PASS') {
+    verdict = `FAIL: Live Firestore rules denied Admin authorization (${checks.adminAuthorization.errorCode || 'error'}).`;
+  } else if (checks.allocationCreation.status !== 'PASS') {
+    verdict = `FAIL: Admin authorization passed, but minimal 4-field allocation creation on ${disposableDocPath} was denied (${checks.allocationCreation.errorCode || 'error'}).`;
+  } else if (checks.serverReadback.status !== 'PASS') {
+    verdict = `FAIL: Document creation succeeded, but immediate server readback failed (${checks.serverReadback.errorCode || 'error'}).`;
+  } else if (
+    checks.idAssertion.status !== 'PASS' ||
+    checks.approvedAssertion.status !== 'PASS' ||
+    checks.subjectCodeAssertion.status !== 'PASS' ||
+    checks.timestampAssertion.status !== 'PASS'
+  ) {
+    verdict = 'FAIL: Server readback succeeded, but one or more field assertions did not match.';
+  } else if (
+    checks.documentDeletion.status !== 'PASS' ||
+    checks.postDeleteVerification.status !== 'PASS'
+  ) {
+    verdict = `FAIL: Write and readback passed, but cleanup verification failed (${cleanupDetail}).`;
   } else {
-    verdict =
-      'All live authenticated Admin writes (including minimal and full sanitized payload) SUCCEEDED on the named Firestore database and disposable test documents were cleaned up.';
+    verdict = 'FAIL: One or more diagnostic checks did not pass.';
   }
 
   return {
     executedAt,
+    overallStatus,
     identity,
-    probes,
     disposableDocId,
+    disposableDocPath,
+    checks: orderedChecks,
     cleanedUp,
-    cleanupDetail:
-      cleanupNotes.length > 0 ? cleanupNotes.join('; ') : 'No disposable documents remained.',
+    cleanupDetail,
     verdict,
   };
 }
+
