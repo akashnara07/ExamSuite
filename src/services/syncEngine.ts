@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   onSnapshot,
@@ -148,22 +149,39 @@ function isPermissionDeniedError(err: unknown): boolean {
 interface FirestoreTokenDiagnostic {
   refreshed: boolean;
   hasCurrentUser: boolean;
+  uid: string | null;
+  email: string | null;
+  userEmailVerified: boolean;
   emailVerifiedClaim: boolean;
   emailMatchesBootstrap: boolean;
   databaseId: string;
   projectId: string;
 }
 
+function getRuntimeFirestoreBinding(): { projectId: string; databaseId: string } {
+  const internal = db as unknown as {
+    _databaseId?: { projectId?: string; database?: string };
+  };
+  return {
+    projectId: internal._databaseId?.projectId || ACTIVE_FIREBASE_PROJECT_ID,
+    databaseId: internal._databaseId?.database || ACTIVE_FIRESTORE_DATABASE_ID,
+  };
+}
+
 async function refreshIdTokenForFirestoreWrite(): Promise<FirestoreTokenDiagnostic> {
+  const binding = getRuntimeFirestoreBinding();
   const currentUser = auth.currentUser;
   if (!currentUser) {
     return {
       refreshed: false,
       hasCurrentUser: false,
+      uid: null,
+      email: null,
+      userEmailVerified: false,
       emailVerifiedClaim: false,
       emailMatchesBootstrap: false,
-      databaseId: ACTIVE_FIRESTORE_DATABASE_ID,
-      projectId: ACTIVE_FIREBASE_PROJECT_ID,
+      databaseId: binding.databaseId,
+      projectId: binding.projectId,
     };
   }
   try {
@@ -176,20 +194,26 @@ async function refreshIdTokenForFirestoreWrite(): Promise<FirestoreTokenDiagnost
     return {
       refreshed: true,
       hasCurrentUser: true,
+      uid: currentUser.uid,
+      email: claimEmail || null,
+      userEmailVerified: Boolean(currentUser.emailVerified),
       emailVerifiedClaim: tokenResult.claims.email_verified === true,
       emailMatchesBootstrap: claimEmail === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase(),
-      databaseId: ACTIVE_FIRESTORE_DATABASE_ID,
-      projectId: ACTIVE_FIREBASE_PROJECT_ID,
+      databaseId: binding.databaseId,
+      projectId: binding.projectId,
     };
   } catch {
+    const fallbackEmail = (currentUser.email || '').trim().toLowerCase();
     return {
       refreshed: false,
       hasCurrentUser: true,
+      uid: currentUser.uid,
+      email: fallbackEmail || null,
+      userEmailVerified: Boolean(currentUser.emailVerified),
       emailVerifiedClaim: false,
-      emailMatchesBootstrap:
-        (currentUser.email || '').trim().toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase(),
-      databaseId: ACTIVE_FIRESTORE_DATABASE_ID,
-      projectId: ACTIVE_FIREBASE_PROJECT_ID,
+      emailMatchesBootstrap: fallbackEmail === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase(),
+      databaseId: binding.databaseId,
+      projectId: binding.projectId,
     };
   }
 }
@@ -201,17 +225,25 @@ function formatFirestoreWriteError(
 ): string {
   const code = getFirestoreErrorCode(err);
   const baseMessage = err instanceof Error ? err.message : String(err || 'Firestore write failed.');
+  const binding = getRuntimeFirestoreBinding();
   if (!isPermissionDeniedError(err)) {
     return `[${code}] (${path}): ${baseMessage}`;
   }
   const hints: string[] = [];
-  if (tokenState && !tokenState.hasCurrentUser) {
-    hints.push('No active Firebase Auth session');
-  } else if (tokenState && !tokenState.emailVerifiedClaim) {
-    hints.push('ID token email_verified claim is false — sign out and sign in again');
+  if (tokenState) {
+    if (!tokenState.hasCurrentUser) {
+      hints.push('No active Firebase Auth session');
+    } else {
+      hints.push(
+        `uid=${tokenState.uid || 'none'}, email=${tokenState.email || 'none'}, email_verified=${tokenState.emailVerifiedClaim}, bootstrapMatch=${tokenState.emailMatchesBootstrap}`
+      );
+      if (!tokenState.emailVerifiedClaim) {
+        hints.push('ID token email_verified claim is false — sign out and sign in again');
+      }
+    }
   }
   const hintSuffix = hints.length > 0 ? ` — ${hints.join('; ')}` : '';
-  return `[${code}] (${path}, db=${ACTIVE_FIRESTORE_DATABASE_ID}): ${baseMessage}${hintSuffix}`;
+  return `[${code}] (${path}, project=${binding.projectId}, db=${binding.databaseId}): ${baseMessage}${hintSuffix}`;
 }
 
 async function executeWithPermissionRetry<T>(
@@ -3073,10 +3105,348 @@ export const syncEngine = {
 
     const remaining = await examRepository.listPendingSync();
     return {
-      syncedCount,
+      syncedCount: 0 + syncedCount,
       remainingCount: remaining.length,
       conflicts,
       errors,
     };
   },
 };
+
+export interface AdminWriteProbeStepResult {
+  step: string;
+  path: string;
+  passed: boolean;
+  code: string;
+  detail: string;
+}
+
+export interface AdminAllocationDiagnosticReport {
+  executedAt: string;
+  identity: {
+    hasCurrentUser: boolean;
+    uid: string | null;
+    email: string | null;
+    userEmailVerified: boolean;
+    emailVerifiedClaim: boolean;
+    emailMatchesBootstrap: boolean;
+    appRole: string;
+    appAuthProvider: string;
+    projectId: string;
+    databaseId: string;
+  };
+  probes: AdminWriteProbeStepResult[];
+  disposableDocId: string;
+  cleanedUp: boolean;
+  cleanupDetail: string;
+  verdict: string;
+}
+
+/**
+ * Admin-only live Firestore write diagnostic runner.
+ * Captures safe non-secret live identity claims, verifies `/admins/{uid}` authorization,
+ * runs a minimal schema-valid disposable write on `/allocations/diag_admin_probe_<ts>`,
+ * optionally isolates field groups if minimal write passes, and ALWAYS cleans up disposable docs.
+ * Never touches real allocation records or logs secrets/tokens.
+ */
+export async function runAdminAllocationWriteDiagnostic(
+  adminUser: AuthUser,
+  sampleRecord?: SubjectAllocation | null
+): Promise<AdminAllocationDiagnosticReport> {
+  if (adminUser.role !== 'admin') {
+    throw new Error('Only Sessional Committee administrators can run Firestore write diagnostics.');
+  }
+
+  const executedAt = new Date().toISOString();
+  const tokenState = await refreshIdTokenForFirestoreWrite();
+  const probes: AdminWriteProbeStepResult[] = [];
+  const disposableDocId = `diag_admin_probe_${Date.now()}`;
+  const disposableFullId = `diag_admin_probe_full_${Date.now()}`;
+  let createdDisposable = false;
+  let createdFullDisposable = false;
+  let cleanedUp = true;
+  const cleanupNotes: string[] = [];
+
+  const identity = {
+    hasCurrentUser: tokenState.hasCurrentUser,
+    uid: tokenState.uid,
+    email: tokenState.email,
+    userEmailVerified: tokenState.userEmailVerified,
+    emailVerifiedClaim: tokenState.emailVerifiedClaim,
+    emailMatchesBootstrap: tokenState.emailMatchesBootstrap,
+    appRole: adminUser.role,
+    appAuthProvider: adminUser.authProvider || 'unknown',
+    projectId: tokenState.projectId,
+    databaseId: tokenState.databaseId,
+  };
+
+  if (!tokenState.hasCurrentUser || !tokenState.uid) {
+    return {
+      executedAt,
+      identity,
+      probes,
+      disposableDocId,
+      cleanedUp: true,
+      cleanupDetail: 'No test document created (no active Firebase Auth user).',
+      verdict:
+        'Authorization failure: auth.currentUser is null in the active browser session. Sign out and sign in with your verified Admin email/password.',
+    };
+  }
+
+  // Probe 1: Server-verified read + write of /admins/{uid} to test live deployed isAdmin()
+  const adminPath = `admins/${tokenState.uid}`;
+  let existingAdminData: { displayName?: string; adminId?: string; grantedAt?: string } | null =
+    null;
+  try {
+    const snap = await getDocFromServer(doc(db, 'admins', tokenState.uid));
+    if (snap.exists()) {
+      existingAdminData = snap.data() as {
+        displayName?: string;
+        adminId?: string;
+        grantedAt?: string;
+      };
+      probes.push({
+        step: 'Read /admins/{uid} (server)',
+        path: adminPath,
+        passed: true,
+        code: 'ok',
+        detail: 'Document exists on named Firestore database.',
+      });
+    } else {
+      probes.push({
+        step: 'Read /admins/{uid} (server)',
+        path: adminPath,
+        passed: true,
+        code: 'not-found',
+        detail: 'Readable, but /admins/{uid} document does not yet exist.',
+      });
+    }
+  } catch (err) {
+    probes.push({
+      step: 'Read /admins/{uid} (server)',
+      path: adminPath,
+      passed: false,
+      code: getFirestoreErrorCode(err),
+      detail: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  let adminWritePassed = false;
+  try {
+    const email = (tokenState.email || adminUser.email || '').trim().toLowerCase();
+    await setDoc(doc(db, 'admins', tokenState.uid), {
+      uid: tokenState.uid,
+      email,
+      adminId: (existingAdminData?.adminId || adminUser.username || 'admin').slice(0, 40),
+      displayName: (
+        existingAdminData?.displayName ||
+        adminUser.displayName ||
+        'Sessional Committee – Admin'
+      ).slice(0, 160),
+      grantedAt: (existingAdminData?.grantedAt || executedAt).slice(0, 64),
+    });
+    adminWritePassed = true;
+    probes.push({
+      step: 'Write /admins/{uid} (live isAdmin() check)',
+      path: adminPath,
+      passed: true,
+      code: 'ok',
+      detail: 'Deployed Firestore rules accepted isAdmin() write on /admins/{uid}.',
+    });
+  } catch (err) {
+    probes.push({
+      step: 'Write /admins/{uid} (live isAdmin() check)',
+      path: adminPath,
+      passed: false,
+      code: getFirestoreErrorCode(err),
+      detail: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  // Probe 2: Minimal 4-field schema-valid disposable write on /allocations/{disposableDocId}
+  const minimalPath = `allocations/${disposableDocId}`;
+  let minimalWritePassed = false;
+  try {
+    await setDoc(doc(db, 'allocations', disposableDocId), {
+      id: disposableDocId,
+      approved: false,
+      subjectCode: 'DIAG_TEST',
+      updatedAt: executedAt,
+    });
+    createdDisposable = true;
+    minimalWritePassed = true;
+    probes.push({
+      step: 'Minimal unpublished allocation write (4 required fields)',
+      path: minimalPath,
+      passed: true,
+      code: 'ok',
+      detail: 'Minimal schema-valid allocation write succeeded on named database.',
+    });
+  } catch (err) {
+    probes.push({
+      step: 'Minimal unpublished allocation write (4 required fields)',
+      path: minimalPath,
+      passed: false,
+      code: getFirestoreErrorCode(err),
+      detail: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  // Probe 3: Progressive field-group checks on disposable doc if minimal write succeeded
+  let numericPassed = false;
+  let importFieldsPassed = false;
+  let fullSamplePassed = false;
+  if (minimalWritePassed) {
+    const fullPath = `allocations/${disposableFullId}`;
+    try {
+      await setDoc(doc(db, 'allocations', disposableFullId), {
+        id: disposableFullId,
+        approved: false,
+        subjectCode: 'DIAG_TEST',
+        updatedAt: executedAt,
+        year: 1,
+        semester: 1,
+        credits: 4,
+      });
+      createdFullDisposable = true;
+      numericPassed = true;
+      probes.push({
+        step: 'Field group: numeric (year, semester, credits)',
+        path: fullPath,
+        passed: true,
+        code: 'ok',
+        detail: 'Numeric int/number fields accepted.',
+      });
+    } catch (err) {
+      probes.push({
+        step: 'Field group: numeric (year, semester, credits)',
+        path: fullPath,
+        passed: false,
+        code: getFirestoreErrorCode(err),
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    try {
+      await setDoc(doc(db, 'allocations', disposableFullId), {
+        id: disposableFullId,
+        approved: false,
+        subjectCode: 'DIAG_TEST',
+        updatedAt: executedAt,
+        allocationStatus: 'imported',
+        importSource: 'institutional_import',
+        importRowKey: 'BP106T',
+        importBatchRef: 'ExamSuite_Faculty_Import_Data.json',
+        importedAt: executedAt,
+        matchStatus: 'matched_by_exact_email',
+        sourceFacultyName: 'Dr. R. Vineetha',
+        sourceFacultyEmail: 'vineethr@srmist.edu.in',
+        matchedFacultyIdSource: '1810623',
+        curriculumMappingStatus: 'matched',
+        academicContextStatus: 'requires_admin_confirmation',
+      });
+      createdFullDisposable = true;
+      importFieldsPassed = true;
+      probes.push({
+        step: 'Field group: institutional import metadata',
+        path: fullPath,
+        passed: true,
+        code: 'ok',
+        detail: 'Import status/enum/source fields accepted.',
+      });
+    } catch (err) {
+      probes.push({
+        step: 'Field group: institutional import metadata',
+        path: fullPath,
+        passed: false,
+        code: getFirestoreErrorCode(err),
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    if (sampleRecord) {
+      try {
+        const sanitizedSample = sanitizeAllocationForFirestore({
+          ...sampleRecord,
+          id: disposableFullId,
+        });
+        await setDoc(doc(db, 'allocations', disposableFullId), sanitizedSample);
+        createdFullDisposable = true;
+        fullSamplePassed = true;
+        probes.push({
+          step: `Exact sanitized payload (${sampleRecord.subjectCode}) on disposable ID`,
+          path: fullPath,
+          passed: true,
+          code: 'ok',
+          detail: 'Complete sanitized allocation payload accepted by deployed rules.',
+        });
+      } catch (err) {
+        probes.push({
+          step: `Exact sanitized payload (${sampleRecord.subjectCode}) on disposable ID`,
+          path: fullPath,
+          passed: false,
+          code: getFirestoreErrorCode(err),
+          detail: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  // Mandatory cleanup of all disposable test docs
+  if (createdDisposable) {
+    try {
+      await deleteDoc(doc(db, 'allocations', disposableDocId));
+      cleanupNotes.push(`Deleted ${minimalPath}`);
+    } catch (err) {
+      cleanedUp = false;
+      cleanupNotes.push(
+        `Failed to delete ${minimalPath}: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+  if (createdFullDisposable) {
+    try {
+      await deleteDoc(doc(db, 'allocations', disposableFullId));
+      cleanupNotes.push(`Deleted allocations/${disposableFullId}`);
+    } catch (err) {
+      cleanedUp = false;
+      cleanupNotes.push(
+        `Failed to delete allocations/${disposableFullId}: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
+  let verdict: string;
+  if (!tokenState.emailVerifiedClaim) {
+    verdict =
+      'Authorization failure: Firebase Auth ID token has email_verified != true. Sign out and sign in again after verifying email.';
+  } else if (!adminWritePassed) {
+    verdict =
+      'Authorization / Deployed Rules failure: Live Firestore denied isAdmin() write on /admins/{uid}. Either the deployed ruleset on the named database does not recognize this verified Admin email/UID, or rules are not deployed to this named database.';
+  } else if (!minimalWritePassed) {
+    verdict =
+      'Deployed Rule Mismatch on /allocations/{allocationId}: isAdmin() PASSED on /admins/{uid}, yet a minimal 4-field unpublished allocation ({ id, approved: false, subjectCode, updatedAt }) was DENIED. The ruleset deployed to the named database differs from repository /firestore.rules (e.g., an older isValidAllocation requiring approved == true).';
+  } else if (!numericPassed) {
+    verdict =
+      'Payload validation failure: Minimal write PASSED, but numeric fields (year/semester/credits) were DENIED by deployed rules.';
+  } else if (!importFieldsPassed) {
+    verdict =
+      'Payload validation failure: Minimal write PASSED, but institutional import metadata fields were DENIED by deployed rules.';
+  } else if (sampleRecord && !fullSamplePassed) {
+    verdict = `Payload validation failure: Minimal & field-group writes PASSED, but full sanitized payload for ${sampleRecord.subjectCode} was DENIED.`;
+  } else {
+    verdict =
+      'All live authenticated Admin writes (including minimal and full sanitized payload) SUCCEEDED on the named Firestore database and disposable test documents were cleaned up.';
+  }
+
+  return {
+    executedAt,
+    identity,
+    probes,
+    disposableDocId,
+    cleanedUp,
+    cleanupDetail:
+      cleanupNotes.length > 0 ? cleanupNotes.join('; ') : 'No disposable documents remained.',
+    verdict,
+  };
+}

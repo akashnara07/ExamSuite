@@ -253,7 +253,18 @@ export interface AllocationDraftImportOutcome {
 
 const SIMPLE_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-const STAGED_BASE_PATHS = ['/assets/data', '/data'] as const;
+function resolveStagedAssetBasePaths(): string[] {
+  const rawBase =
+    typeof import.meta !== 'undefined' &&
+    typeof import.meta.env?.BASE_URL === 'string' &&
+    import.meta.env.BASE_URL.trim().length > 0
+      ? import.meta.env.BASE_URL.trim()
+      : '/';
+  const normalizedRoot = rawBase.endsWith('/') ? rawBase.slice(0, -1) : rawBase;
+  const primary = `${normalizedRoot}/assets/data`;
+  const candidates = [primary, '/assets/data', `${normalizedRoot}/data`, '/data'];
+  return Array.from(new Set(candidates.map((p) => p.replace(/\/{2,}/g, '/'))));
+}
 
 export const EXPECTED_IMPORT_FILES = {
   json: 'ExamSuite_Faculty_Import_Data.json',
@@ -514,7 +525,7 @@ function isEligibleRawAllocationRow(row: {
 export function parseInstitutionalImportJson(rawText: string): InstitutionalImportJson {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawText);
+    parsed = JSON.parse(rawText.replace(/^\uFEFF/, ''));
   } catch (err) {
     throw new Error(
       `Invalid JSON file: ${err instanceof Error ? err.message : 'Unable to parse JSON.'}`
@@ -786,35 +797,51 @@ export async function parseFacultyAllocationExcelFile(
 }
 
 /**
- * Loads the temporary staged institutional files on demand when Admin initiates the import tool.
- * Checks `/assets/data` and `/data` gracefully; never establishes a permanent runtime dependency.
+ * Loads the staged institutional files from Vite public asset URLs (`/assets/data/...`).
+ * Runs purely in the browser via `fetch` (never Node.js filesystem APIs) and works identically
+ * in local Vite development and Vercel production deployments.
  */
 export async function loadStagedImportFilesFromPublic(): Promise<StagedImportBundle> {
+  const basePaths = resolveStagedAssetBasePaths();
   let resolvedBase: string | null = null;
   let jsonText: string | null = null;
+  const attemptDiagnostics: string[] = [];
 
-  for (const base of STAGED_BASE_PATHS) {
+  for (const base of basePaths) {
+    const url = `${base}/${EXPECTED_IMPORT_FILES.json}`;
     try {
-      const resp = await fetch(`${base}/${EXPECTED_IMPORT_FILES.json}`, {
+      const resp = await fetch(url, {
         cache: 'no-store',
+        credentials: 'same-origin',
+        headers: {
+          Accept: 'application/json, text/plain;q=0.9, */*;q=0.1',
+        },
       });
-      if (resp.ok) {
-        const text = await resp.text();
-        // Guard against SPA HTML fallback responses
-        if (text.trim().startsWith('{')) {
-          resolvedBase = base;
-          jsonText = text;
-          break;
-        }
+      if (!resp.ok) {
+        attemptDiagnostics.push(`${url} -> HTTP ${resp.status}`);
+        continue;
       }
-    } catch {
-      // Try next candidate path
+      const rawText = await resp.text();
+      const cleaned = rawText.replace(/^\uFEFF/, '').trim();
+      // Guard against SPA HTML fallback responses
+      if (cleaned.startsWith('{')) {
+        resolvedBase = base;
+        jsonText = cleaned;
+        break;
+      }
+      const contentType = resp.headers.get('content-type') || 'unknown';
+      attemptDiagnostics.push(`${url} -> HTTP ${resp.status} non-JSON (${contentType})`);
+    } catch (err) {
+      attemptDiagnostics.push(
+        `${url} -> ${err instanceof Error ? err.message : 'network error'}`
+      );
     }
   }
 
   if (!resolvedBase || !jsonText) {
+    const detail = attemptDiagnostics.length > 0 ? ` (${attemptDiagnostics.join('; ')})` : '';
     throw new Error(
-      'Staged institutional import files were not found in public/assets/data/ or public/data/. You can upload the JSON and CSV files directly below.'
+      `Unable to fetch staged institutional dataset at /assets/data/${EXPECTED_IMPORT_FILES.json}${detail}.`
     );
   }
 
@@ -823,18 +850,26 @@ export async function loadStagedImportFilesFromPublic(): Promise<StagedImportBun
   const missingOptionalFiles: string[] = [];
 
   const fetchOptionalCsv = async (fileName: string): Promise<string | null> => {
+    const url = `${resolvedBase}/${fileName}`;
     try {
-      const resp = await fetch(`${resolvedBase}/${fileName}`, { cache: 'no-store' });
+      const resp = await fetch(url, {
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: {
+          Accept: 'text/csv, text/plain;q=0.9, */*;q=0.1',
+        },
+      });
       if (!resp.ok) {
         missingOptionalFiles.push(fileName);
         return null;
       }
       const text = await resp.text();
-      if (text.trim().toLowerCase().startsWith('<!doctype') || text.trim().startsWith('<html')) {
+      const trimmedLower = text.replace(/^\uFEFF/, '').trim().toLowerCase();
+      if (trimmedLower.startsWith('<!doctype') || trimmedLower.startsWith('<html')) {
         missingOptionalFiles.push(fileName);
         return null;
       }
-      loadedFiles.push(`${resolvedBase}/${fileName}`);
+      loadedFiles.push(url);
       return text;
     } catch {
       missingOptionalFiles.push(fileName);

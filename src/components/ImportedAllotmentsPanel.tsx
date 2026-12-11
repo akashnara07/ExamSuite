@@ -52,6 +52,10 @@ import {
   type AllocationReconciliationReport,
   type PreparedAllotmentsBatchPlan,
 } from '../services/institutionalImport';
+import {
+  runAdminAllocationWriteDiagnostic,
+  type AdminAllocationDiagnosticReport,
+} from '../services/syncEngine';
 
 export interface ImportedAllotmentsPanelProps {
   user: AuthUser;
@@ -263,6 +267,11 @@ export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = (
   const [executingImport, setExecutingImport] = useState(false);
   const [reconciliationReport, setReconciliationReport] =
     useState<AllocationReconciliationReport | null>(null);
+  const [lastAttemptedSampleRecord, setLastAttemptedSampleRecord] =
+    useState<SubjectAllocation | null>(null);
+  const [runningDiagnostic, setRunningDiagnostic] = useState(false);
+  const [diagnosticReport, setDiagnosticReport] =
+    useState<AdminAllocationDiagnosticReport | null>(null);
 
   // Context confirmation modal (single row or bulk selected rows)
   const [contextModalRowIds, setContextModalRowIds] = useState<string[] | null>(null);
@@ -622,6 +631,9 @@ export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = (
     if (!pendingPlan) return;
     setExecutingImport(true);
     setBanner(null);
+    setDiagnosticReport(null);
+    const firstSample = pendingPlan.plan.recordsToWrite[0] ?? null;
+    setLastAttemptedSampleRecord(firstSample);
     try {
       const writeResult = await onPersistImportedAllocations(
         pendingPlan.plan.recordsToWrite,
@@ -656,6 +668,21 @@ export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = (
       });
     } finally {
       setExecutingImport(false);
+    }
+  };
+
+  const handleRunLiveWriteDiagnostic = async () => {
+    setRunningDiagnostic(true);
+    try {
+      const result = await runAdminAllocationWriteDiagnostic(user, lastAttemptedSampleRecord);
+      setDiagnosticReport(result);
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Unable to execute Firestore write diagnostic.',
+      });
+    } finally {
+      setRunningDiagnostic(false);
     }
   };
 
@@ -1407,10 +1434,21 @@ export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = (
           </div>
 
           {reconciliationReport.failedWrites.length > 0 && (
-            <div className="rounded-xl bg-rose-50 border border-rose-200 p-3 space-y-1 text-xs text-rose-900">
-              <p className="font-semibold">
-                Failed Firestore Writes ({reconciliationReport.failedWrites.length}):
-              </p>
+            <div className="rounded-xl bg-rose-50 border border-rose-200 p-3 space-y-2.5 text-xs text-rose-900">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-semibold">
+                  Failed Firestore Writes ({reconciliationReport.failedWrites.length}):
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleRunLiveWriteDiagnostic()}
+                  disabled={runningDiagnostic}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-white border border-rose-300 px-2.5 py-1 text-[11px] font-semibold text-rose-800 hover:bg-rose-100 disabled:opacity-60 transition cursor-pointer"
+                >
+                  <RefreshCw className={`w-3 h-3 ${runningDiagnostic ? 'animate-spin' : ''}`} />
+                  {runningDiagnostic ? 'Running Live Diagnostic...' : 'Run Live Write Diagnostic'}
+                </button>
+              </div>
               <ul className="list-disc pl-4 space-y-0.5">
                 {reconciliationReport.failedWrites.slice(0, 10).map((fw) => (
                   <li key={fw.allocationId}>
@@ -1418,6 +1456,49 @@ export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = (
                   </li>
                 ))}
               </ul>
+              {diagnosticReport && (
+                <div className="mt-2 rounded-lg bg-white border border-rose-200 p-2.5 space-y-2 text-[11px] text-[#172554]">
+                  <p className="font-semibold text-rose-800">
+                    Verdict: {diagnosticReport.verdict}
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 font-mono text-[10.5px] bg-slate-50 rounded p-2 border border-slate-200">
+                    <span>uid: {diagnosticReport.identity.uid || 'null'}</span>
+                    <span>email: {diagnosticReport.identity.email || 'null'}</span>
+                    <span>
+                      email_verified claim: {String(diagnosticReport.identity.emailVerifiedClaim)}
+                    </span>
+                    <span>
+                      bootstrap match: {String(diagnosticReport.identity.emailMatchesBootstrap)}
+                    </span>
+                    <span>project: {diagnosticReport.identity.projectId}</span>
+                    <span>database: {diagnosticReport.identity.databaseId}</span>
+                    <span>
+                      app role/provider: {diagnosticReport.identity.appRole}/
+                      {diagnosticReport.identity.appAuthProvider}
+                    </span>
+                    <span>
+                      cleanup: {diagnosticReport.cleanedUp ? 'verified' : 'failed'} (
+                      {diagnosticReport.cleanupDetail})
+                    </span>
+                  </div>
+                  <ul className="space-y-1">
+                    {diagnosticReport.probes.map((p, idx) => (
+                      <li key={idx} className="flex items-start gap-1.5">
+                        <span
+                          className={`font-semibold ${
+                            p.passed ? 'text-emerald-700' : 'text-rose-700'
+                          }`}
+                        >
+                          [{p.passed ? 'PASS' : 'FAIL'}]
+                        </span>
+                        <span>
+                          <strong>{p.step}</strong> ({p.path}) — <code>{p.code}</code>: {p.detail}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
           )}
         </div>

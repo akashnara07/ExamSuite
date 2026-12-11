@@ -109,6 +109,9 @@ async function startServer() {
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
+    app.all('/assets/*', (_req, res) => {
+      res.status(404).json({ ok: false, error: 'Static asset not found.' });
+    });
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
