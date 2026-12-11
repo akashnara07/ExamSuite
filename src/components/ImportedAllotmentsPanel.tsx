@@ -57,6 +57,7 @@ import {
   type AdminAllocationDiagnosticReport,
 } from '../services/syncEngine';
 import { LiveWriteDiagnosticPanel } from './LiveWriteDiagnosticPanel';
+import { ControlledAllocationImportPanel } from './ControlledAllocationImportPanel';
 
 export interface ImportedAllotmentsPanelProps {
   user: AuthUser;
@@ -84,6 +85,7 @@ export interface ImportedAllotmentsPanelProps {
     verifiedAllocations: SubjectAllocation[];
     cloudVerified: boolean;
   }>;
+  onReloadAllocations?: (reloaded: SubjectAllocation[]) => void;
   onPublishImportedAllocations: (params: {
     targetAllocations: SubjectAllocation[];
     notes?: string;
@@ -223,6 +225,7 @@ export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = (
   onSaveSubjectMapping,
   onCleanupAllocations,
   onPersistImportedAllocations,
+  onReloadAllocations,
   onPublishImportedAllocations,
   onReassignFacultyAllocation,
   onUnpublishAllocations,
@@ -272,6 +275,7 @@ export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = (
   const [diagnosticReport, setDiagnosticReport] =
     useState<AdminAllocationDiagnosticReport | null>(null);
   const [diagnosticError, setDiagnosticError] = useState<string | null>(null);
+  const [controlledImportOpen, setControlledImportOpen] = useState(false);
 
   // Context confirmation modal (single row or bulk selected rows)
   const [contextModalRowIds, setContextModalRowIds] = useState<string[] | null>(null);
@@ -1292,6 +1296,14 @@ export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = (
           </button>
           <button
             type="button"
+            onClick={() => setControlledImportOpen((prev) => !prev)}
+            className="glass-btn px-3.5 py-2 rounded-xl text-[12.5px] font-semibold text-[#3975E8] inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <Database className="w-3.5 h-3.5" />
+            <span>Controlled Two-Phase Import</span>
+          </button>
+          <button
+            type="button"
             onClick={() => void handlePrepareInstitutionalImport()}
             disabled={loadingPlan}
             className="glass-btn-primary px-4 py-2 rounded-xl text-[12.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
@@ -1321,6 +1333,14 @@ export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = (
           setDiagnosticReport(null);
           setDiagnosticError(null);
         }}
+      />
+
+      {/* Controlled Two-Phase Institutional Allocation Import Panel */}
+      <ControlledAllocationImportPanel
+        user={user}
+        open={controlledImportOpen}
+        onClose={() => setControlledImportOpen(false)}
+        onSyncReloadedAllocations={onReloadAllocations}
       />
 
       {/* Existing Persisted Data Audit & Cleanup Banner */}
@@ -1732,7 +1752,7 @@ export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = (
             <strong className="text-[#172554]">{facultyProfiles.length}</strong> profile(s). Import
             institutional Theory subject allotments from{' '}
             <span className="font-mono text-[12px] text-[#172554]">
-              ExamSuite_Faculty_Import_Data.json
+              {EXPECTED_IMPORT_FILES.json}
             </span>{' '}
             with automatic Academic Curriculum matching.
           </p>

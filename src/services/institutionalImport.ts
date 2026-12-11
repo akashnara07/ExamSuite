@@ -23,7 +23,7 @@ import {
 import { generateId } from './db';
 
 /**
- * Raw institutional import JSON schema (`ExamSuite_Faculty_Import_Data.json`).
+ * Raw institutional import JSON schema (`ExamSuite_Faculty_Import_Data_CLEANED.json`).
  * Loaded on demand only during Admin import workflows — never used as a runtime data source.
  */
 export interface RawFacultyMasterImportRecord {
@@ -267,7 +267,7 @@ function resolveStagedAssetBasePaths(): string[] {
 }
 
 export const EXPECTED_IMPORT_FILES = {
-  json: 'ExamSuite_Faculty_Import_Data.json',
+  json: 'ExamSuite_Faculty_Import_Data_CLEANED.json',
   facultyMasterCsv: 'ExamSuite_Faculty_Master_Import.csv',
   facultyAllocationCsv: 'ExamSuite_Faculty_Allocation_Import.csv',
   allocationReviewCsv: 'ExamSuite_Allocation_Review.csv',
@@ -2444,10 +2444,13 @@ export function prepareAllInstitutionalAllocationsForPersistence(params: {
 
   const profileByCode = new Map<string, FacultyProfile>();
   const profileById = new Map<string, FacultyProfile>();
+  const profileByEmail = new Map<string, FacultyProfile>();
   for (const p of facultyProfiles) {
     profileById.set(p.id, p);
     const ck = facultyIdKey(p.facultyCode);
     if (ck && !profileByCode.has(ck)) profileByCode.set(ck, p);
+    const em = (p.email || '').trim().toLowerCase();
+    if (em && !profileByEmail.has(em)) profileByEmail.set(em, p);
   }
 
   const subjectById = new Map(subjects.map((s) => [s.id, s]));
@@ -2649,10 +2652,15 @@ export function prepareAllInstitutionalAllocationsForPersistence(params: {
         matchStatus = 'review_no_exact_email_match';
       }
     } else {
-      // category === 'matched' — strictly match by supplied matched_faculty_id (never by name)
+      // category === 'matched' — strictly match by supplied matched_faculty_id or exact official email (never by name)
       const byId = targetCodeKey ? profileByCode.get(targetCodeKey) ?? null : null;
-      if (byId) {
-        resolvedProfile = byId;
+      const officialEmailKey = (row.matchedOfficialEmail || row.facultyEmailSource || '')
+        .trim()
+        .toLowerCase();
+      const byEmail = !byId && officialEmailKey ? profileByEmail.get(officialEmailKey) ?? null : null;
+      const matchedProfile = byId ?? byEmail;
+      if (matchedProfile) {
+        resolvedProfile = matchedProfile;
         matchStatus = 'matched_by_exact_email';
       } else {
         resolvedProfile = null;
@@ -2824,6 +2832,16 @@ export function prepareAllInstitutionalAllocationsForPersistence(params: {
         existingId: null,
         matchedSubject,
       });
+    } else if (existingImported.importSource === 'manual') {
+      // Preserve manually maintained allocations without overwriting them during institutional import
+      existingUnchangedCount++;
+      items.push({
+        sourceRow: row,
+        record: existingImported,
+        action: 'skip_existing_unchanged',
+        existingId: existingImported.id,
+        matchedSubject,
+      });
     } else if (hasMaterialAllocationDiff(existingImported, nextRecord)) {
       existingToUpdateCount++;
       recordsToWrite.push(nextRecord);
@@ -2979,4 +2997,224 @@ export function buildAllocationReconciliationReport(params: {
     verifiedPersistedCount,
   };
 }
+
+const FIRESTORE_VALID_ID_REGEX = /^[A-Za-z0-9_.-]+$/;
+const ALLOCATION_RULE_ALLOWED_KEYS = new Set<string>([
+  'id',
+  'contextKey',
+  'programme',
+  'regulation',
+  'year',
+  'semester',
+  'department',
+  'sourceSheet',
+  'facultyProfileId',
+  'facultyCode',
+  'facultyUid',
+  'facultyEmail',
+  'facultyUsername',
+  'facultyDisplayName',
+  'subjectId',
+  'subjectCode',
+  'subjectName',
+  'credits',
+  'batch',
+  'academicYear',
+  'approved',
+  'allocationStatus',
+  'publishedVersion',
+  'importSource',
+  'importRowKey',
+  'importBatchRef',
+  'importedAt',
+  'matchStatus',
+  'sourceFacultyName',
+  'sourceFacultyEmail',
+  'matchedFacultyIdSource',
+  'curriculumMappingStatus',
+  'academicContextStatus',
+  'createdBy',
+  'createdAt',
+  'updatedBy',
+  'updatedAt',
+  'publishedBy',
+  'publishedAt',
+]);
+
+const ALLOCATION_STRING_LIMITS: Record<string, number> = {
+  contextKey: 128,
+  programme: 120,
+  regulation: 120,
+  department: 160,
+  sourceSheet: 120,
+  facultyProfileId: 128,
+  facultyCode: 40,
+  facultyUid: 128,
+  facultyEmail: 254,
+  facultyUsername: 120,
+  facultyDisplayName: 160,
+  subjectId: 128,
+  subjectCode: 40,
+  subjectName: 260,
+  batch: 64,
+  academicYear: 40,
+  importRowKey: 128,
+  importBatchRef: 128,
+  importedAt: 64,
+  sourceFacultyName: 160,
+  sourceFacultyEmail: 254,
+  matchedFacultyIdSource: 40,
+  createdBy: 160,
+  createdAt: 64,
+  updatedBy: 160,
+  publishedBy: 160,
+  publishedAt: 64,
+};
+
+const VALID_ALLOCATION_STATUSES = new Set<string>([
+  'published',
+  'revoked',
+  'imported',
+  'draft',
+  'not_allocated',
+]);
+const VALID_ALLOCATION_MATCH_STATUSES = new Set<string>([
+  'matched_by_exact_email',
+  'review_no_exact_email_match',
+  'not_allocated',
+  'admin_resolved',
+]);
+
+/**
+ * Mirrors `firestore.rules` `isValidId()` and `isValidAllocation()` locally before any write
+ * so invalid payloads are caught and reported without weakening security rules.
+ */
+export function validateAllocationPayloadAgainstRules(rec: SubjectAllocation): {
+  valid: boolean;
+  errors: string[];
+} {
+  const errors: string[] = [];
+  const data = rec as unknown as Record<string, unknown>;
+  const presentKeys = Object.keys(data).filter((k) => data[k] !== undefined);
+
+  if (
+    typeof rec.id !== 'string' ||
+    rec.id.length < 1 ||
+    rec.id.length > 128 ||
+    !FIRESTORE_VALID_ID_REGEX.test(rec.id)
+  ) {
+    errors.push(`Invalid document id "${String(rec.id)}".`);
+  }
+
+  for (const key of presentKeys) {
+    if (!ALLOCATION_RULE_ALLOWED_KEYS.has(key)) {
+      errors.push(`Disallowed key "${key}".`);
+    }
+  }
+
+  if (typeof rec.approved !== 'boolean') {
+    errors.push('Field "approved" must be a boolean.');
+  }
+  if (typeof rec.updatedAt !== 'string' || rec.updatedAt.length < 1 || rec.updatedAt.length > 64) {
+    errors.push('Field "updatedAt" must be a non-empty string (<= 64 chars).');
+  }
+
+  for (const [field, maxLen] of Object.entries(ALLOCATION_STRING_LIMITS)) {
+    const val = data[field];
+    if (val !== undefined && val !== null) {
+      if (typeof val !== 'string' || val.length > maxLen) {
+        errors.push(`Field "${field}" must be string <= ${maxLen} chars.`);
+      }
+    }
+  }
+
+  const checkIntRange = (field: string, minVal: number, maxVal: number) => {
+    const val = data[field];
+    if (val !== undefined && val !== null) {
+      if (typeof val !== 'number' || !Number.isInteger(val) || val < minVal || val > maxVal) {
+        errors.push(`Field "${field}" must be integer in [${minVal}, ${maxVal}].`);
+      }
+    }
+  };
+  checkIntRange('year', 1, 8);
+  checkIntRange('semester', 1, 16);
+  checkIntRange('publishedVersion', 1, 1000);
+
+  if (data.credits !== undefined && data.credits !== null) {
+    if (
+      typeof data.credits !== 'number' ||
+      !Number.isFinite(data.credits) ||
+      data.credits < 0 ||
+      data.credits > 12
+    ) {
+      errors.push('Field "credits" must be finite number in [0, 12].');
+    }
+  }
+
+  if (
+    data.allocationStatus !== undefined &&
+    data.allocationStatus !== null &&
+    (typeof data.allocationStatus !== 'string' ||
+      !VALID_ALLOCATION_STATUSES.has(data.allocationStatus))
+  ) {
+    errors.push(`Invalid allocationStatus "${String(data.allocationStatus)}".`);
+  }
+
+  if (
+    data.importSource !== undefined &&
+    data.importSource !== null &&
+    data.importSource !== 'manual' &&
+    data.importSource !== 'institutional_import'
+  ) {
+    errors.push(`Invalid importSource "${String(data.importSource)}".`);
+  }
+
+  if (
+    data.matchStatus !== undefined &&
+    data.matchStatus !== null &&
+    (typeof data.matchStatus !== 'string' || !VALID_ALLOCATION_MATCH_STATUSES.has(data.matchStatus))
+  ) {
+    errors.push(`Invalid matchStatus "${String(data.matchStatus)}".`);
+  }
+
+  if (
+    data.curriculumMappingStatus !== undefined &&
+    data.curriculumMappingStatus !== null &&
+    data.curriculumMappingStatus !== 'matched' &&
+    data.curriculumMappingStatus !== 'requires_curriculum_mapping'
+  ) {
+    errors.push(`Invalid curriculumMappingStatus "${String(data.curriculumMappingStatus)}".`);
+  }
+
+  if (
+    data.academicContextStatus !== undefined &&
+    data.academicContextStatus !== null &&
+    data.academicContextStatus !== 'verified' &&
+    data.academicContextStatus !== 'requires_admin_confirmation'
+  ) {
+    errors.push(`Invalid academicContextStatus "${String(data.academicContextStatus)}".`);
+  }
+
+  if (rec.approved === true) {
+    if (rec.allocationStatus && rec.allocationStatus !== 'published') {
+      errors.push('Approved allocation cannot have non-published allocationStatus.');
+    }
+    if (!rec.subjectId || rec.subjectId.length > 128) {
+      errors.push('Approved allocation requires non-empty subjectId.');
+    }
+    if (!rec.facultyUsername || rec.facultyUsername.length > 120) {
+      errors.push('Approved allocation requires non-empty facultyUsername.');
+    }
+  } else {
+    if (!rec.subjectCode || rec.subjectCode.length > 40) {
+      errors.push('Unpublished allocation requires non-empty subjectCode (<= 40 chars).');
+    }
+    if (rec.allocationStatus === 'published') {
+      errors.push('Unpublished allocation cannot have allocationStatus === "published".');
+    }
+  }
+
+  return { valid: errors.length === 0, errors };
+}
+
 

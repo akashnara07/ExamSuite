@@ -64,6 +64,13 @@ import {
   db,
   stripUndefined,
 } from './firebase';
+import {
+  buildAllocationImportPreview,
+  EXPECTED_IMPORT_FILES,
+  loadStagedImportFilesFromPublic,
+  prepareAllInstitutionalAllocationsForPersistence,
+  validateAllocationPayloadAgainstRules,
+} from './institutionalImport';
 
 export interface DraftConflictPayload {
   draftId: string;
@@ -3668,4 +3675,543 @@ export async function runAdminAllocationWriteDiagnostic(
     verdict,
   };
 }
+
+// =============================================================================
+// Controlled Two-Phase Institutional Faculty Subject Allocation Import
+// =============================================================================
+
+export interface ControlledImportInvalidRecord {
+  allocationId: string;
+  subjectCode: string;
+  subjectName: string;
+  errors: string[];
+}
+
+export interface ControlledImportValidationPlan {
+  preparedAt: string;
+  sourceFile: string;
+  sourceUrl: string;
+  projectId: string;
+  databaseId: string;
+  authenticatedUid: string;
+  authenticatedEmail: string;
+  liveSubjectsCount: number;
+  liveFacultyCount: number;
+  liveExistingAllocationsCount: number;
+  totalEligibleRecords: number;
+  facultyMatchedCount: number;
+  facultyUnmatchedCount: number;
+  identityReviewCount: number;
+  notAllocatedCount: number;
+  curriculumMatchedCount: number;
+  curriculumReviewCount: number;
+  preservedExistingCount: number;
+  invalidRecords: ControlledImportInvalidRecord[];
+  readyRecords: SubjectAllocation[];
+  pilotBatchSize: number;
+  subjectsSnapshot: Subject[];
+  facultySnapshot: FacultyProfile[];
+}
+
+export type ControlledRecordStatus = 'VERIFIED' | 'FAILED' | 'NOT_RUN';
+
+export interface ControlledRecordOutcome {
+  allocationId: string;
+  docPath: string;
+  subjectCode: string;
+  subjectName: string;
+  status: ControlledRecordStatus;
+  writeOk: boolean;
+  readbackOk: boolean;
+  fieldsVerified: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export interface ControlledBatchExecutionResult {
+  executedAt: string;
+  totalAttemptedOrQueued: number;
+  writtenCount: number;
+  verifiedCount: number;
+  failedCount: number;
+  notRunCount: number;
+  stoppedOnError: boolean;
+  outcomes: ControlledRecordOutcome[];
+  failedRecords: ControlledRecordOutcome[];
+  verifiedIds: string[];
+}
+
+export interface ControlledImportFinalVerification {
+  verifiedAt: string;
+  projectId: string;
+  databaseId: string;
+  totalServerAllocations: number;
+  totalEligibleTheoryOnServer: number;
+  expectedImportedCount: number;
+  verifiedOnServerCount: number;
+  missingOnServerIds: string[];
+  facultyLinkedValidCount: number;
+  facultyReviewOrUnassignedCount: number;
+  brokenFacultyRefIds: string[];
+  curriculumResolvedValidCount: number;
+  curriculumReviewPendingCount: number;
+  brokenSubjectRefIds: string[];
+  countsMatch: boolean;
+  reloadedAllocations: SubjectAllocation[];
+}
+
+function assertExpectedNamedDatabaseBinding(): { projectId: string; databaseId: string } {
+  const binding = getRuntimeFirestoreBinding();
+  if (
+    !binding.databaseId ||
+    binding.databaseId === '(default)' ||
+    binding.projectId !== ACTIVE_FIREBASE_PROJECT_ID ||
+    binding.databaseId !== ACTIVE_FIRESTORE_DATABASE_ID
+  ) {
+    throw new Error(
+      `Invalid Firestore database binding: expected ${ACTIVE_FIREBASE_PROJECT_ID} / ${ACTIVE_FIRESTORE_DATABASE_ID}, received ${binding.projectId} / ${binding.databaseId}.`
+    );
+  }
+  return binding;
+}
+
+function verifyReadbackAllocationMatchesPayload(
+  submitted: SubjectAllocation,
+  stored: Record<string, unknown>
+): string[] {
+  const mismatches: string[] = [];
+  const checkExact = (field: keyof SubjectAllocation) => {
+    const expected = submitted[field];
+    if (expected === undefined) return;
+    const actual = stored[field as string];
+    if (actual !== expected) {
+      mismatches.push(
+        `${String(field)}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`
+      );
+    }
+  };
+  checkExact('id');
+  checkExact('subjectCode');
+  checkExact('subjectName');
+  checkExact('approved');
+  checkExact('allocationStatus');
+  checkExact('matchStatus');
+  checkExact('curriculumMappingStatus');
+  checkExact('academicContextStatus');
+  checkExact('subjectId');
+  checkExact('facultyProfileId');
+  checkExact('facultyCode');
+  checkExact('updatedAt');
+  return mismatches;
+}
+
+/**
+ * Phase 0 (Read-Only): Loads the cleaned institutional dataset (`ExamSuite_Faculty_Import_Data_CLEANED.json`),
+ * fetches live Academic Curriculum, Faculty Master, existing allocations, and saved mappings directly from
+ * the named Firestore server (`getDocsFromServer`), and validates every candidate payload against `firestore.rules`
+ * before writing a single document.
+ */
+export async function prepareControlledAllocationImport(
+  adminUser: AuthUser
+): Promise<ControlledImportValidationPlan> {
+  if (adminUser.role !== 'admin') {
+    throw new Error('Only Sessional Committee administrators can prepare allocation imports.');
+  }
+
+  const binding = assertExpectedNamedDatabaseBinding();
+  const tokenState = await refreshIdTokenForFirestoreWrite();
+  if (!tokenState.hasCurrentUser || !tokenState.uid || !tokenState.emailVerifiedClaim) {
+    throw new Error(
+      'A verified Firebase Auth Admin session is required before loading live curriculum and preparing import.'
+    );
+  }
+
+  // 1. Load the cleaned institutional import dataset
+  const bundle = await loadStagedImportFilesFromPublic();
+
+  // 2. Load live Academic Curriculum, Faculty Master, Allocations, and Mappings directly from server (read-only)
+  const [subjectsSnap, facultySnap, allocationsSnap, mappingsSnap] = await Promise.all([
+    getDocsFromServer(collection(db, 'subjects')),
+    getDocsFromServer(collection(db, 'facultyProfiles')),
+    getDocsFromServer(collection(db, 'allocations')),
+    getDocsFromServer(collection(db, 'subjectMappings')),
+  ]);
+
+  const liveSubjects = subjectsSnap.docs.map((d) => d.data() as Subject);
+  const liveFaculty = facultySnap.docs.map((d) => d.data() as FacultyProfile);
+  const liveAllocations = allocationsSnap.docs.map((d) => d.data() as SubjectAllocation);
+  const liveMappings = mappingsSnap.docs.map((d) => d.data() as CurriculumSubjectMapping);
+
+  // 3. Match against live Academic Curriculum & Faculty Master without inventing mappings or mutating data
+  const preview = buildAllocationImportPreview(
+    bundle.jsonData.faculty_allocations,
+    bundle.jsonData.faculty_master,
+    liveFaculty,
+    {},
+    liveSubjects,
+    liveMappings,
+    liveAllocations
+  );
+
+  const batchPlan = prepareAllInstitutionalAllocationsForPersistence({
+    allocationPreview: preview,
+    facultyProfiles: liveFaculty,
+    subjects: liveSubjects,
+    existingAllocations: liveAllocations,
+    savedMappings: liveMappings,
+    adminUser,
+    importBatchRef: EXPECTED_IMPORT_FILES.json,
+  });
+
+  // 4. Sanitize and validate every candidate record against firestore.rules constraints
+  const readyRecords: SubjectAllocation[] = [];
+  const invalidRecords: ControlledImportInvalidRecord[] = [];
+
+  for (const rawRec of batchPlan.recordsToWrite) {
+    if (!classifyAllocationRecordEligibility(rawRec, null).eligible) {
+      invalidRecords.push({
+        allocationId: rawRec.id,
+        subjectCode: rawRec.subjectCode,
+        subjectName: rawRec.subjectName || rawRec.subjectCode,
+        errors: ['Subject is not an eligible Theory allocation.'],
+      });
+      continue;
+    }
+    const sanitized = sanitizeAllocationForFirestore(rawRec);
+    const check = validateAllocationPayloadAgainstRules(sanitized);
+    if (!check.valid) {
+      invalidRecords.push({
+        allocationId: sanitized.id,
+        subjectCode: sanitized.subjectCode,
+        subjectName: sanitized.subjectName || sanitized.subjectCode,
+        errors: check.errors,
+      });
+    } else {
+      readyRecords.push(sanitized);
+    }
+  }
+
+  return {
+    preparedAt: new Date().toISOString(),
+    sourceFile: EXPECTED_IMPORT_FILES.json,
+    sourceUrl: bundle.loadedFiles[0] || `${bundle.loadedFrom}/${EXPECTED_IMPORT_FILES.json}`,
+    projectId: binding.projectId,
+    databaseId: binding.databaseId,
+    authenticatedUid: tokenState.uid,
+    authenticatedEmail: tokenState.email || adminUser.email || '',
+    liveSubjectsCount: liveSubjects.length,
+    liveFacultyCount: liveFaculty.length,
+    liveExistingAllocationsCount: liveAllocations.length,
+    totalEligibleRecords: batchPlan.eligibleTheoryRowsCount,
+    facultyMatchedCount: batchPlan.successfullyLinkedCount,
+    facultyUnmatchedCount:
+      batchPlan.facultyIdentityReviewRequiredCount + batchPlan.notAllocatedCount,
+    identityReviewCount: batchPlan.facultyIdentityReviewRequiredCount,
+    notAllocatedCount: batchPlan.notAllocatedCount,
+    curriculumMatchedCount: batchPlan.automaticallyMatchedCount,
+    curriculumReviewCount: batchPlan.curriculumMappingRequiredCount,
+    preservedExistingCount:
+      batchPlan.existingUnchangedCount + batchPlan.alreadyPublishedMatchedCount,
+    invalidRecords,
+    readyRecords,
+    pilotBatchSize: Math.min(5, readyRecords.length),
+    subjectsSnapshot: liveSubjects,
+    facultySnapshot: liveFaculty,
+  };
+}
+
+/**
+ * Phases 1 & 2 (Controlled Write + Server Readback + Fail-Fast Stop):
+ * Writes validated allocation records sequentially using the authenticated Client SDK,
+ * reads back each saved document directly from the server (`getDocFromServer`), verifies
+ * stored fields against the submitted payload, and stops immediately if any record fails.
+ */
+export async function executeControlledAllocationBatch(params: {
+  records: SubjectAllocation[];
+  adminUser: AuthUser;
+  onProgress?: (progress: { completed: number; total: number; currentCode: string }) => void;
+}): Promise<ControlledBatchExecutionResult> {
+  const { records, adminUser, onProgress } = params;
+  if (adminUser.role !== 'admin') {
+    throw new Error('Only Sessional Committee administrators can execute controlled allocation imports.');
+  }
+
+  assertExpectedNamedDatabaseBinding();
+  const tokenState = await refreshIdTokenForFirestoreWrite();
+  if (!tokenState.hasCurrentUser || !tokenState.uid || !tokenState.emailVerifiedClaim) {
+    throw new Error('Verified Firebase Auth Admin session required before writing allocations.');
+  }
+
+  const executedAt = new Date().toISOString();
+  const outcomes: ControlledRecordOutcome[] = [];
+  const failedRecords: ControlledRecordOutcome[] = [];
+  const verifiedIds: string[] = [];
+  let writtenCount = 0;
+  let stoppedOnError = false;
+
+  for (let i = 0; i < records.length; i++) {
+    const rec = sanitizeAllocationForFirestore(records[i]);
+    const docPath = `allocations/${rec.id}`;
+    onProgress?.({ completed: i, total: records.length, currentCode: rec.subjectCode });
+
+    // Pre-write rule validation guard
+    const ruleCheck = validateAllocationPayloadAgainstRules(rec);
+    if (!ruleCheck.valid) {
+      const outcome: ControlledRecordOutcome = {
+        allocationId: rec.id,
+        docPath,
+        subjectCode: rec.subjectCode,
+        subjectName: rec.subjectName || rec.subjectCode,
+        status: 'FAILED',
+        writeOk: false,
+        readbackOk: false,
+        fieldsVerified: false,
+        errorCode: 'client-rule-validation-failed',
+        errorMessage: ruleCheck.errors.join(' '),
+      };
+      outcomes.push(outcome);
+      failedRecords.push(outcome);
+      stoppedOnError = true;
+      break;
+    }
+
+    const docRef = doc(db, 'allocations', rec.id);
+    try {
+      await setDoc(docRef, rec);
+      writtenCount++;
+    } catch (err) {
+      const outcome: ControlledRecordOutcome = {
+        allocationId: rec.id,
+        docPath,
+        subjectCode: rec.subjectCode,
+        subjectName: rec.subjectName || rec.subjectCode,
+        status: 'FAILED',
+        writeOk: false,
+        readbackOk: false,
+        fieldsVerified: false,
+        errorCode: getFirestoreErrorCode(err),
+        errorMessage: err instanceof Error ? err.message : String(err),
+      };
+      outcomes.push(outcome);
+      failedRecords.push(outcome);
+      stoppedOnError = true;
+      break;
+    }
+
+    // Immediate server readback & payload verification
+    try {
+      const readbackSnap = await getDocFromServer(docRef);
+      if (!readbackSnap.exists()) {
+        const outcome: ControlledRecordOutcome = {
+          allocationId: rec.id,
+          docPath,
+          subjectCode: rec.subjectCode,
+          subjectName: rec.subjectName || rec.subjectCode,
+          status: 'FAILED',
+          writeOk: true,
+          readbackOk: false,
+          fieldsVerified: false,
+          errorCode: 'readback-not-found',
+          errorMessage: `getDocFromServer(${docPath}) returned exists() === false after setDoc().`,
+        };
+        outcomes.push(outcome);
+        failedRecords.push(outcome);
+        stoppedOnError = true;
+        break;
+      }
+
+      const mismatches = verifyReadbackAllocationMatchesPayload(
+        rec,
+        readbackSnap.data() as Record<string, unknown>
+      );
+      if (mismatches.length > 0) {
+        const outcome: ControlledRecordOutcome = {
+          allocationId: rec.id,
+          docPath,
+          subjectCode: rec.subjectCode,
+          subjectName: rec.subjectName || rec.subjectCode,
+          status: 'FAILED',
+          writeOk: true,
+          readbackOk: true,
+          fieldsVerified: false,
+          errorCode: 'readback-field-mismatch',
+          errorMessage: `Stored document did not match submitted payload: ${mismatches.join('; ')}`,
+        };
+        outcomes.push(outcome);
+        failedRecords.push(outcome);
+        stoppedOnError = true;
+        break;
+      }
+
+      await examRepository.saveAllocation(rec);
+      await examRepository.removePendingSync(`allocations:${rec.id}`);
+      verifiedIds.push(rec.id);
+      outcomes.push({
+        allocationId: rec.id,
+        docPath,
+        subjectCode: rec.subjectCode,
+        subjectName: rec.subjectName || rec.subjectCode,
+        status: 'VERIFIED',
+        writeOk: true,
+        readbackOk: true,
+        fieldsVerified: true,
+      });
+    } catch (err) {
+      const outcome: ControlledRecordOutcome = {
+        allocationId: rec.id,
+        docPath,
+        subjectCode: rec.subjectCode,
+        subjectName: rec.subjectName || rec.subjectCode,
+        status: 'FAILED',
+        writeOk: true,
+        readbackOk: false,
+        fieldsVerified: false,
+        errorCode: getFirestoreErrorCode(err),
+        errorMessage: err instanceof Error ? err.message : String(err),
+      };
+      outcomes.push(outcome);
+      failedRecords.push(outcome);
+      stoppedOnError = true;
+      break;
+    }
+  }
+
+  // Mark any remaining unattempted records explicitly as NOT_RUN
+  if (stoppedOnError && outcomes.length < records.length) {
+    for (let j = outcomes.length; j < records.length; j++) {
+      const skipped = records[j];
+      outcomes.push({
+        allocationId: skipped.id,
+        docPath: `allocations/${skipped.id}`,
+        subjectCode: skipped.subjectCode,
+        subjectName: skipped.subjectName || skipped.subjectCode,
+        status: 'NOT_RUN',
+        writeOk: false,
+        readbackOk: false,
+        fieldsVerified: false,
+      });
+    }
+  }
+
+  onProgress?.({ completed: outcomes.length, total: records.length, currentCode: '' });
+
+  return {
+    executedAt,
+    totalAttemptedOrQueued: records.length,
+    writtenCount,
+    verifiedCount: verifiedIds.length,
+    failedCount: failedRecords.length,
+    notRunCount: outcomes.filter((o) => o.status === 'NOT_RUN').length,
+    stoppedOnError,
+    outcomes,
+    failedRecords,
+    verifiedIds,
+  };
+}
+
+/**
+ * Phase 3 (Final Server Reload & Verification):
+ * Reloads `/allocations` directly from the named Firestore server (`getDocsFromServer`),
+ * reconciles local IndexedDB cache, and verifies imported records, faculty relationships,
+ * and Academic Curriculum subject references.
+ */
+export async function verifyFinalControlledImportFromServer(params: {
+  adminUser: AuthUser;
+  importedIds: string[];
+  subjects: Subject[];
+  facultyProfiles: FacultyProfile[];
+}): Promise<ControlledImportFinalVerification> {
+  const { adminUser, importedIds, subjects, facultyProfiles } = params;
+  if (adminUser.role !== 'admin') {
+    throw new Error('Only Sessional Committee administrators can verify allocation imports.');
+  }
+
+  const binding = assertExpectedNamedDatabaseBinding();
+  const snap = await getDocsFromServer(collection(db, 'allocations'));
+  const reloadedAllocations = snap.docs.map((d) => d.data() as SubjectAllocation);
+
+  // Sync local IndexedDB cache cleanly with live server snapshot
+  const remoteById = new Map(reloadedAllocations.map((a) => [a.id, a]));
+  const localAllocs = await examRepository.listAllocations();
+  for (const local of localAllocs) {
+    if (!remoteById.has(local.id)) {
+      await examRepository.deleteAllocation(local.id);
+    }
+  }
+  if (reloadedAllocations.length > 0) {
+    await examRepository.saveAllocationsBulk(reloadedAllocations);
+  }
+
+  const subjectById = new Map(subjects.map((s) => [s.id, s]));
+  const facultyById = new Map(facultyProfiles.map((f) => [f.id, f]));
+
+  const missingOnServerIds: string[] = [];
+  let verifiedOnServerCount = 0;
+  for (const id of importedIds) {
+    if (remoteById.has(id)) {
+      verifiedOnServerCount++;
+    } else {
+      missingOnServerIds.push(id);
+    }
+  }
+
+  const eligibleServerAllocs = reloadedAllocations.filter(
+    (a) =>
+      a.allocationStatus !== 'revoked' &&
+      classifyAllocationRecordEligibility(a, a.subjectId ? subjectById.get(a.subjectId) ?? null : null)
+        .eligible
+  );
+
+  let facultyLinkedValidCount = 0;
+  let facultyReviewOrUnassignedCount = 0;
+  const brokenFacultyRefIds: string[] = [];
+  let curriculumResolvedValidCount = 0;
+  let curriculumReviewPendingCount = 0;
+  const brokenSubjectRefIds: string[] = [];
+
+  for (const alloc of eligibleServerAllocs) {
+    if (alloc.facultyProfileId) {
+      if (facultyById.has(alloc.facultyProfileId)) {
+        facultyLinkedValidCount++;
+      } else {
+        brokenFacultyRefIds.push(`${alloc.subjectCode} (${alloc.id})`);
+      }
+    } else {
+      facultyReviewOrUnassignedCount++;
+    }
+
+    if (alloc.subjectId) {
+      if (subjectById.has(alloc.subjectId)) {
+        curriculumResolvedValidCount++;
+      } else {
+        brokenSubjectRefIds.push(`${alloc.subjectCode} (${alloc.id})`);
+      }
+    } else {
+      curriculumReviewPendingCount++;
+    }
+  }
+
+  return {
+    verifiedAt: new Date().toISOString(),
+    projectId: binding.projectId,
+    databaseId: binding.databaseId,
+    totalServerAllocations: reloadedAllocations.length,
+    totalEligibleTheoryOnServer: eligibleServerAllocs.length,
+    expectedImportedCount: importedIds.length,
+    verifiedOnServerCount,
+    missingOnServerIds,
+    facultyLinkedValidCount,
+    facultyReviewOrUnassignedCount,
+    brokenFacultyRefIds,
+    curriculumResolvedValidCount,
+    curriculumReviewPendingCount,
+    brokenSubjectRefIds,
+    countsMatch:
+      missingOnServerIds.length === 0 &&
+      brokenFacultyRefIds.length === 0 &&
+      brokenSubjectRefIds.length === 0,
+    reloadedAllocations,
+  };
+}
+
 

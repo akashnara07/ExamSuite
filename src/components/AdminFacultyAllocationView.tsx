@@ -83,6 +83,7 @@ interface AdminFacultyAllocationViewProps {
     verifiedAllocations: SubjectAllocation[];
     cloudVerified: boolean;
   }>;
+  onReloadAllocations?: (reloaded: SubjectAllocation[]) => void;
   onPublishImportedAllocations: (params: {
     targetAllocations: SubjectAllocation[];
     notes?: string;
@@ -160,6 +161,7 @@ export const AdminFacultyAllocationView: React.FC<AdminFacultyAllocationViewProp
   onSaveSubjectMapping,
   onCleanupAllocations,
   onPersistImportedAllocations,
+  onReloadAllocations,
   onPublishImportedAllocations,
   onReassignFacultyAllocation,
   onUnpublishAllocations,
@@ -793,6 +795,7 @@ export const AdminFacultyAllocationView: React.FC<AdminFacultyAllocationViewProp
           onSaveSubjectMapping={onSaveSubjectMapping}
           onCleanupAllocations={onCleanupAllocations}
           onPersistImportedAllocations={onPersistImportedAllocations}
+          onReloadAllocations={onReloadAllocations}
           onPublishImportedAllocations={onPublishImportedAllocations}
           onReassignFacultyAllocation={onReassignFacultyAllocation}
           onUnpublishAllocations={onUnpublishAllocations}

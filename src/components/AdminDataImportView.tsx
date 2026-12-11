@@ -70,6 +70,7 @@ import {
   type AdminAllocationDiagnosticReport,
 } from '../services/syncEngine';
 import { LiveWriteDiagnosticPanel } from './LiveWriteDiagnosticPanel';
+import { ControlledAllocationImportPanel } from './ControlledAllocationImportPanel';
 
 interface AdminDataImportViewProps {
   user: AuthUser;
@@ -98,6 +99,7 @@ interface AdminDataImportViewProps {
     verifiedAllocations: SubjectAllocation[];
     cloudVerified: boolean;
   }>;
+  onReloadAllocations?: (reloaded: SubjectAllocation[]) => void;
   onSaveAllocationDraft: (draft: AllocationDraft) => Promise<void>;
   onOpenFacultyMaster: () => void;
   onOpenFacultyAllocation: () => void;
@@ -134,6 +136,7 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
   onCleanupAllocations,
   onImportFacultyProfiles,
   onPersistImportedAllocations,
+  onReloadAllocations,
   onSaveAllocationDraft,
   onOpenFacultyMaster,
   onOpenFacultyAllocation,
@@ -204,6 +207,7 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
   const [diagnosticReport, setDiagnosticReport] =
     useState<AdminAllocationDiagnosticReport | null>(null);
   const [diagnosticError, setDiagnosticError] = useState<string | null>(null);
+  const [controlledImportOpen, setControlledImportOpen] = useState(false);
   const autoSwitchedStageRef = useRef(false);
 
   const fileUploadRef = useRef<HTMLInputElement | null>(null);
@@ -812,6 +816,14 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => setControlledImportOpen((prev) => !prev)}
+              className="glass-btn rounded-xl px-3.5 py-2 text-xs font-semibold text-[#3975E8] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Database className="w-3.5 h-3.5" />
+              <span>Controlled Two-Phase Import</span>
+            </button>
+            <button
+              type="button"
               onClick={() => void handleLoadStagedFiles()}
               disabled={loadingSource}
               className="glass-btn rounded-xl px-3.5 py-2 text-xs font-semibold text-[#172554] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
@@ -839,6 +851,13 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
             setDiagnosticReport(null);
             setDiagnosticError(null);
           }}
+        />
+
+        <ControlledAllocationImportPanel
+          user={user}
+          open={controlledImportOpen}
+          onClose={() => setControlledImportOpen(false)}
+          onSyncReloadedAllocations={onReloadAllocations}
         />
 
         {sourceError && (

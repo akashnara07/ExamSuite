@@ -1418,6 +1418,7 @@ export function App() {
               onSaveSubjectMapping={handleSaveSubjectMapping}
               onCleanupAllocations={handleCleanupAndReconcileAllocations}
               onPersistImportedAllocations={handlePersistImportedAllocations}
+              onReloadAllocations={setAllocations}
               onPublishImportedAllocations={handlePublishImportedAllocations}
               onReassignFacultyAllocation={handleReassignFacultyAllocation}
               onUnpublishAllocations={handleUnpublishAllocations}
@@ -1443,6 +1444,7 @@ export function App() {
               onCleanupAllocations={handleCleanupAndReconcileAllocations}
               onImportFacultyProfiles={handleImportFacultyProfiles}
               onPersistImportedAllocations={handlePersistImportedAllocations}
+              onReloadAllocations={setAllocations}
               onSaveAllocationDraft={handleSaveAllocationDraft}
               onOpenFacultyMaster={() => handleNavigate('faculty-master')}
               onOpenFacultyAllocation={() => handleNavigate('faculty-allocation')}
