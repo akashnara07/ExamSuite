@@ -111,7 +111,6 @@ type PrimaryStageTab = 'faculty-master' | 'allocations';
 type AllocationSubTab =
   | 'all'
   | 'unmatched'
-  | 'excluded'
   | 'review'
   | 'not-allocated'
   | 'context-draft';
@@ -507,9 +506,6 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
       ) {
         return false;
       }
-      if (allocationSubTab === 'excluded' && row.eligibility.eligible) {
-        return false;
-      }
       if (
         allocationSubTab === 'review' &&
         (!row.eligibility.eligible || row.category !== 'review_required')
@@ -739,12 +735,6 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
     );
   }, [allocationPreview]);
 
-  const totalExcludedCount = allocationPreview
-    ? allocationPreview.excludedPracticalCount +
-      allocationPreview.excludedResearchProjectCount +
-      allocationPreview.excludedNonTheoryCount
-    : 0;
-
   return (
     <div className="space-y-5">
       {/* Hidden local file uploader (supports Excel .xlsx/.xls + JSON + CSV) */}
@@ -770,8 +760,8 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
               </h2>
               <p className="text-xs sm:text-sm text-[#64748B] mt-0.5">
                 Upload an Excel (.xlsx) Faculty Allocation file or load the staged institutional
-                dataset. Automatically matches eligible Theory subjects to Academic Curriculum,
-                excludes Practical &amp; Research Project rows, and prevents duplicate allocations.
+                dataset. Automatically matches eligible Theory subjects to Academic Curriculum and
+                prevents duplicate allocations.
               </p>
             </div>
           </div>
@@ -1302,17 +1292,9 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
                       </p>
                     </div>
                     <p className="text-xs text-[#475569] leading-relaxed">
-                      Automatically matches exact course codes to Academic Curriculum, strictly
-                      excludes{' '}
-                      <strong className="text-[#172554]">
-                        {allotmentsBatchPlan.excludedPracticalCount} Practical
-                      </strong>{' '}
-                      and{' '}
-                      <strong className="text-[#172554]">
-                        {allotmentsBatchPlan.excludedResearchProjectCount} Research Project
-                      </strong>{' '}
-                      row(s) without modifying Academic Curriculum or Faculty Master, and keeps
-                      imported records <strong>unpublished</strong> until confirmed and published.
+                      Automatically matches exact course codes to Academic Curriculum without
+                      modifying Academic Curriculum or Faculty Master, and keeps imported records{' '}
+                      <strong>unpublished</strong> until confirmed and published.
                     </p>
                     <p className="text-[11.5px] font-mono-num text-[#172554]">
                       Auto-matched Theory:{' '}
@@ -1337,7 +1319,7 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
                       {allotmentsBatchPlan.invalidExistingAllocationIdsToDelete.length > 0 && (
                         <>
                           {' '}
-                          · Stale Practical/RP to remove:{' '}
+                          · Stale records to remove:{' '}
                           <strong className="text-amber-700">
                             {allotmentsBatchPlan.invalidExistingAllocationIdsToDelete.length}
                           </strong>
@@ -1392,12 +1374,9 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
                         <p className="text-[11.5px] text-emerald-800">
                           {reconciliationReport.cloudVerified
                             ? 'Verified directly against live Firestore /allocations collection.'
-                            : 'Verified against persisted local allocation records.'}{' '}
-                          Excluded {reconciliationReport.excludedPracticalCount} Practical &amp;{' '}
-                          {reconciliationReport.excludedResearchProjectCount} Research Project
-                          row(s).
+                            : 'Verified against persisted local allocation records.'}
                           {reconciliationReport.removedInvalidAllocationsCount > 0
-                            ? ` Removed ${reconciliationReport.removedInvalidAllocationsCount} stale non-theory record(s).`
+                            ? ` Removed ${reconciliationReport.removedInvalidAllocationsCount} stale non-eligible record(s).`
                             : ''}{' '}
                           Faculty Master &amp; Academic Curriculum were preserved untouched.
                         </p>
@@ -1413,7 +1392,7 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
                     </button>
                   </div>
 
-                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 text-xs">
                     <div className="bg-white/75 rounded-xl p-2.5 border border-emerald-200/60">
                       <p className="text-[10.5px] text-[#64748B]">Total Rows Processed</p>
                       <p className="text-base font-bold font-mono-num text-[#172554]">
@@ -1425,13 +1404,6 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
                       <p className="text-base font-bold font-mono-num text-emerald-700">
                         {reconciliationReport.automaticallyMatchedCount} /{' '}
                         {reconciliationReport.eligibleTheoryRowsCount}
-                      </p>
-                    </div>
-                    <div className="bg-white/75 rounded-xl p-2.5 border border-emerald-200/60">
-                      <p className="text-[10.5px] text-[#64748B]">Excluded Practical / RP</p>
-                      <p className="text-base font-bold font-mono-num text-[#64748B]">
-                        {reconciliationReport.excludedPracticalCount} /{' '}
-                        {reconciliationReport.excludedResearchProjectCount}
                       </p>
                     </div>
                     <div className="bg-white/75 rounded-xl p-2.5 border border-emerald-200/60">
@@ -1469,8 +1441,8 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
                 </div>
               )}
 
-              {/* Required 6-Metric Import Preview Summary */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+              {/* 4-Metric Import Preview Summary */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 <button
                   type="button"
                   onClick={() => setAllocationSubTab('all')}
@@ -1511,36 +1483,6 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setAllocationSubTab('excluded')}
-                  className={`glass-subsurface rounded-2xl p-3 text-left transition cursor-pointer ${
-                    allocationSubTab === 'excluded'
-                      ? 'ring-2 ring-slate-400/50'
-                      : 'hover:bg-white/70'
-                  }`}
-                >
-                  <p className="text-[11px] font-medium text-[#64748B]">Excluded Practical</p>
-                  <p className="text-xl font-bold font-mono-num text-[#64748B] mt-1">
-                    {allocationPreview.excludedPracticalCount}
-                  </p>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAllocationSubTab('excluded')}
-                  className={`glass-subsurface rounded-2xl p-3 text-left transition cursor-pointer ${
-                    allocationSubTab === 'excluded'
-                      ? 'ring-2 ring-slate-400/50'
-                      : 'hover:bg-white/70'
-                  }`}
-                >
-                  <p className="text-[11px] font-medium text-[#64748B]">
-                    Excluded Research Project
-                  </p>
-                  <p className="text-xl font-bold font-mono-num text-[#64748B] mt-1">
-                    {allocationPreview.excludedResearchProjectCount}
-                  </p>
-                </button>
-                <button
-                  type="button"
                   onClick={() => setAllocationSubTab('context-draft')}
                   className={`glass-subsurface rounded-2xl p-3 text-left transition cursor-pointer ${
                     allocationSubTab === 'context-draft'
@@ -1565,7 +1507,6 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
                         'unmatched',
                         `Unmatched Subjects (${allocationPreview.unmatchedTheoryCount})`,
                       ],
-                      ['excluded', `Excluded Practical & RP (${totalExcludedCount})`],
                       ['review', `Identity Review (${allocationPreview.reviewRequiredCount})`],
                       [
                         'not-allocated',
@@ -1633,24 +1574,6 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
                     </div>
                   )}
 
-                  {allocationSubTab === 'excluded' && (
-                    <div className="rounded-2xl bg-slate-50/90 border border-slate-200/80 px-4 py-3 text-xs text-[#172554] flex items-start gap-2.5">
-                      <ShieldCheck className="w-4 h-4 text-[#64748B] shrink-0 mt-0.5" />
-                      <div>
-                        <p className="font-semibold">
-                          Excluded Subjects — Practical &amp; Research Project ({totalExcludedCount})
-                        </p>
-                        <p className="text-[#64748B] mt-0.5">
-                          Faculty Allocation manages eligible Theory subjects only. All Practical
-                          subjects (including BP208P, BP209P, BP210P, BP211P and lab courses) and
-                          Research Project (BP710RP, BP810RP) are strictly excluded from Faculty
-                          Allocation and will never create allocation or draft records, while
-                          remaining intact in Academic Curriculum.
-                        </p>
-                      </div>
-                    </div>
-                  )}
-
                   {allocationSubTab === 'review' && (
                     <div className="rounded-2xl bg-amber-50/85 border border-amber-200/80 px-4 py-3 text-xs text-amber-950 flex items-start gap-2.5">
                       <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
@@ -1700,7 +1623,6 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
                       </thead>
                       <tbody className="divide-y divide-[#172554]/8 text-xs">
                         {filteredAllocationRows.map((row) => {
-                          const isExcluded = !row.eligibility.eligible;
                           const isUnmatched =
                             row.curriculumStatus === 'requires_curriculum_entry' ||
                             row.curriculumStatus === 'ambiguous_context';
@@ -1715,9 +1637,7 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
                             <tr
                               key={row.rowKey}
                               className={
-                                isExcluded
-                                  ? 'bg-slate-50/60 text-[#64748B]'
-                                  : isUnmatched
+                                isUnmatched
                                   ? 'bg-indigo-50/25 hover:bg-indigo-50/45'
                                   : 'hover:bg-white/75'
                               }
@@ -1746,11 +1666,7 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
                                     : ''}
                                 </p>
                                 {row.curriculumMatchReason && !row.matchedSubject && (
-                                  <p
-                                    className={`text-[11px] mt-1 ${
-                                      isExcluded ? 'text-[#64748B]' : 'text-indigo-800'
-                                    }`}
-                                  >
+                                  <p className="text-[11px] mt-1 text-indigo-800">
                                     {row.curriculumMatchReason}
                                   </p>
                                 )}
@@ -1811,11 +1727,7 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
                                 )}
                               </td>
                               <td className="py-2.5 px-3 align-top">
-                                {isExcluded ? (
-                                  <span className="text-[11px] text-[#64748B]">
-                                    Skipped (not allocated in Theory portal)
-                                  </span>
-                                ) : row.category === 'matched' ? (
+                                {row.category === 'matched' ? (
                                   <div>
                                     <p className="font-medium text-[#172554]">
                                       {row.resolvedProfile
@@ -1876,34 +1788,19 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
                                     Requires Admin Confirmation
                                   </p>
                                 )}
-                                {row.curriculumStatus === 'excluded_practical' && (
-                                  <p className="text-xs font-semibold text-[#64748B]">
-                                    Excluded – Practical Subject
-                                  </p>
-                                )}
-                                {row.curriculumStatus === 'excluded_research_project' && (
-                                  <p className="text-xs font-semibold text-[#64748B]">
-                                    Excluded – Research Project
-                                  </p>
-                                )}
-                                {row.curriculumStatus === 'excluded_non_theory' && (
-                                  <p className="text-xs font-semibold text-[#64748B]">
-                                    Excluded – Non-Theory
-                                  </p>
-                                )}
-                                {!isExcluded && row.awaitingAdminConfirmation && (
+                                {row.awaitingAdminConfirmation && (
                                   <p className="text-[11px] font-medium text-violet-700">
                                     Requires Admin Confirmation
                                   </p>
                                 )}
-                                {!isExcluded && row.category === 'review_required' && (
+                                {row.category === 'review_required' && (
                                   <p className="text-[11px] font-medium text-amber-700">
                                     {manualOverrides[row.rowKey]
                                       ? 'Faculty Resolved by Admin'
                                       : 'Faculty Identity Review'}
                                   </p>
                                 )}
-                                {!isExcluded && row.category === 'not_allocated' && (
+                                {row.category === 'not_allocated' && (
                                   <p className="text-[11px] text-[#64748B]">Not Allocated</p>
                                 )}
                               </td>
@@ -2489,8 +2386,7 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
                   </h3>
                   <p className="text-xs text-[#64748B]">
                     Persists {allotmentsBatchPlan.eligibleTheoryRowsCount} eligible Theory
-                    allotment(s) into Faculty Allocation while excluding Practical &amp; Research
-                    Project.
+                    allotment(s) into Faculty Allocation.
                   </p>
                 </div>
               </div>
@@ -2523,18 +2419,6 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
                 <span className="text-[#64748B]">Unmatched theory subjects</span>
                 <span className="font-mono-num font-semibold text-indigo-700">
                   {allotmentsBatchPlan.curriculumMappingRequiredCount}
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-[#64748B]">Excluded – Practical Subject</span>
-                <span className="font-mono-num font-semibold text-[#64748B]">
-                  {allotmentsBatchPlan.excludedPracticalCount}
-                </span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-[#64748B]">Excluded – Research Project</span>
-                <span className="font-mono-num font-semibold text-[#64748B]">
-                  {allotmentsBatchPlan.excludedResearchProjectCount}
                 </span>
               </div>
               <div className="flex justify-between">
@@ -2571,7 +2455,7 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
                 {allotmentsBatchPlan.invalidExistingAllocationIdsToDelete.length > 0 && (
                   <div className="flex justify-between">
                     <span className="text-amber-800 font-medium">
-                      Stale Practical / Research Project records to remove
+                      Stale non-eligible records to remove
                     </span>
                     <span className="font-mono-num font-semibold text-amber-800">
                       {allotmentsBatchPlan.invalidExistingAllocationIdsToDelete.length}
@@ -2580,13 +2464,6 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
                 )}
               </div>
             </div>
-
-            <p className="text-xs text-[#64748B] leading-relaxed">
-              Only eligible Theory subjects are persisted in Firestore{' '}
-              <strong>/allocations</strong> as <strong>unpublished</strong> (
-              <code>approved: false</code>). Practical subjects and Research Project remain intact
-              in Academic Curriculum and are excluded from Faculty Allocation.
-            </p>
 
             {persistAllotmentsError && (
               <div className="rounded-xl bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-700">

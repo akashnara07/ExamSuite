@@ -11,6 +11,7 @@ import {
   collection,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   query,
@@ -31,7 +32,13 @@ import {
   normalizeFacultyId,
 } from './allocationLogic';
 import { examRepository, generateId } from './db';
-import { auth, BOOTSTRAPPED_ADMIN_EMAIL, db } from './firebase';
+import {
+  ACTIVE_FIREBASE_PROJECT_ID,
+  ACTIVE_FIRESTORE_DATABASE_ID,
+  auth,
+  BOOTSTRAPPED_ADMIN_EMAIL,
+  db,
+} from './firebase';
 
 /**
  * Client-Side Firebase Authentication & Faculty Self-Registration Service for SRMCOP ExamSuite.
@@ -608,8 +615,12 @@ export async function ensureVerifiedFirebaseIdToken(
 
 /**
  * Ensures the verified bootstrapped Admin has a durable `/admins/{uid}` record in the named
- * Firestore database and actively verifies that Firestore Security Rules recognize `isAdmin()`
- * for the current ID token before admitting the session into the Admin Portal.
+ * Firestore database and actively verifies that live Firestore Security Rules recognize `isAdmin()`
+ * write permissions for the current ID token before admitting the session into the Admin Portal.
+ *
+ * Note: `match /admins/{adminUid}` allows `get` for any verified user reading their own UID,
+ * whereas `create, update` strictly requires `isAdmin()`. Performing a server-verified upsert
+ * confirms genuine Admin write authorization on the named database rather than relying on cache.
  */
 async function ensureBootstrappedAdminRecord(
   fbUser: FirebaseUser,
@@ -619,33 +630,64 @@ async function ensureBootstrappedAdminRecord(
   | { ok: false; code: string; permissionDenied: boolean }
 > {
   const adminRef = doc(db, 'admins', fbUser.uid);
-  try {
-    const snap = await getDoc(adminRef);
-    if (snap.exists()) {
-      const data = snap.data() as { displayName?: string; adminId?: string };
-      return {
-        ok: true,
-        created: false,
-        displayName: data.displayName,
-        adminId: data.adminId,
-      };
-    }
+  let existingData: { displayName?: string; adminId?: string; grantedAt?: string } | null = null;
+  let existed = false;
 
+  try {
+    const snap = await getDocFromServer(adminRef);
+    if (snap.exists()) {
+      existed = true;
+      existingData = snap.data() as { displayName?: string; adminId?: string; grantedAt?: string };
+    }
+  } catch (readErr) {
+    const readCode = getFirebaseErrorCode(readErr);
+    const readMsg = readErr instanceof Error ? readErr.message.toLowerCase() : '';
+    const readPermDenied =
+      readCode === 'permission-denied' ||
+      readMsg.includes('missing or insufficient permissions') ||
+      readMsg.includes('permission-denied');
+    if (readPermDenied) {
+      logAuthEvent('admin_login', 'firestore_admin_read_denied', {
+        code: readCode,
+        projectId: ACTIVE_FIREBASE_PROJECT_ID,
+        databaseId: ACTIVE_FIRESTORE_DATABASE_ID,
+        emailVerified: fbUser.emailVerified,
+      });
+      return { ok: false, code: readCode, permissionDenied: true };
+    }
+    // Transient network / unavailable error during server read — continue to write attempt or fallback
+  }
+
+  try {
     const now = new Date().toISOString();
     const email = normalizeInstitutionalEmail(fbUser.email || authUser.email || '');
-    const adminId = (authUser.username || email.split('@')[0] || 'admin').slice(0, 40);
-    const displayName = (authUser.displayName || 'Sessional Committee – Admin').slice(0, 160);
+    const adminId = (
+      existingData?.adminId ||
+      authUser.username ||
+      email.split('@')[0] ||
+      'admin'
+    ).slice(0, 40);
+    const displayName = (
+      existingData?.displayName ||
+      authUser.displayName ||
+      'Sessional Committee – Admin'
+    ).slice(0, 160);
+    const grantedAt = (existingData?.grantedAt || now).slice(0, 64);
 
     await setDoc(adminRef, {
       uid: fbUser.uid,
       email,
       adminId,
       displayName,
-      grantedAt: now,
+      grantedAt,
     });
 
-    logAuthEvent('admin_login', 'ok', { bootstrapAdminDocCreated: true });
-    return { ok: true, created: true, displayName, adminId };
+    logAuthEvent('admin_login', 'ok', {
+      bootstrapAdminDocCreated: !existed,
+      bootstrapAdminWriteVerified: true,
+      databaseId: ACTIVE_FIRESTORE_DATABASE_ID,
+    });
+    return { ok: true, created: !existed, displayName, adminId };
   } catch (err) {
     const code = getFirebaseErrorCode(err);
     const msg = err instanceof Error ? err.message.toLowerCase() : '';
@@ -656,6 +698,10 @@ async function ensureBootstrappedAdminRecord(
     logAuthEvent('admin_login', 'firestore_admin_check_failed', {
       code,
       permissionDenied,
+      projectId: ACTIVE_FIREBASE_PROJECT_ID,
+      databaseId: ACTIVE_FIRESTORE_DATABASE_ID,
+      emailVerified: fbUser.emailVerified,
+      existed,
     });
     return { ok: false, code, permissionDenied };
   }

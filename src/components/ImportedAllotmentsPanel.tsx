@@ -639,14 +639,14 @@ export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = (
       setPendingPlan(null);
       const removedNote =
         report.removedInvalidAllocationsCount > 0
-          ? ` Removed ${report.removedInvalidAllocationsCount} previously imported Practical / Research Project record(s).`
+          ? ` Cleaned ${report.removedInvalidAllocationsCount} stale non-eligible record(s).`
           : '';
       setBanner({
         type: report.failedWritesCount > 0 ? 'warning' : 'success',
         message:
           report.failedWritesCount > 0
-            ? `Reconciled ${report.verifiedPersistedCount} / ${report.eligibleTheoryRowsCount} eligible Theory subject allotments (${report.failedWritesCount} write error(s)). Excluded ${report.excludedPracticalCount} practical & ${report.excludedResearchProjectCount} Research Project row(s).${removedNote}`
-            : `Verified ${report.verifiedPersistedCount} / ${report.eligibleTheoryRowsCount} eligible Theory subject allotments (${report.automaticallyMatchedCount} auto-matched to Academic Curriculum, ${report.excludedPracticalCount} practical & ${report.excludedResearchProjectCount} Research Project excluded, ${report.newAllocationsCreatedCount} new, ${report.existingAllocationsMatchedCount} existing matched).${removedNote} Unpublished records remain hidden from Faculty Portal until confirmed and published.`,
+            ? `Reconciled ${report.verifiedPersistedCount} / ${report.eligibleTheoryRowsCount} eligible Theory subject allotments (${report.failedWritesCount} write error(s)).${removedNote}`
+            : `Verified ${report.verifiedPersistedCount} / ${report.eligibleTheoryRowsCount} eligible Theory subject allotments (${report.automaticallyMatchedCount} auto-matched to Academic Curriculum, ${report.newAllocationsCreatedCount} new, ${report.existingAllocationsMatchedCount} existing matched).${removedNote} Unpublished records remain hidden from Faculty Portal until confirmed and published.`,
       });
     } catch (err) {
       setBanner({
@@ -1241,9 +1241,8 @@ export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = (
             </h3>
           </div>
           <p className="text-[12.5px] text-[#64748B] leading-relaxed">
-            Automatically matches eligible Theory subjects to Academic Curriculum, excludes
-            Practical subjects and Research Project from Faculty Allocation, and keeps unpublished
-            records hidden from Faculty Portal until published.
+            Automatically matches eligible Theory subjects to Academic Curriculum and keeps
+            unpublished records hidden from Faculty Portal until published.
           </p>
         </div>
 
@@ -1356,7 +1355,7 @@ export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = (
             </button>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
             <div className="glass-subsurface rounded-xl p-3">
               <p className="text-[11px] font-medium text-[#64748B]">Total Rows Processed</p>
               <p className="text-lg font-bold font-mono-num text-[#172554] mt-0.5">
@@ -1368,13 +1367,6 @@ export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = (
               <p className="text-lg font-bold font-mono-num text-emerald-700 mt-0.5">
                 {reconciliationReport.automaticallyMatchedCount} /{' '}
                 {reconciliationReport.eligibleTheoryRowsCount}
-              </p>
-            </div>
-            <div className="glass-subsurface rounded-xl p-3">
-              <p className="text-[11px] font-medium text-[#64748B]">Excluded Practical / RP</p>
-              <p className="text-lg font-bold font-mono-num text-[#64748B] mt-0.5">
-                {reconciliationReport.excludedPracticalCount} /{' '}
-                {reconciliationReport.excludedResearchProjectCount}
               </p>
             </div>
             <div className="glass-subsurface rounded-xl p-3">
@@ -1688,8 +1680,7 @@ export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = (
             <span className="font-mono text-[12px] text-[#172554]">
               ExamSuite_Faculty_Import_Data.json
             </span>{' '}
-            with automatic Academic Curriculum matching and strict exclusion of Practical subjects
-            and Research Project.
+            with automatic Academic Curriculum matching.
           </p>
           <div className="pt-1 flex flex-wrap items-center justify-center gap-2">
             <button
@@ -2267,18 +2258,6 @@ export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = (
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-[#64748B]">Excluded – Practical Subject</span>
-                  <span className="font-mono-num font-semibold text-[#64748B]">
-                    {pendingPlan.plan.excludedPracticalCount}
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-[#64748B]">Excluded – Research Project</span>
-                  <span className="font-mono-num font-semibold text-[#64748B]">
-                    {pendingPlan.plan.excludedResearchProjectCount}
-                  </span>
-                </div>
-                <div className="flex justify-between">
                   <span className="text-[#64748B]">Allocations awaiting confirmation</span>
                   <span className="font-mono-num font-semibold text-violet-700">
                     {pendingPlan.plan.academicContextConfirmationRequiredCount}
@@ -2310,7 +2289,7 @@ export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = (
                   {pendingPlan.plan.invalidExistingAllocationIdsToDelete.length > 0 && (
                     <div className="flex justify-between">
                       <span className="text-amber-800 font-medium">
-                        Stale Practical / Research Project records to remove
+                        Stale non-eligible records to remove
                       </span>
                       <span className="font-mono-num font-semibold text-amber-800">
                         {pendingPlan.plan.invalidExistingAllocationIdsToDelete.length}
@@ -2319,13 +2298,6 @@ export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = (
                   )}
                 </div>
               </div>
-
-              <p className="text-[12px] text-[#475569] leading-relaxed">
-                Writes persistent <strong>unpublished</strong> allocation records for{' '}
-                <strong>eligible Theory subjects only</strong>. Practical subjects and Research
-                Project are strictly excluded from Faculty Allocation while remaining intact in
-                Academic Curriculum. Faculty Master is never modified.
-              </p>
 
               <div className="flex items-center justify-end gap-2 pt-1">
                 <button

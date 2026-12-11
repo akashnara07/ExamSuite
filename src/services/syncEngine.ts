@@ -54,7 +54,14 @@ import {
   reconcileVerificationRecord,
 } from './alignmentService';
 import { examRepository, generateId } from './db';
-import { auth, db, stripUndefined } from './firebase';
+import {
+  ACTIVE_FIREBASE_PROJECT_ID,
+  ACTIVE_FIRESTORE_DATABASE_ID,
+  auth,
+  BOOTSTRAPPED_ADMIN_EMAIL,
+  db,
+  stripUndefined,
+} from './firebase';
 
 export interface DraftConflictPayload {
   draftId: string;
@@ -118,9 +125,16 @@ function isOnline(): boolean {
   return typeof navigator === 'undefined' ? true : navigator.onLine;
 }
 
+function getFirestoreErrorCode(err: unknown): string {
+  if (err && typeof err === 'object' && 'code' in err) {
+    return String((err as { code?: unknown }).code || 'unknown');
+  }
+  return 'unknown';
+}
+
 function isPermissionDeniedError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
-  const code = 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+  const code = getFirestoreErrorCode(err);
   const message =
     err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
   return (
@@ -131,24 +145,73 @@ function isPermissionDeniedError(err: unknown): boolean {
   );
 }
 
-async function refreshIdTokenForFirestoreWrite(): Promise<{
+interface FirestoreTokenDiagnostic {
   refreshed: boolean;
+  hasCurrentUser: boolean;
   emailVerifiedClaim: boolean;
-}> {
+  emailMatchesBootstrap: boolean;
+  databaseId: string;
+  projectId: string;
+}
+
+async function refreshIdTokenForFirestoreWrite(): Promise<FirestoreTokenDiagnostic> {
   const currentUser = auth.currentUser;
   if (!currentUser) {
-    return { refreshed: false, emailVerifiedClaim: false };
+    return {
+      refreshed: false,
+      hasCurrentUser: false,
+      emailVerifiedClaim: false,
+      emailMatchesBootstrap: false,
+      databaseId: ACTIVE_FIRESTORE_DATABASE_ID,
+      projectId: ACTIVE_FIREBASE_PROJECT_ID,
+    };
   }
   try {
     await currentUser.reload().catch(() => undefined);
     const tokenResult = await currentUser.getIdTokenResult(true);
+    const claimEmail =
+      typeof tokenResult.claims.email === 'string'
+        ? tokenResult.claims.email.trim().toLowerCase()
+        : (currentUser.email || '').trim().toLowerCase();
     return {
       refreshed: true,
+      hasCurrentUser: true,
       emailVerifiedClaim: tokenResult.claims.email_verified === true,
+      emailMatchesBootstrap: claimEmail === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase(),
+      databaseId: ACTIVE_FIRESTORE_DATABASE_ID,
+      projectId: ACTIVE_FIREBASE_PROJECT_ID,
     };
   } catch {
-    return { refreshed: false, emailVerifiedClaim: false };
+    return {
+      refreshed: false,
+      hasCurrentUser: true,
+      emailVerifiedClaim: false,
+      emailMatchesBootstrap:
+        (currentUser.email || '').trim().toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase(),
+      databaseId: ACTIVE_FIRESTORE_DATABASE_ID,
+      projectId: ACTIVE_FIREBASE_PROJECT_ID,
+    };
   }
+}
+
+function formatFirestoreWriteError(
+  err: unknown,
+  path: string,
+  tokenState?: FirestoreTokenDiagnostic
+): string {
+  const code = getFirestoreErrorCode(err);
+  const baseMessage = err instanceof Error ? err.message : String(err || 'Firestore write failed.');
+  if (!isPermissionDeniedError(err)) {
+    return `[${code}] (${path}): ${baseMessage}`;
+  }
+  const hints: string[] = [];
+  if (tokenState && !tokenState.hasCurrentUser) {
+    hints.push('No active Firebase Auth session');
+  } else if (tokenState && !tokenState.emailVerifiedClaim) {
+    hints.push('ID token email_verified claim is false — sign out and sign in again');
+  }
+  const hintSuffix = hints.length > 0 ? ` — ${hints.join('; ')}` : '';
+  return `[${code}] (${path}, db=${ACTIVE_FIRESTORE_DATABASE_ID}): ${baseMessage}${hintSuffix}`;
 }
 
 async function executeWithPermissionRetry<T>(
@@ -171,13 +234,166 @@ async function executeWithPermissionRetry<T>(
       if (isPermissionDeniedError(retryErr)) {
         console.warn('[ExamSuite Firestore]', {
           stage: 'write_permission_denied',
+          code: getFirestoreErrorCode(retryErr),
           path: contextPath,
+          projectId: tokenState.projectId,
+          databaseId: tokenState.databaseId,
+          hasCurrentUser: tokenState.hasCurrentUser,
           emailVerifiedClaim: tokenState.emailVerifiedClaim,
+          emailMatchesBootstrap: tokenState.emailMatchesBootstrap,
         });
       }
       throw retryErr;
     }
   }
+}
+
+const VALID_ALLOCATION_STATUSES = new Set([
+  'published',
+  'revoked',
+  'imported',
+  'draft',
+  'not_allocated',
+]);
+const VALID_MATCH_STATUSES = new Set([
+  'matched_by_exact_email',
+  'review_no_exact_email_match',
+  'not_allocated',
+  'admin_resolved',
+]);
+
+function clampOptionalString(
+  value: unknown,
+  maxLen: number,
+  preserveNull = false
+): string | null | undefined {
+  if (value === null) return preserveNull ? null : undefined;
+  if (typeof value !== 'string') return undefined;
+  return value.slice(0, maxLen);
+}
+
+/**
+ * Strictly sanitizes a `SubjectAllocation` payload so it is guaranteed to match every
+ * allowlist key, type, range, and enum constraint in `firestore.rules` (`isValidAllocation`).
+ * Strips any legacy/unexpected keys that would otherwise trigger `hasOnly(...)` permission denials.
+ */
+export function sanitizeAllocationForFirestore(rec: SubjectAllocation): SubjectAllocation {
+  const nowIso = new Date().toISOString().slice(0, 64);
+  const rawId = typeof rec.id === 'string' ? rec.id.trim() : '';
+  const safeId =
+    rawId.length >= 1 && rawId.length <= 128 && /^[A-Za-z0-9_.-]+$/.test(rawId)
+      ? rawId
+      : `alloc_${sanitizeFirestoreIdSegment(rec.subjectCode || 'item')}`.slice(0, 128);
+
+  const approved = rec.approved === true;
+  let allocationStatus =
+    typeof rec.allocationStatus === 'string' && VALID_ALLOCATION_STATUSES.has(rec.allocationStatus)
+      ? rec.allocationStatus
+      : undefined;
+  if (!approved && allocationStatus === 'published') {
+    allocationStatus = 'draft';
+  }
+  if (approved && allocationStatus && allocationStatus !== 'published') {
+    allocationStatus = 'published';
+  }
+
+  const safeYear =
+    typeof rec.year === 'number' && Number.isInteger(rec.year) && rec.year >= 1 && rec.year <= 8
+      ? rec.year
+      : undefined;
+  const safeSemester =
+    typeof rec.semester === 'number' &&
+    Number.isInteger(rec.semester) &&
+    rec.semester >= 1 &&
+    rec.semester <= 16
+      ? rec.semester
+      : undefined;
+  const safeCredits =
+    typeof rec.credits === 'number' &&
+    Number.isFinite(rec.credits) &&
+    rec.credits >= 0 &&
+    rec.credits <= 12
+      ? rec.credits
+      : undefined;
+  const safePublishedVersion =
+    typeof rec.publishedVersion === 'number' &&
+    Number.isInteger(rec.publishedVersion) &&
+    rec.publishedVersion >= 1 &&
+    rec.publishedVersion <= 1000
+      ? rec.publishedVersion
+      : undefined;
+
+  const safeImportSource =
+    rec.importSource === 'manual' || rec.importSource === 'institutional_import'
+      ? rec.importSource
+      : undefined;
+  const safeMatchStatus =
+    typeof rec.matchStatus === 'string' && VALID_MATCH_STATUSES.has(rec.matchStatus)
+      ? rec.matchStatus
+      : undefined;
+  const safeCurriculumMappingStatus =
+    rec.curriculumMappingStatus === 'matched' ||
+    rec.curriculumMappingStatus === 'requires_curriculum_mapping'
+      ? rec.curriculumMappingStatus
+      : undefined;
+  const safeAcademicContextStatus =
+    rec.academicContextStatus === 'verified' ||
+    rec.academicContextStatus === 'requires_admin_confirmation'
+      ? rec.academicContextStatus
+      : undefined;
+
+  const safeUpdatedAt =
+    typeof rec.updatedAt === 'string' && rec.updatedAt.trim().length > 0
+      ? rec.updatedAt.trim().slice(0, 64)
+      : nowIso;
+  const safeSubjectCode =
+    typeof rec.subjectCode === 'string' && rec.subjectCode.trim().length > 0
+      ? rec.subjectCode.trim().slice(0, 40)
+      : 'SUBJECT';
+
+  const sanitized: SubjectAllocation = {
+    id: safeId,
+    contextKey: clampOptionalString(rec.contextKey, 128) ?? undefined,
+    programme: clampOptionalString(rec.programme, 120) ?? undefined,
+    regulation: clampOptionalString(rec.regulation, 120) ?? undefined,
+    year: safeYear,
+    semester: safeSemester,
+    department: clampOptionalString(rec.department, 160) ?? undefined,
+    sourceSheet: clampOptionalString(rec.sourceSheet, 120) ?? undefined,
+    facultyProfileId: clampOptionalString(rec.facultyProfileId, 128) ?? undefined,
+    facultyCode: clampOptionalString(rec.facultyCode, 40) ?? undefined,
+    facultyUid: (typeof rec.facultyUid === 'string' ? rec.facultyUid : '').slice(0, 128),
+    facultyEmail: (typeof rec.facultyEmail === 'string' ? rec.facultyEmail : '').slice(0, 254),
+    facultyUsername: (typeof rec.facultyUsername === 'string' ? rec.facultyUsername : '').slice(0, 120),
+    facultyDisplayName: clampOptionalString(rec.facultyDisplayName, 160) ?? undefined,
+    subjectId: (typeof rec.subjectId === 'string' ? rec.subjectId : '').slice(0, 128),
+    subjectCode: safeSubjectCode,
+    subjectName: clampOptionalString(rec.subjectName, 260) ?? undefined,
+    credits: safeCredits,
+    batch: (typeof rec.batch === 'string' ? rec.batch : '').slice(0, 64),
+    academicYear: (typeof rec.academicYear === 'string' ? rec.academicYear : '').slice(0, 40),
+    approved,
+    allocationStatus,
+    publishedVersion: safePublishedVersion,
+    importSource: safeImportSource,
+    importRowKey: clampOptionalString(rec.importRowKey, 128) ?? undefined,
+    importBatchRef: clampOptionalString(rec.importBatchRef, 128) ?? undefined,
+    importedAt: clampOptionalString(rec.importedAt, 64) ?? undefined,
+    matchStatus: safeMatchStatus,
+    sourceFacultyName: clampOptionalString(rec.sourceFacultyName, 160, true),
+    sourceFacultyEmail: clampOptionalString(rec.sourceFacultyEmail, 254, true),
+    matchedFacultyIdSource: clampOptionalString(rec.matchedFacultyIdSource, 40, true),
+    curriculumMappingStatus: safeCurriculumMappingStatus,
+    academicContextStatus: safeAcademicContextStatus,
+    createdBy: clampOptionalString(rec.createdBy, 160) ?? undefined,
+    createdAt: clampOptionalString(rec.createdAt, 64) ?? undefined,
+    updatedBy: clampOptionalString(rec.updatedBy, 160) ?? undefined,
+    updatedAt: safeUpdatedAt,
+    publishedBy: clampOptionalString(rec.publishedBy, 160) ?? undefined,
+    publishedAt: clampOptionalString(rec.publishedAt, 64) ?? undefined,
+  };
+
+  return stripUndefined(sanitized);
 }
 
 /**
@@ -1129,20 +1345,28 @@ export const syncEngine = {
           `Cannot save allocation for ${allocation.subjectCode}: Practical and Research Project subjects are excluded from Faculty Allocation.`
       );
     }
-    await examRepository.saveAllocation(allocation);
+    const sanitizedAllocation = sanitizeAllocationForFirestore(allocation);
+    await examRepository.saveAllocation(sanitizedAllocation);
     if (!isCloudSyncEnabled(user)) return;
     if (!isOnline()) {
-      await queueMutation('allocations', allocation.id, 'upsert', allocation);
+      await queueMutation('allocations', sanitizedAllocation.id, 'upsert', sanitizedAllocation);
       return;
     }
     try {
       await executeWithPermissionRetry(
-        () => setDoc(doc(db, 'allocations', allocation.id), stripUndefined(allocation)),
-        `allocations/${allocation.id}`
+        () => setDoc(doc(db, 'allocations', sanitizedAllocation.id), sanitizedAllocation),
+        `allocations/${sanitizedAllocation.id}`
       );
-      await examRepository.removePendingSync(`allocations:${allocation.id}`);
+      await examRepository.removePendingSync(`allocations:${sanitizedAllocation.id}`);
     } catch (err) {
-      await queueMutation('allocations', allocation.id, 'upsert', allocation, undefined, String(err));
+      await queueMutation(
+        'allocations',
+        sanitizedAllocation.id,
+        'upsert',
+        sanitizedAllocation,
+        undefined,
+        String(err)
+      );
       throw err;
     }
   },
@@ -1168,10 +1392,10 @@ export const syncEngine = {
       throw new Error('Only Sessional Committee administrators can import subject allotments.');
     }
 
-    // Hard Theory-only enforcement before any write
-    const safeRecordsToWrite = recordsToWrite.filter(
-      (rec) => classifyAllocationRecordEligibility(rec, null).eligible
-    );
+    // Hard Theory-only enforcement + strict Firestore schema sanitization before any write
+    const safeRecordsToWrite = recordsToWrite
+      .filter((rec) => classifyAllocationRecordEligibility(rec, null).eligible)
+      .map((rec) => sanitizeAllocationForFirestore(rec));
 
     const writtenIds: string[] = [];
     const failedWrites: {
@@ -1186,8 +1410,9 @@ export const syncEngine = {
     const online = isOnline();
 
     // Ensure Firestore receives a fresh verified ID token before committing bulk Admin writes
+    let tokenState: FirestoreTokenDiagnostic | undefined;
     if (cloudEnabled && online) {
-      await refreshIdTokenForFirestoreWrite();
+      tokenState = await refreshIdTokenForFirestoreWrite();
     }
 
     // 1. Delete any stale invalid Practical / Research Project allocations first
@@ -1237,7 +1462,7 @@ export const syncEngine = {
       }
     }
 
-    // 2. Write eligible Theory allocation records
+    // 2. Write eligible Theory allocation records (idempotent deterministic IDs — zero duplicates)
     if (safeRecordsToWrite.length > 0) {
       if (cloudEnabled && online) {
         const CHUNK_SIZE = 40;
@@ -1247,7 +1472,7 @@ export const syncEngine = {
             await executeWithPermissionRetry(async () => {
               const batch = writeBatch(db);
               for (const rec of chunk) {
-                batch.set(doc(db, 'allocations', rec.id), stripUndefined(rec));
+                batch.set(doc(db, 'allocations', rec.id), rec);
               }
               await batch.commit();
             }, `allocations/batch_set(${chunk.length})`);
@@ -1258,17 +1483,17 @@ export const syncEngine = {
             }
           } catch {
             for (const rec of chunk) {
+              const docPath = `allocations/${rec.id}`;
               try {
                 await executeWithPermissionRetry(
-                  () => setDoc(doc(db, 'allocations', rec.id), stripUndefined(rec)),
-                  `allocations/${rec.id}`
+                  () => setDoc(doc(db, 'allocations', rec.id), rec),
+                  docPath
                 );
                 await examRepository.saveAllocation(rec);
                 await examRepository.removePendingSync(`allocations:${rec.id}`);
                 writtenIds.push(rec.id);
               } catch (docErr) {
-                const msg =
-                  docErr instanceof Error ? docErr.message : 'Firestore write rejected.';
+                const msg = formatFirestoreWriteError(docErr, docPath, tokenState);
                 failedWrites.push({
                   allocationId: rec.id,
                   courseCode: rec.subjectCode,
@@ -1659,7 +1884,10 @@ export const syncEngine = {
           await queueMutation('allocations', staleId, 'delete');
         } else {
           try {
-            await deleteDoc(doc(db, 'allocations', staleId));
+            await executeWithPermissionRetry(
+              () => deleteDoc(doc(db, 'allocations', staleId)),
+              `allocations/${staleId}`
+            );
             await examRepository.removePendingSync(`allocations:${staleId}`);
           } catch (err) {
             await queueMutation('allocations', staleId, 'delete', undefined, undefined, String(err));
@@ -1667,14 +1895,18 @@ export const syncEngine = {
         }
       }
       for (const rec of publishedAllocations) {
+        const cleanRec = sanitizeAllocationForFirestore(rec);
         if (!isOnline()) {
-          await queueMutation('allocations', rec.id, 'upsert', rec);
+          await queueMutation('allocations', cleanRec.id, 'upsert', cleanRec);
         } else {
           try {
-            await setDoc(doc(db, 'allocations', rec.id), stripUndefined(rec));
-            await examRepository.removePendingSync(`allocations:${rec.id}`);
+            await executeWithPermissionRetry(
+              () => setDoc(doc(db, 'allocations', cleanRec.id), cleanRec),
+              `allocations/${cleanRec.id}`
+            );
+            await examRepository.removePendingSync(`allocations:${cleanRec.id}`);
           } catch (err) {
-            await queueMutation('allocations', rec.id, 'upsert', rec, undefined, String(err));
+            await queueMutation('allocations', cleanRec.id, 'upsert', cleanRec, undefined, String(err));
           }
         }
       }
@@ -1950,15 +2182,19 @@ export const syncEngine = {
         await queueMutation('allocations', updatedAllocation.id, 'upsert', updatedAllocation);
         await queueMutation('allocationHistory', historyRecord.id, 'upsert', historyRecord);
       } else {
+        const cleanUpdated = sanitizeAllocationForFirestore(updatedAllocation);
         try {
-          await setDoc(doc(db, 'allocations', updatedAllocation.id), stripUndefined(updatedAllocation));
-          await examRepository.removePendingSync(`allocations:${updatedAllocation.id}`);
+          await executeWithPermissionRetry(
+            () => setDoc(doc(db, 'allocations', cleanUpdated.id), cleanUpdated),
+            `allocations/${cleanUpdated.id}`
+          );
+          await examRepository.removePendingSync(`allocations:${cleanUpdated.id}`);
         } catch (err) {
           await queueMutation(
             'allocations',
-            updatedAllocation.id,
+            cleanUpdated.id,
             'upsert',
-            updatedAllocation,
+            cleanUpdated,
             undefined,
             String(err)
           );
@@ -2158,14 +2394,18 @@ export const syncEngine = {
 
     if (isCloudSyncEnabled(adminUser)) {
       for (const rec of unpublishedAllocations) {
+        const cleanRec = sanitizeAllocationForFirestore(rec);
         if (!isOnline()) {
-          await queueMutation('allocations', rec.id, 'upsert', rec);
+          await queueMutation('allocations', cleanRec.id, 'upsert', cleanRec);
         } else {
           try {
-            await setDoc(doc(db, 'allocations', rec.id), stripUndefined(rec));
-            await examRepository.removePendingSync(`allocations:${rec.id}`);
+            await executeWithPermissionRetry(
+              () => setDoc(doc(db, 'allocations', cleanRec.id), cleanRec),
+              `allocations/${cleanRec.id}`
+            );
+            await examRepository.removePendingSync(`allocations:${cleanRec.id}`);
           } catch (err) {
-            await queueMutation('allocations', rec.id, 'upsert', rec, undefined, String(err));
+            await queueMutation('allocations', cleanRec.id, 'upsert', cleanRec, undefined, String(err));
           }
         }
       }
@@ -2444,7 +2684,10 @@ export const syncEngine = {
           await queueMutation('allocations', staleId, 'delete');
         } else {
           try {
-            await deleteDoc(doc(db, 'allocations', staleId));
+            await executeWithPermissionRetry(
+              () => deleteDoc(doc(db, 'allocations', staleId)),
+              `allocations/${staleId}`
+            );
           } catch (err) {
             await queueMutation('allocations', staleId, 'delete', undefined, undefined, String(err));
           }
@@ -2452,14 +2695,18 @@ export const syncEngine = {
       }
 
       for (const rec of publishedAllocations) {
+        const cleanRec = sanitizeAllocationForFirestore(rec);
         if (!isOnline()) {
-          await queueMutation('allocations', rec.id, 'upsert', rec);
+          await queueMutation('allocations', cleanRec.id, 'upsert', cleanRec);
         } else {
           try {
-            await setDoc(doc(db, 'allocations', rec.id), stripUndefined(rec));
-            await examRepository.removePendingSync(`allocations:${rec.id}`);
+            await executeWithPermissionRetry(
+              () => setDoc(doc(db, 'allocations', cleanRec.id), cleanRec),
+              `allocations/${cleanRec.id}`
+            );
+            await examRepository.removePendingSync(`allocations:${cleanRec.id}`);
           } catch (err) {
-            await queueMutation('allocations', rec.id, 'upsert', rec, undefined, String(err));
+            await queueMutation('allocations', cleanRec.id, 'upsert', cleanRec, undefined, String(err));
           }
         }
       }

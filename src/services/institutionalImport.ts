@@ -490,7 +490,26 @@ export function parseRfc4180Csv(csvText: string): {
 }
 
 /**
- * Validates parsed JSON structure to ensure required arrays exist.
+ * Returns true only when a raw imported allocation row represents an eligible Theory subject.
+ * Practical subjects, Research Project courses, and other non-Theory entries are silently skipped
+ * before validation, preview, reconciliation, and Firestore persistence.
+ */
+function isEligibleRawAllocationRow(row: {
+  course_code?: string;
+  course_name?: string;
+  category?: string;
+  classification?: string;
+}): boolean {
+  return classifyAllocationSubjectEligibility({
+    courseCode: row.course_code,
+    courseName: row.course_name,
+    category: row.classification || row.category,
+  }).eligible;
+}
+
+/**
+ * Validates parsed JSON structure to ensure required arrays exist and silently removes
+ * any Practical, Research Project, or non-Theory entries before downstream processing.
  */
 export function parseInstitutionalImportJson(rawText: string): InstitutionalImportJson {
   let parsed: unknown;
@@ -511,11 +530,14 @@ export function parseInstitutionalImportJson(rawText: string): InstitutionalImpo
   if (!Array.isArray(obj.faculty_allocations)) {
     throw new Error('Import JSON is missing the "faculty_allocations" array.');
   }
+  const eligibleAllocations = obj.faculty_allocations.filter((row) =>
+    isEligibleRawAllocationRow(row as RawFacultyAllocationImportRecord)
+  );
   return {
     source_files: Array.isArray(obj.source_files) ? obj.source_files.map(String) : [],
     notes: Array.isArray(obj.notes) ? obj.notes.map(String) : [],
     faculty_master: obj.faculty_master,
-    faculty_allocations: obj.faculty_allocations,
+    faculty_allocations: eligibleAllocations,
   };
 }
 
@@ -635,6 +657,24 @@ export async function parseFacultyAllocationExcelFile(
       ]);
       if (!courseCode && !courseName) continue;
 
+      const rowCategory = pickCell(rowObj, [
+        'classification',
+        'course_type',
+        'subject_type',
+        'type',
+        'category',
+      ]);
+      // Silently skip Practical subjects, Research Project, and non-Theory rows before validation & preview
+      if (
+        !classifyAllocationSubjectEligibility({
+          courseCode,
+          courseName,
+          category: rowCategory,
+        }).eligible
+      ) {
+        continue;
+      }
+
       const department =
         pickCell(rowObj, ['department', 'dept', 'department_name']) || worksheet.name.trim();
       const programme = pickCell(rowObj, ['programme', 'program', 'degree']);
@@ -725,7 +765,7 @@ export async function parseFacultyAllocationExcelFile(
 
   if (allocations.length === 0) {
     throw new Error(
-      `No Faculty Allocation rows were found in "${file.name}". Ensure the worksheet includes a "Course Code" (or "Subject Code") column header.`
+      `No eligible Theory Faculty Allocation rows were found in "${file.name}". Ensure the worksheet includes a "Course Code" (or "Subject Code") column header.`
     );
   }
 
@@ -835,21 +875,24 @@ export function validateImportSources(
   const checks: CrossValidationCheckItem[] = [];
   const discrepancies: string[] = [];
 
+  const eligibleJsonAllocations = jsonData.faculty_allocations.filter((r) =>
+    isEligibleRawAllocationRow(r)
+  );
   const jsonFacultyIds = new Set(
     jsonData.faculty_master.map((r) => facultyIdKey(r.faculty_id)).filter(Boolean)
   );
-  const jsonReviewRows = jsonData.faculty_allocations.filter(
+  const jsonReviewRows = eligibleJsonAllocations.filter(
     (r) =>
       r.match_status.trim().toLowerCase() === 'review_no_exact_email_match' ||
       (r.allocation_status.trim().toLowerCase() !== 'not_allocated' &&
         !normalizeFacultyId(r.matched_faculty_id))
   );
-  const jsonNotAllocatedRows = jsonData.faculty_allocations.filter(
+  const jsonNotAllocatedRows = eligibleJsonAllocations.filter(
     (r) =>
       r.allocation_status.trim().toLowerCase() === 'not_allocated' ||
       r.match_status.trim().toLowerCase() === 'not_allocated'
   );
-  const jsonMatchedRows = jsonData.faculty_allocations.filter(
+  const jsonMatchedRows = eligibleJsonAllocations.filter(
     (r) =>
       r.allocation_status.trim().toLowerCase() !== 'not_allocated' &&
       Boolean(normalizeFacultyId(r.matched_faculty_id))
@@ -931,16 +974,17 @@ export function validateImportSources(
     });
   }
 
-  // 4. Cross-check Faculty Allocation CSV
+  // 4. Cross-check Faculty Allocation CSV (silently excluding any non-Theory rows before validation)
   let csvAllocationCount: number | null = null;
   if (facultyAllocationCsvText) {
     const parsed = parseRfc4180Csv(facultyAllocationCsvText);
-    csvAllocationCount = parsed.rows.length;
+    const eligibleCsvRows = parsed.rows.filter((r) => isEligibleRawAllocationRow(r));
+    csvAllocationCount = eligibleCsvRows.length;
     let fieldMismatchCount = 0;
-    if (csvAllocationCount === jsonData.faculty_allocations.length) {
-      for (let i = 0; i < parsed.rows.length; i++) {
-        const csvRow = parsed.rows[i];
-        const jsonRow = jsonData.faculty_allocations[i];
+    if (csvAllocationCount === eligibleJsonAllocations.length) {
+      for (let i = 0; i < eligibleCsvRows.length; i++) {
+        const csvRow = eligibleCsvRows[i];
+        const jsonRow = eligibleJsonAllocations[i];
         if (
           normalizeCourseCodeKey(csvRow.course_code) !==
             normalizeCourseCodeKey(jsonRow.course_code) ||
@@ -952,10 +996,10 @@ export function validateImportSources(
       }
     }
     const passed =
-      csvAllocationCount === jsonData.faculty_allocations.length && fieldMismatchCount === 0;
+      csvAllocationCount === eligibleJsonAllocations.length && fieldMismatchCount === 0;
     if (!passed) {
       discrepancies.push(
-        `Faculty Allocation CSV (${csvAllocationCount} rows, ${fieldMismatchCount} mismatches) differs from JSON (${jsonData.faculty_allocations.length} rows).`
+        `Faculty Allocation CSV (${csvAllocationCount} rows, ${fieldMismatchCount} mismatches) differs from JSON (${eligibleJsonAllocations.length} rows).`
       );
     }
     checks.push({
@@ -964,7 +1008,7 @@ export function validateImportSources(
       passed,
       detail: passed
         ? `Exact parity verified: all ${csvAllocationCount} course codes, matched Faculty IDs, and match statuses match JSON.`
-        : `Found discrepancy between JSON (${jsonData.faculty_allocations.length}) and Allocation CSV (${csvAllocationCount}, ${fieldMismatchCount} row diffs).`,
+        : `Found discrepancy between JSON (${eligibleJsonAllocations.length}) and Allocation CSV (${csvAllocationCount}, ${fieldMismatchCount} row diffs).`,
     });
   } else {
     checks.push({
@@ -975,13 +1019,14 @@ export function validateImportSources(
     });
   }
 
-  // 5. Cross-check Allocation Review CSV
+  // 5. Cross-check Allocation Review CSV (silently excluding any non-Theory rows before validation)
   let csvReviewCount: number | null = null;
   if (allocationReviewCsvText) {
     const parsed = parseRfc4180Csv(allocationReviewCsvText);
-    csvReviewCount = parsed.rows.length;
+    const eligibleReviewCsvRows = parsed.rows.filter((r) => isEligibleRawAllocationRow(r));
+    csvReviewCount = eligibleReviewCsvRows.length;
     const csvReviewCodes = new Set(
-      parsed.rows.map((r) => normalizeCourseCodeKey(r.course_code)).filter(Boolean)
+      eligibleReviewCsvRows.map((r) => normalizeCourseCodeKey(r.course_code)).filter(Boolean)
     );
     const jsonReviewCodes = new Set(
       jsonReviewRows.map((r) => normalizeCourseCodeKey(r.course_code)).filter(Boolean)
@@ -1018,7 +1063,7 @@ export function validateImportSources(
     overallValid: discrepancies.length === 0,
     jsonFacultyCount: jsonData.faculty_master.length,
     csvFacultyCount,
-    jsonAllocationCount: jsonData.faculty_allocations.length,
+    jsonAllocationCount: eligibleJsonAllocations.length,
     csvAllocationCount,
     jsonReviewCount: jsonReviewRows.length,
     csvReviewCount,
@@ -1276,16 +1321,12 @@ export function buildAllocationImportPreview(
   }
   const profileById = new Map(existingProfiles.map((p) => [p.id, p]));
 
-  const courseCodeCounts = new Map<string, number>();
-  for (const raw of rawAllocations) {
-    const ck = normalizeCourseCodeKey(raw.course_code);
-    if (ck) courseCodeCounts.set(ck, (courseCodeCounts.get(ck) ?? 0) + 1);
-  }
-  const duplicateCourseCodes = Array.from(courseCodeCounts.entries())
-    .filter(([, count]) => count > 1)
-    .map(([code]) => code);
+  // Silently skip Practical, Research Project, and non-Theory rows before preview & validation
+  const preFilteredRawAllocations = rawAllocations.filter((raw) =>
+    isEligibleRawAllocationRow(raw)
+  );
 
-  const rows: AllocationImportPreviewRow[] = rawAllocations.map((raw, idx) => {
+  const allMappedRows: AllocationImportPreviewRow[] = preFilteredRawAllocations.map((raw, idx) => {
     const courseCode = (raw.course_code || '').trim();
     const normalizedCourseCode = normalizeCourseCodeKey(courseCode);
     const compactCourseCode = canonicalCompactCourseCode(courseCode);
@@ -1401,7 +1442,27 @@ export function buildAllocationImportPreview(
     };
   });
 
-  const eligibleRows = rows.filter((r) => r.eligibility.eligible);
+  // Also silently drop any row resolved via Academic Curriculum to Practical / Project / non-Theory
+  const eligibleRows = allMappedRows
+    .filter((r) => r.eligibility.eligible)
+    .map((r, i) => ({
+      ...r,
+      rowIndex: i + 1,
+    }));
+
+  const courseCodeCounts = new Map<string, number>();
+  for (const row of eligibleRows) {
+    if (row.normalizedCourseCode) {
+      courseCodeCounts.set(
+        row.normalizedCourseCode,
+        (courseCodeCounts.get(row.normalizedCourseCode) ?? 0) + 1
+      );
+    }
+  }
+  const duplicateCourseCodes = Array.from(courseCodeCounts.entries())
+    .filter(([, count]) => count > 1)
+    .map(([code]) => code);
+
   const automaticallyMatchedTheoryCount = eligibleRows.filter(
     (r) => r.curriculumStatus === 'automatically_matched' || r.curriculumStatus === 'manually_mapped'
   ).length;
@@ -1410,32 +1471,23 @@ export function buildAllocationImportPreview(
       r.curriculumStatus === 'requires_curriculum_entry' ||
       r.curriculumStatus === 'ambiguous_context'
   ).length;
-  const excludedPracticalCount = rows.filter(
-    (r) => r.curriculumStatus === 'excluded_practical'
-  ).length;
-  const excludedResearchProjectCount = rows.filter(
-    (r) => r.curriculumStatus === 'excluded_research_project'
-  ).length;
-  const excludedNonTheoryCount = rows.filter(
-    (r) => r.curriculumStatus === 'excluded_non_theory'
-  ).length;
   const awaitingConfirmationCount = eligibleRows.filter(
     (r) => r.awaitingAdminConfirmation
   ).length;
 
   return {
-    rows,
-    totalCount: rows.length,
-    totalRowsProcessed: rows.length,
+    rows: eligibleRows,
+    totalCount: eligibleRows.length,
+    totalRowsProcessed: eligibleRows.length,
     matchedCount: eligibleRows.filter((r) => r.category === 'matched').length,
     reviewRequiredCount: eligibleRows.filter((r) => r.category === 'review_required').length,
     notAllocatedCount: eligibleRows.filter((r) => r.category === 'not_allocated').length,
     eligibleTheoryCount: eligibleRows.length,
     automaticallyMatchedTheoryCount,
     unmatchedTheoryCount,
-    excludedPracticalCount,
-    excludedResearchProjectCount,
-    excludedNonTheoryCount,
+    excludedPracticalCount: 0,
+    excludedResearchProjectCount: 0,
+    excludedNonTheoryCount: 0,
     awaitingConfirmationCount,
     duplicateCourseCodes,
   };
@@ -2156,9 +2208,58 @@ export function auditPersistedAllocations(params: {
   const invalidNonTheoryAllocations: SubjectAllocation[] = [];
   const autoLinkedTheoryUpdates: SubjectAllocation[] = [];
 
+  // Index curriculum subjects by canonical compact code and regulation-stripped base code
+  // so unlinked legacy allocations can be checked precisely against curriculum classification.
+  const subjectsByCompactCode = new Map<string, Subject[]>();
+  const subjectsByBaseCode = new Map<string, Subject[]>();
+  for (const sub of subjects) {
+    const compact = canonicalCompactCourseCode(sub.code);
+    if (compact) {
+      const list = subjectsByCompactCode.get(compact) ?? [];
+      list.push(sub);
+      subjectsByCompactCode.set(compact, list);
+      const { baseCode } = extractRegulationPrefixedCode(compact);
+      if (baseCode) {
+        const bList = subjectsByBaseCode.get(baseCode) ?? [];
+        bList.push(sub);
+        subjectsByBaseCode.set(baseCode, bList);
+      }
+    }
+  }
+
+  const resolveCurriculumSubjectByCode = (codeRaw?: string | null): Subject | null => {
+    const compact = canonicalCompactCourseCode(codeRaw);
+    if (!compact) return null;
+    const exactMatches = subjectsByCompactCode.get(compact) ?? [];
+    if (exactMatches.length > 0) {
+      const nonTheory = exactMatches.find((s) => s.classification !== 'Theory');
+      if (nonTheory) return nonTheory;
+      if (exactMatches.length === 1) return exactMatches[0];
+    }
+    const { baseCode } = extractRegulationPrefixedCode(compact);
+    if (baseCode) {
+      const baseMatches = subjectsByBaseCode.get(baseCode) ?? [];
+      if (baseMatches.length > 0 && baseMatches.every((s) => s.classification !== 'Theory')) {
+        return baseMatches[0];
+      }
+    }
+    return null;
+  };
+
   for (const alloc of allocations) {
-    const linkedSub = alloc.subjectId ? subjectById.get(alloc.subjectId) ?? null : null;
-    const elig = classifyAllocationRecordEligibility(alloc, linkedSub);
+    const directLinkedSub = alloc.subjectId ? subjectById.get(alloc.subjectId) ?? null : null;
+    const codeLinkedSub =
+      directLinkedSub ??
+      resolveCurriculumSubjectByCode(alloc.subjectCode) ??
+      resolveCurriculumSubjectByCode(alloc.importRowKey);
+    const elig = classifyAllocationRecordEligibility(
+      {
+        subjectId: alloc.subjectId,
+        subjectCode: alloc.subjectCode || alloc.importRowKey || '',
+        subjectName: alloc.subjectName,
+      },
+      codeLinkedSub
+    );
 
     if (!elig.eligible) {
       if (elig.exclusionCategory === 'research_project') {
@@ -2174,7 +2275,7 @@ export function auditPersistedAllocations(params: {
     // Check if an existing valid Theory allocation is missing curriculum linkage or official metadata
     const needsLink =
       !alloc.subjectId ||
-      !linkedSub ||
+      !directLinkedSub ||
       alloc.curriculumMappingStatus === 'requires_curriculum_mapping';
 
     if (needsLink && subjects.length > 0) {
@@ -2212,9 +2313,9 @@ export function auditPersistedAllocations(params: {
           subjectId: sub.id,
           subjectCode: sub.code.slice(0, 40),
           subjectName: sub.name.slice(0, 260),
-          programme: alloc.programme?.trim() || sub.programme,
-          regulation: alloc.regulation?.trim() || sub.regulation,
-          academicYear: alloc.academicYear?.trim() || sub.academicYear,
+          programme: (alloc.programme?.trim() || sub.programme || '').slice(0, 120) || undefined,
+          regulation: (alloc.regulation?.trim() || sub.regulation || '').slice(0, 120) || undefined,
+          academicYear: (alloc.academicYear?.trim() || sub.academicYear || '').slice(0, 40),
           year: alloc.year ?? sub.year,
           semester: alloc.semester ?? sub.semester,
           credits: sub.credits,
@@ -2232,13 +2333,16 @@ export function auditPersistedAllocations(params: {
   // Strip any invalid Practical / Research Project entries from AllocationDrafts
   const cleanedDrafts: AllocationDraft[] = [];
   for (const draft of allocationDrafts) {
-    const validEntries = draft.entries.filter((e) =>
-      classifyAllocationSubjectEligibility({
-        subject: subjectById.get(e.subjectId) ?? null,
+    const validEntries = draft.entries.filter((e) => {
+      const linked =
+        (e.subjectId ? subjectById.get(e.subjectId) : undefined) ??
+        resolveCurriculumSubjectByCode(e.subjectCode);
+      return classifyAllocationSubjectEligibility({
+        subject: linked,
         courseCode: e.subjectCode,
         courseName: e.subjectName,
-      }).eligible
-    );
+      }).eligible;
+    });
     if (validEntries.length !== draft.entries.length) {
       cleanedDrafts.push({
         ...draft,
@@ -2578,46 +2682,85 @@ export function prepareAllInstitutionalAllocationsForPersistence(params: {
         .trim()
         .slice(0, 160);
 
+    const rawExistingId = (existingImported?.id || '').trim();
+    const safeDocId =
+      rawExistingId.length >= 1 &&
+      rawExistingId.length <= 128 &&
+      /^[A-Za-z0-9_.-]+$/.test(rawExistingId)
+        ? rawExistingId
+        : docId;
+    const safeContextKey = (existingImported?.contextKey || '').trim().slice(0, 128) || undefined;
+    const safeProgramme = resolvedProgramme.trim().slice(0, 120) || undefined;
+    const safeRegulation = resolvedRegulation.trim().slice(0, 120) || undefined;
+    const safeAcademicYear = resolvedAcademicYear.trim().slice(0, 40);
+    const safeBatch = resolvedBatch.trim().slice(0, 64);
+    const safeYear =
+      typeof resolvedYear === 'number' &&
+      Number.isInteger(resolvedYear) &&
+      resolvedYear >= 1 &&
+      resolvedYear <= 8
+        ? resolvedYear
+        : undefined;
+    const safeSemester =
+      typeof resolvedSemester === 'number' &&
+      Number.isInteger(resolvedSemester) &&
+      resolvedSemester >= 1 &&
+      resolvedSemester <= 16
+        ? resolvedSemester
+        : undefined;
+    const rawCredits = matchedSubject?.credits;
+    const safeCredits =
+      typeof rawCredits === 'number' &&
+      Number.isFinite(rawCredits) &&
+      rawCredits >= 0 &&
+      rawCredits <= 12
+        ? rawCredits
+        : undefined;
+
     const nextRecord: SubjectAllocation = {
-      id: existingImported?.id || docId,
-      contextKey: existingImported?.contextKey,
-      programme: resolvedProgramme || undefined,
-      regulation: resolvedRegulation || undefined,
-      year: resolvedYear,
-      semester: resolvedSemester,
+      id: safeDocId,
+      contextKey: safeContextKey,
+      programme: safeProgramme,
+      regulation: safeRegulation,
+      year: safeYear,
+      semester: safeSemester,
       department,
-      sourceSheet: (row.sourceSheet || existingImported?.sourceSheet || '').trim().slice(0, 120) || undefined,
-      facultyProfileId: resolvedProfile?.id || undefined,
-      facultyCode: canonicalCode || undefined,
+      sourceSheet:
+        (row.sourceSheet || existingImported?.sourceSheet || '').trim().slice(0, 120) || undefined,
+      facultyProfileId: resolvedProfile?.id ? resolvedProfile.id.trim().slice(0, 128) : undefined,
+      facultyCode: canonicalCode ? canonicalCode.slice(0, 40) : undefined,
       facultyUid: resolvedProfile
-        ? buildDeterministicFacultyUid(canonicalCode || resolvedProfile.username, resolvedProfile.authUid)
+        ? buildDeterministicFacultyUid(
+            canonicalCode || resolvedProfile.username,
+            resolvedProfile.authUid
+          ).slice(0, 128)
         : '',
       facultyEmail: resolvedProfile ? resolvedProfile.email.toLowerCase().slice(0, 254) : '',
-      facultyUsername: canonicalCode || '',
+      facultyUsername: canonicalCode ? canonicalCode.slice(0, 80) : '',
       facultyDisplayName: resolvedProfile ? resolvedProfile.fullName.slice(0, 160) : undefined,
-      subjectId: matchedSubject?.id || '',
+      subjectId: (matchedSubject?.id || '').trim().slice(0, 128),
       subjectCode: (matchedSubject?.code || row.courseCode).trim().slice(0, 40),
       subjectName: (matchedSubject?.name || row.courseName || row.courseCode).trim().slice(0, 260),
-      credits: matchedSubject?.credits,
-      batch: resolvedBatch,
-      academicYear: resolvedAcademicYear,
+      credits: safeCredits,
+      batch: safeBatch,
+      academicYear: safeAcademicYear,
       // Strictly unpublished until Admin confirms context and explicitly publishes
       approved: false,
       allocationStatus,
       importSource: 'institutional_import',
       importRowKey: row.normalizedCourseCode.slice(0, 128),
       importBatchRef: importBatchRef.slice(0, 128),
-      importedAt: existingImported?.importedAt || now,
+      importedAt: (existingImported?.importedAt || now).slice(0, 64),
       matchStatus,
       sourceFacultyName: row.facultyNameSource ? row.facultyNameSource.slice(0, 160) : null,
       sourceFacultyEmail: row.facultyEmailSource ? row.facultyEmailSource.slice(0, 254) : null,
       matchedFacultyIdSource: row.matchedFacultyId ? row.matchedFacultyId.slice(0, 40) : null,
       curriculumMappingStatus,
       academicContextStatus,
-      createdBy: existingImported?.createdBy || actor,
-      createdAt: existingImported?.createdAt || now,
-      updatedBy: actor,
-      updatedAt: now,
+      createdBy: (existingImported?.createdBy || actor).slice(0, 160),
+      createdAt: (existingImported?.createdAt || now).slice(0, 64),
+      updatedBy: actor.slice(0, 160),
+      updatedAt: now.slice(0, 64),
     };
 
     // Update counters

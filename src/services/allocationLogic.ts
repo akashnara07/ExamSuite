@@ -123,27 +123,49 @@ export function classifyAllocationSubjectEligibility(input: {
 }): AllocationSubjectEligibilityResult {
   const sub = input.subject ?? null;
   const rawCode = (sub?.code || input.courseCode || '').trim();
-  const compactCode = rawCode.toUpperCase().replace(/[\s\-_/]+/g, '');
+  const compactCode = rawCode.toUpperCase().replace(/[\s\-_/.()]+/g, '');
   const rawName = (sub?.name || input.courseName || '').trim();
   const rawCategory = (sub?.category || input.category || '').trim();
 
-  const isResearchProjectCode = /^(?:\d{2})?[A-Z]{2,5}\d{3}RP(?:$|[A-Z0-9])/i.test(compactCode);
+  const isResearchProjectCode =
+    /^(?:\d{2})?[A-Z]{2,5}\d{3}(?:RP|PW|PR|PROJ)(?:$|[A-Z0-9])/i.test(compactCode) ||
+    /(?:^|\b)R\.?P\.?(?:$|\b)/i.test(rawCode);
   const isResearchProjectName =
-    /\bresearch\s+project\b|\bproject\s+work\b|\bdissertation\b|\bthesis\b/i.test(rawName);
+    /\bresearch\s+project\b|\bproject\s+work\b|\bproject[\s-]+(?:i|ii|1|2)\b|\bmajor\s+project\b|\bminor\s+project\b|\bcapstone\s+project\b|\bdissertation\b|\bthesis\b/i.test(
+      rawName
+    );
+  const isResearchProjectCategory = /\bresearch\s+project\b|\bproject\b|\bdissertation\b/i.test(
+    rawCategory
+  );
 
-  const isPracticalCode = /^(?:\d{2})?[A-Z]{2,5}\d{3}P(?:$|SEC|AEC|VAC|LAB|\d)/i.test(compactCode);
+  const isPracticalCode =
+    /^(?:\d{2})?[A-Z]{2,5}\d{3}P(?:$|SEC|AEC|VAC|LAB|RACT|\d)/i.test(compactCode) ||
+    /LAB$/i.test(compactCode);
   const isPracticalName =
-    /\(\s*practical\s*\)|\bpractical\b|\blaboratory\b|\blab\b/i.test(rawName);
-  const isPracticalCategory = /\bpractical\b|\blaboratory\b/i.test(rawCategory);
+    /\(\s*practicals?\s*\)|\(\s*prac\.?\s*\)|\bpracticals?\b|\bprac\.\s*$|\blaboratory\b|\blaboratories\b|\blab\b|\blab\s+work\b/i.test(
+      rawName
+    );
+  const isPracticalCategory = /\bpracticals?\b|\bprac\.?\b|\blaboratory\b|\blab\b/i.test(
+    rawCategory
+  );
 
   const isInternshipCode = /^(?:\d{2})?[A-Z]{2,5}\d{3}I(?:$|\d)/i.test(compactCode);
-  const isInternshipName = /\binternship\b|\bpractice\s+school\b|\bindustrial\s+training\b/i.test(
-    rawName
+  const isInternshipName =
+    /\binternship\b|\bpractice\s+school\b|\bindustrial\s+training\b|\bviva\s*-?\s*voce\b/i.test(
+      rawName
+    );
+  const isNonTheoryCategory = /\binternship\b|\bpractice\s+school\b|\bseminar\b|\bnon[\s-]*theory\b/i.test(
+    rawCategory
   );
 
   // 1. Authoritative Academic Curriculum classification takes priority when available
   if (sub) {
-    if (sub.classification === 'Project' || isResearchProjectCode || isResearchProjectName) {
+    if (
+      sub.classification === 'Project' ||
+      isResearchProjectCode ||
+      isResearchProjectName ||
+      isResearchProjectCategory
+    ) {
       return {
         eligible: false,
         exclusionCategory: 'research_project',
@@ -151,7 +173,12 @@ export function classifyAllocationSubjectEligibility(input: {
         reason: `Research Project (${sub.code}) is excluded from Faculty Allocation; only eligible Theory subjects are allocated.`,
       };
     }
-    if (sub.classification === 'Practical' || isPracticalCode || isPracticalName) {
+    if (
+      sub.classification === 'Practical' ||
+      isPracticalCode ||
+      isPracticalName ||
+      isPracticalCategory
+    ) {
       return {
         eligible: false,
         exclusionCategory: 'practical',
@@ -159,7 +186,12 @@ export function classifyAllocationSubjectEligibility(input: {
         reason: `Practical subject (${sub.code}) is excluded from Faculty Allocation while remaining preserved in Academic Curriculum.`,
       };
     }
-    if (sub.classification !== 'Theory' || isInternshipCode || isInternshipName) {
+    if (
+      sub.classification !== 'Theory' ||
+      isInternshipCode ||
+      isInternshipName ||
+      isNonTheoryCategory
+    ) {
       return {
         eligible: false,
         exclusionCategory: 'non_theory',
@@ -176,7 +208,7 @@ export function classifyAllocationSubjectEligibility(input: {
   }
 
   // 2. Deterministic checks when no curriculum record is linked yet
-  if (isResearchProjectCode || isResearchProjectName) {
+  if (isResearchProjectCode || isResearchProjectName || isResearchProjectCategory) {
     return {
       eligible: false,
       exclusionCategory: 'research_project',
@@ -194,7 +226,7 @@ export function classifyAllocationSubjectEligibility(input: {
     };
   }
 
-  if (isInternshipCode || isInternshipName) {
+  if (isInternshipCode || isInternshipName || isNonTheoryCategory) {
     return {
       eligible: false,
       exclusionCategory: 'non_theory',

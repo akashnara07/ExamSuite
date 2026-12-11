@@ -1,15 +1,41 @@
 import { getApp, getApps, initializeApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  type Firestore,
+} from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const BOOTSTRAPPED_ADMIN_EMAIL = 'one.narayanan@gmail.com';
+export const ACTIVE_FIREBASE_PROJECT_ID = firebaseConfig.projectId;
+export const ACTIVE_FIRESTORE_DATABASE_ID = firebaseConfig.firestoreDatabaseId;
 
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
 export const auth = getAuth(app);
 
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+function initNamedFirestore(): Firestore {
+  if (typeof window === 'undefined') {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+  try {
+    return initializeFirestore(
+      app,
+      {
+        experimentalForceLongPolling: true,
+        ignoreUndefinedProperties: true,
+      },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+}
+
+export const db = initNamedFirestore();
 
 if (typeof window !== 'undefined') {
   console.info('[ExamSuite Auth]', {
@@ -78,7 +104,8 @@ export function handleFirestoreError(
 }
 
 /**
- * Recursively removes undefined values so Firestore writes never fail on optional TS fields.
+ * Recursively removes undefined and non-finite numeric values (NaN / Infinity) so Firestore writes
+ * never fail schema validation on optional TS fields or corrupted numeric values.
  */
 export function stripUndefined<T>(value: T): T {
   if (Array.isArray(value)) {
@@ -87,9 +114,9 @@ export function stripUndefined<T>(value: T): T {
   if (value !== null && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (v !== undefined) {
-        out[k] = stripUndefined(v);
-      }
+      if (v === undefined) continue;
+      if (typeof v === 'number' && !Number.isFinite(v)) continue;
+      out[k] = stripUndefined(v);
     }
     return out as T;
   }
