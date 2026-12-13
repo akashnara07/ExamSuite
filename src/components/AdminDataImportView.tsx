@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AcademicYearRecord,
   AllocationDraft,
   AllocationHistoryRecord,
   AuthUser,
@@ -30,6 +31,7 @@ import type {
   CurriculumSubjectMapping,
   FacultyProfile,
   Subject,
+  SubjectActivation,
   SubjectAllocation,
 } from '../types/exam';
 import {
@@ -54,6 +56,8 @@ import {
   EXPECTED_IMPORT_FILES,
   loadStagedImportFilesFromPublic,
   parseFacultyAllocationExcelFile,
+  parseFacultyMasterCsvText,
+  parseFacultyMasterExcelFile,
   parseInstitutionalImportJson,
   prepareAllInstitutionalAllocationsForPersistence,
   prepareFacultyProfilesForCommit,
@@ -74,13 +78,17 @@ import { ControlledAllocationImportPanel } from './ControlledAllocationImportPan
 
 interface AdminDataImportViewProps {
   user: AuthUser;
+  academicYears?: AcademicYearRecord[];
   batches: CurriculumBatch[];
   subjects: Subject[];
+  subjectActivations?: SubjectActivation[];
   facultyProfiles: FacultyProfile[];
   allocations: SubjectAllocation[];
   allocationDrafts: AllocationDraft[];
   allocationHistory: AllocationHistoryRecord[];
   subjectMappings: CurriculumSubjectMapping[];
+  /** Controls whether both stages or a focused Advanced Administration tool is shown. */
+  mode?: 'full' | 'faculty-import' | 'allocation-import';
   onSaveSubjectMapping: (mapping: CurriculumSubjectMapping) => Promise<void>;
   onCleanupAllocations: () => Promise<{
     deletedCount: number;
@@ -125,13 +133,16 @@ type FacultyActionFilter = 'all' | FacultyImportAction | 'warnings';
 
 export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
   user,
+  academicYears = [],
   batches,
   subjects,
+  subjectActivations = [],
   facultyProfiles,
   allocations,
   allocationDrafts,
   allocationHistory,
   subjectMappings,
+  mode = 'full',
   onSaveSubjectMapping,
   onCleanupAllocations,
   onImportFacultyProfiles,
@@ -161,8 +172,18 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
   const [sourceError, setSourceError] = useState<string | null>(null);
   const [showValidationDetails, setShowValidationDetails] = useState(false);
 
-  const [activeStage, setActiveStage] = useState<PrimaryStageTab>('faculty-master');
+  const [activeStage, setActiveStage] = useState<PrimaryStageTab>(
+    mode === 'allocation-import' ? 'allocations' : 'faculty-master'
+  );
   const [allocationSubTab, setAllocationSubTab] = useState<AllocationSubTab>('all');
+
+  useEffect(() => {
+    if (mode === 'faculty-import') {
+      setActiveStage('faculty-master');
+    } else if (mode === 'allocation-import') {
+      setActiveStage('allocations');
+    }
+  }, [mode]);
 
   // Faculty Master preview filters
   const [facultySearch, setFacultySearch] = useState('');
@@ -248,15 +269,38 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
       );
 
       if (excelFile) {
-        const parsedBundle = await parseFacultyAllocationExcelFile(excelFile, facultyProfiles);
+        const parsedBundle =
+          mode === 'faculty-import'
+            ? await parseFacultyMasterExcelFile(excelFile)
+            : await parseFacultyAllocationExcelFile(excelFile, facultyProfiles);
         setBundle(parsedBundle);
         setManualOverrides({});
         setPendingSubjectMappingByRow({});
         setFacultyOutcome(null);
         setDraftOutcome(null);
         setReconciliationReport(null);
-        setActiveStage('allocations');
-        setAllocationSubTab('all');
+        setActiveStage(mode === 'faculty-import' ? 'faculty-master' : 'allocations');
+        if (mode !== 'faculty-import') {
+          setAllocationSubTab('all');
+        }
+        return;
+      }
+
+      // Standalone Faculty Master CSV upload in faculty-import mode
+      const singleCsvFile =
+        mode === 'faculty-import' && files.length === 1 && files[0].name.toLowerCase().endsWith('.csv')
+          ? files[0]
+          : null;
+      if (singleCsvFile) {
+        const csvText = await singleCsvFile.text();
+        const parsedBundle = parseFacultyMasterCsvText(csvText, singleCsvFile.name);
+        setBundle(parsedBundle);
+        setManualOverrides({});
+        setPendingSubjectMappingByRow({});
+        setFacultyOutcome(null);
+        setDraftOutcome(null);
+        setReconciliationReport(null);
+        setActiveStage('faculty-master');
         return;
       }
 
@@ -295,7 +339,9 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
 
       if (!nextJson) {
         throw new Error(
-          `Upload a Faculty Allocation Excel (.xlsx) workbook or include the consolidated JSON file (${EXPECTED_IMPORT_FILES.json}).`
+          mode === 'faculty-import'
+            ? `Upload a Faculty Master Excel (.xlsx) workbook, CSV file, or consolidated JSON file (${EXPECTED_IMPORT_FILES.json}).`
+            : `Upload a Faculty Allocation Excel (.xlsx) workbook or include the consolidated JSON file (${EXPECTED_IMPORT_FILES.json}).`
         );
       }
 
@@ -347,19 +393,29 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
     );
   }, [bundle, facultyProfiles, manualOverrides, subjects, subjectMappings, allocations]);
 
-  // Theory-only persistent allotment import plan (strictly excludes Practical & Research Project)
+  // Theory-only persistent allotment import plan (strictly excludes Practical, Research Project, and Inactive new subjects)
   const allotmentsBatchPlan = useMemo(() => {
     if (!allocationPreview) return null;
     return prepareAllInstitutionalAllocationsForPersistence({
       allocationPreview,
       facultyProfiles,
       subjects,
+      subjectActivations,
       existingAllocations: allocations,
       savedMappings: subjectMappings,
       adminUser: user,
       importBatchRef: bundle?.loadedFiles?.[0] || EXPECTED_IMPORT_FILES.json,
     });
-  }, [allocationPreview, facultyProfiles, subjects, allocations, subjectMappings, user, bundle]);
+  }, [
+    allocationPreview,
+    facultyProfiles,
+    subjects,
+    subjectActivations,
+    allocations,
+    subjectMappings,
+    user,
+    bundle,
+  ]);
 
   // Audit existing persisted allocations for legacy Practical / Research Project or unlinked Theory entries
   const existingAudit = useMemo(
@@ -400,9 +456,10 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
     [allocations, subjectById]
   );
 
-  // If Faculty Master is already populated or an Excel allocation file was uploaded, default to Stage 2
+  // In full multi-stage mode, default to Stage 2 once Faculty Master is already populated
   useEffect(() => {
     if (
+      mode === 'full' &&
       !autoSwitchedStageRef.current &&
       facultyPreview &&
       (facultyPreview.totalCount === 0 ||
@@ -411,7 +468,7 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
       autoSwitchedStageRef.current = true;
       setActiveStage('allocations');
     }
-  }, [facultyPreview]);
+  }, [mode, facultyPreview]);
 
   // Active Faculty Master options for manual Admin resolution in Unresolved Identity Review
   const activeFacultyOptions = useMemo(() => {
@@ -420,11 +477,12 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
       .sort((a, b) => a.fullName.localeCompare(b.fullName));
   }, [facultyProfiles]);
 
-  // Real academic context options (strictly from existing Firestore subjects/batches)
+  // Real academic context options (strictly from Central Academic Year Registry + existing Firestore subjects/batches)
   const filterOptions = useMemo(
     () =>
       resolveAllocationFilterOptions(
         {
+          academicYears,
           batches,
           subjects,
           allocations,
@@ -433,15 +491,23 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
         },
         contextSelection
       ),
-    [batches, subjects, allocations, allocationDrafts, allocationHistory, contextSelection]
+    [
+      academicYears,
+      batches,
+      subjects,
+      allocations,
+      allocationDrafts,
+      allocationHistory,
+      contextSelection,
+    ]
   );
 
   const resolvedContext = filterOptions.resolved;
 
   const contextSubjects = useMemo(() => {
     if (!resolvedContext) return [];
-    return getSubjectsForAllocationContext(subjects, resolvedContext);
-  }, [subjects, resolvedContext]);
+    return getSubjectsForAllocationContext(subjects, resolvedContext, subjectActivations);
+  }, [subjects, resolvedContext, subjectActivations]);
 
   const existingDraftForContext = useMemo(() => {
     if (!resolvedContext) return null;
@@ -784,44 +850,58 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="flex items-start gap-3.5 min-w-0">
             <div className="icon-glass-blue w-11 h-11 rounded-2xl flex items-center justify-center shrink-0">
-              <Database className="w-5 h-5 text-[#3975E8]" />
+              {mode === 'faculty-import' ? (
+                <Users className="w-5 h-5 text-[#3975E8]" />
+              ) : (
+                <Database className="w-5 h-5 text-[#3975E8]" />
+              )}
             </div>
             <div className="min-w-0">
               <h2 className="text-base font-semibold text-[#172554] leading-snug">
-                Institutional Faculty &amp; Allocation Import Staging
+                {mode === 'faculty-import'
+                  ? 'Faculty Master Excel & CSV Import'
+                  : mode === 'allocation-import'
+                  ? 'Subject Allocation Excel & Institutional Import'
+                  : 'Institutional Faculty & Allocation Import Staging'}
               </h2>
               <p className="text-xs sm:text-sm text-[#64748B] mt-0.5">
-                Upload an Excel (.xlsx) Faculty Allocation file or load the staged institutional
-                dataset. Automatically matches eligible Theory subjects to Academic Curriculum and
-                prevents duplicate allocations.
+                {mode === 'faculty-import'
+                  ? 'Upload an Excel (.xlsx), CSV, or institutional JSON file to add newly appointed faculty or update department, designation, and email. Existing Faculty IDs are preserved and require Admin confirmation.'
+                  : mode === 'allocation-import'
+                  ? 'Upload an Excel (.xlsx) allocation workbook or load the staged institutional dataset. Validates Active Theory eligibility, detects duplicates and conflicts, and requires explicit Admin confirmation with Firestore server readback.'
+                  : 'Upload an Excel (.xlsx) Faculty Allocation file or load the staged institutional dataset. Automatically matches eligible Theory subjects to Academic Curriculum and prevents duplicate allocations.'}
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => void handleRunLiveWriteDiagnostic()}
-              disabled={runningDiagnostic}
-              className="glass-btn rounded-xl px-3.5 py-2 text-xs font-semibold text-[#172554] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
-            >
-              {runningDiagnostic ? (
-                <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#3975E8]" />
-              ) : (
-                <ShieldCheck className="w-3.5 h-3.5 text-[#3975E8]" />
-              )}
-              <span>
-                {runningDiagnostic ? 'Running Live Diagnostic…' : 'Run Live Write Diagnostic'}
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setControlledImportOpen((prev) => !prev)}
-              className="glass-btn rounded-xl px-3.5 py-2 text-xs font-semibold text-[#3975E8] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Database className="w-3.5 h-3.5" />
-              <span>Controlled Two-Phase Import</span>
-            </button>
+            {mode === 'full' && (
+              <button
+                type="button"
+                onClick={() => void handleRunLiveWriteDiagnostic()}
+                disabled={runningDiagnostic}
+                className="glass-btn rounded-xl px-3.5 py-2 text-xs font-semibold text-[#172554] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+              >
+                {runningDiagnostic ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#3975E8]" />
+                ) : (
+                  <ShieldCheck className="w-3.5 h-3.5 text-[#3975E8]" />
+                )}
+                <span>
+                  {runningDiagnostic ? 'Running Live Diagnostic…' : 'Run Live Write Diagnostic'}
+                </span>
+              </button>
+            )}
+            {mode !== 'faculty-import' && (
+              <button
+                type="button"
+                onClick={() => setControlledImportOpen((prev) => !prev)}
+                className="glass-btn rounded-xl px-3.5 py-2 text-xs font-semibold text-[#3975E8] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Database className="w-3.5 h-3.5" />
+                <span>Controlled Two-Phase Import</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void handleLoadStagedFiles()}
@@ -829,16 +909,20 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
               className="glass-btn rounded-xl px-3.5 py-2 text-xs font-semibold text-[#172554] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingSource ? 'animate-spin' : ''}`} />
-              <span>Reload Staged Files</span>
+              <span>Reload Staged Dataset</span>
             </button>
             <button
               type="button"
               onClick={() => fileUploadRef.current?.click()}
               disabled={loadingSource}
-              className="glass-btn rounded-xl px-3.5 py-2 text-xs font-semibold text-[#3975E8] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+              className="glass-btn-primary rounded-xl px-3.5 py-2 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
             >
               <FolderUp className="w-3.5 h-3.5" />
-              <span>Upload Excel / JSON / CSV</span>
+              <span>
+                {mode === 'faculty-import'
+                  ? 'Upload Faculty Excel / CSV'
+                  : 'Upload Allocation Excel / JSON'}
+              </span>
             </button>
           </div>
         </div>
@@ -853,12 +937,14 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
           }}
         />
 
-        <ControlledAllocationImportPanel
-          user={user}
-          open={controlledImportOpen}
-          onClose={() => setControlledImportOpen(false)}
-          onSyncReloadedAllocations={onReloadAllocations}
-        />
+        {mode !== 'faculty-import' && (
+          <ControlledAllocationImportPanel
+            user={user}
+            open={controlledImportOpen}
+            onClose={() => setControlledImportOpen(false)}
+            onSyncReloadedAllocations={onReloadAllocations}
+          />
+        )}
 
         {sourceError && (
           <div className="rounded-2xl bg-amber-50/90 border border-amber-200/80 px-4 py-3 flex items-start gap-2.5 text-xs text-amber-900">
@@ -960,40 +1046,44 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
         )}
       </section>
 
-      {/* Primary Two-Stage Navigation Tabs */}
+      {/* Primary Two-Stage Navigation Tabs (shown only in combined full mode) */}
       {bundle && facultyPreview && allocationPreview && (
         <>
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="glass-panel rounded-2xl p-1 inline-flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() => setActiveStage('faculty-master')}
-                className={`px-4 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-2 transition-all whitespace-nowrap cursor-pointer ${
-                  activeStage === 'faculty-master'
-                    ? 'bg-gradient-to-r from-[#5274F2] via-[#686AEF] to-[#8662EE] text-white shadow-sm'
-                    : 'text-[#172554]/80 hover:bg-white/60'
-                }`}
-              >
-                <Users className="w-3.5 h-3.5" />
-                <span>1. Faculty Master Preview</span>
-                <span className="font-mono-num opacity-90">{facultyPreview.totalCount}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveStage('allocations')}
-                className={`px-4 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-2 transition-all whitespace-nowrap cursor-pointer ${
-                  activeStage === 'allocations'
-                    ? 'bg-gradient-to-r from-[#5274F2] via-[#686AEF] to-[#8662EE] text-white shadow-sm'
-                    : 'text-[#172554]/80 hover:bg-white/60'
-                }`}
-              >
-                <UserCheck className="w-3.5 h-3.5" />
-                <span>2. Subject Allocations &amp; Review</span>
-                <span className="font-mono-num opacity-90">{allocationPreview.totalCount}</span>
-              </button>
-            </div>
+            {mode === 'full' ? (
+              <div className="glass-panel rounded-2xl p-1 inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setActiveStage('faculty-master')}
+                  className={`px-4 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-2 transition-all whitespace-nowrap cursor-pointer ${
+                    activeStage === 'faculty-master'
+                      ? 'bg-gradient-to-r from-[#5274F2] via-[#686AEF] to-[#8662EE] text-white shadow-sm'
+                      : 'text-[#172554]/80 hover:bg-white/60'
+                  }`}
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  <span>1. Faculty Master Preview</span>
+                  <span className="font-mono-num opacity-90">{facultyPreview.totalCount}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveStage('allocations')}
+                  className={`px-4 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-2 transition-all whitespace-nowrap cursor-pointer ${
+                    activeStage === 'allocations'
+                      ? 'bg-gradient-to-r from-[#5274F2] via-[#686AEF] to-[#8662EE] text-white shadow-sm'
+                      : 'text-[#172554]/80 hover:bg-white/60'
+                  }`}
+                >
+                  <UserCheck className="w-3.5 h-3.5" />
+                  <span>2. Subject Allocations &amp; Review</span>
+                  <span className="font-mono-num opacity-90">{allocationPreview.totalCount}</span>
+                </button>
+              </div>
+            ) : (
+              <div />
+            )}
 
-            <div className="flex items-center gap-3 text-xs text-[#64748B]">
+            <div className="flex flex-wrap items-center gap-3 text-xs text-[#64748B]">
               <span>
                 Live Firestore Faculty Master:{' '}
                 <strong className="font-mono-num text-[#172554]">{facultyProfiles.length}</strong>
@@ -1005,6 +1095,17 @@ export const AdminDataImportView: React.FC<AdminDataImportViewProps> = ({
                   {persistedEligibleTheoryCount}
                 </strong>
               </span>
+              {allotmentsBatchPlan && (allotmentsBatchPlan.excludedInactiveCount ?? 0) > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-amber-700">
+                    Inactive Subjects Excluded:{' '}
+                    <strong className="font-mono-num">
+                      {allotmentsBatchPlan.excludedInactiveCount}
+                    </strong>
+                  </span>
+                </>
+              )}
             </div>
           </div>
 

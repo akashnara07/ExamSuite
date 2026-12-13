@@ -6,6 +6,7 @@ import type {
   CurriculumSubjectMapping,
   FacultyProfile,
   Subject,
+  SubjectActivation,
   SubjectAllocation,
 } from '../types/exam';
 import {
@@ -20,6 +21,7 @@ import {
   type AllocationSubjectEligibilityResult,
   type ResolvedAllocationContext,
 } from './allocationLogic';
+import { isSubjectActiveForExamContext } from './subjectRegistry';
 import { generateId } from './db';
 
 /**
@@ -787,6 +789,208 @@ export async function parseFacultyAllocationExcelFile(
       notes: [`Parsed ${allocations.length} allocation row(s) from Excel workbook ${file.name}.`],
       faculty_master: [],
       faculty_allocations: allocations,
+    },
+    facultyMasterCsvText: null,
+    facultyAllocationCsvText: null,
+    allocationReviewCsvText: null,
+    loadedFiles: [file.name],
+    missingOptionalFiles: [],
+  };
+}
+
+/**
+ * Parses a standalone Faculty Master CSV file into a StagedImportBundle so Admins can preview,
+ * detect duplicates, preserve existing Faculty IDs, and confirm additions or updates cleanly.
+ */
+export function parseFacultyMasterCsvText(
+  csvText: string,
+  fileName = 'Faculty_Master.csv'
+): StagedImportBundle {
+  const parsed = parseRfc4180Csv(csvText);
+  const pick = (rowObj: Record<string, string>, aliases: string[]): string => {
+    for (const alias of aliases) {
+      const val = rowObj[alias];
+      if (val !== undefined && val.trim().length > 0) return val.trim();
+    }
+    return '';
+  };
+
+  const normalizedRows = parsed.rows.map((raw) => {
+    const map: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      map[normalizeHeaderLookupKey(k)] = v;
+    }
+    return map;
+  });
+
+  const facultyRows: RawFacultyMasterImportRecord[] = [];
+  for (const rowObj of normalizedRows) {
+    const facultyId = normalizeFacultyId(
+      pick(rowObj, ['faculty_id', 'employee_id', 'emp_id', 'faculty_code', 'id', 'username'])
+    );
+    const fullName = pick(rowObj, ['faculty_name', 'full_name', 'name', 'staff_name']);
+    const officialEmail = pick(rowObj, [
+      'official_email',
+      'email',
+      'faculty_email',
+      'email_id',
+      'mail',
+    ]);
+    const department = pick(rowObj, ['department', 'dept', 'department_name']);
+    const designation = pick(rowObj, ['designation', 'title', 'role', 'position']);
+    if (!facultyId && !fullName && !officialEmail) continue;
+
+    facultyRows.push({
+      faculty_id: facultyId,
+      username: facultyId,
+      faculty_name: fullName,
+      designation: designation || 'Faculty',
+      official_email: officialEmail,
+      department: department || 'SRM College of Pharmacy',
+      source_sheet: fileName,
+    });
+  }
+
+  if (facultyRows.length === 0) {
+    throw new Error(
+      `No Faculty Master rows were found in "${fileName}". Ensure the file includes Faculty ID (or Employee ID), Full Name, and Official Email columns.`
+    );
+  }
+
+  return {
+    loadedFrom: `Uploaded CSV: ${fileName}`,
+    jsonData: {
+      source_files: [fileName],
+      notes: [
+        `Parsed ${facultyRows.length} faculty master row(s) from ${fileName}. Existing Faculty IDs are preserved and require explicit Admin confirmation before writing.`,
+      ],
+      faculty_master: facultyRows,
+      faculty_allocations: [],
+    },
+    facultyMasterCsvText: csvText,
+    facultyAllocationCsvText: null,
+    allocationReviewCsvText: null,
+    loadedFiles: [fileName],
+    missingOptionalFiles: [],
+  };
+}
+
+/**
+ * Parses an uploaded Excel (.xlsx) Faculty Master workbook into canonical
+ * `RawFacultyMasterImportRecord[]` rows for preview, duplicate detection,
+ * existing ID preservation, and Admin-confirmed commit.
+ */
+export async function parseFacultyMasterExcelFile(file: File): Promise<StagedImportBundle> {
+  const buffer = await file.arrayBuffer();
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.load(buffer);
+
+  const pickCell = (rowObj: Record<string, string>, aliases: string[]): string => {
+    for (const alias of aliases) {
+      const val = rowObj[alias];
+      if (val !== undefined && val.trim().length > 0) return val.trim();
+    }
+    return '';
+  };
+
+  const facultyRows: RawFacultyMasterImportRecord[] = [];
+
+  for (const worksheet of workbook.worksheets) {
+    if (!worksheet || worksheet.rowCount < 2) continue;
+
+    let headerRowIndex = -1;
+    let headers: string[] = [];
+
+    for (let r = 1; r <= Math.min(5, worksheet.rowCount); r++) {
+      const row = worksheet.getRow(r);
+      const candidateHeaders: string[] = [];
+      row.eachCell({ includeEmpty: true }, (cell, colNumber) => {
+        candidateHeaders[colNumber - 1] = normalizeHeaderLookupKey(cellToTrimmedString(cell.value));
+      });
+      const hasIdOrEmail = candidateHeaders.some((h) =>
+        [
+          'faculty_id',
+          'employee_id',
+          'emp_id',
+          'faculty_code',
+          'official_email',
+          'faculty_email',
+          'email',
+        ].includes(h)
+      );
+      const hasName = candidateHeaders.some((h) =>
+        ['faculty_name', 'full_name', 'name', 'staff_name'].includes(h)
+      );
+      if (hasIdOrEmail && hasName) {
+        headerRowIndex = r;
+        headers = candidateHeaders;
+        break;
+      }
+    }
+
+    if (headerRowIndex === -1) continue;
+
+    for (let r = headerRowIndex + 1; r <= worksheet.rowCount; r++) {
+      const row = worksheet.getRow(r);
+      const rowObj: Record<string, string> = {};
+      let hasAnyValue = false;
+      for (let c = 0; c < headers.length; c++) {
+        const key = headers[c];
+        if (!key) continue;
+        const val = cellToTrimmedString(row.getCell(c + 1).value);
+        if (val) hasAnyValue = true;
+        rowObj[key] = val;
+      }
+      if (!hasAnyValue) continue;
+
+      const facultyId = normalizeFacultyId(
+        pickCell(rowObj, ['faculty_id', 'employee_id', 'emp_id', 'faculty_code', 'id', 'username'])
+      );
+      const fullName = pickCell(rowObj, ['faculty_name', 'full_name', 'name', 'staff_name']);
+      const officialEmail = pickCell(rowObj, [
+        'official_email',
+        'email',
+        'faculty_email',
+        'email_id',
+        'mail',
+      ]);
+      if (!facultyId && !fullName && !officialEmail) continue;
+
+      const department =
+        pickCell(rowObj, ['department', 'dept', 'department_name']) ||
+        (worksheet.name.trim().toLowerCase() !== 'sheet1'
+          ? worksheet.name.trim()
+          : 'SRM College of Pharmacy');
+      const designation =
+        pickCell(rowObj, ['designation', 'title', 'role', 'position']) || 'Faculty';
+
+      facultyRows.push({
+        faculty_id: facultyId,
+        username: facultyId,
+        faculty_name: fullName,
+        designation,
+        official_email: officialEmail,
+        department,
+        source_sheet: worksheet.name.trim(),
+      });
+    }
+  }
+
+  if (facultyRows.length === 0) {
+    throw new Error(
+      `No Faculty Master rows were found in "${file.name}". Ensure the worksheet includes Employee ID (or Faculty ID), Full Name, and Official Email columns.`
+    );
+  }
+
+  return {
+    loadedFrom: `Uploaded Excel: ${file.name}`,
+    jsonData: {
+      source_files: [file.name],
+      notes: [
+        `Parsed ${facultyRows.length} faculty master row(s) from Excel workbook ${file.name}. Existing Faculty IDs are preserved and require explicit Admin confirmation before writing.`,
+      ],
+      faculty_master: facultyRows,
+      faculty_allocations: [],
     },
     facultyMasterCsvText: null,
     facultyAllocationCsvText: null,
@@ -1806,6 +2010,7 @@ export interface PreparedAllotmentsBatchPlan {
   excludedPracticalCount: number;
   excludedResearchProjectCount: number;
   excludedNonTheoryCount: number;
+  excludedInactiveCount?: number;
   newToCreateCount: number;
   existingToUpdateCount: number;
   existingUnchangedCount: number;
@@ -2423,6 +2628,7 @@ export function prepareAllInstitutionalAllocationsForPersistence(params: {
   allocationPreview: AllocationImportPreview;
   facultyProfiles: FacultyProfile[];
   subjects: Subject[];
+  subjectActivations?: SubjectActivation[];
   existingAllocations: SubjectAllocation[];
   savedMappings?: CurriculumSubjectMapping[];
   adminUser: AuthUser;
@@ -2433,6 +2639,7 @@ export function prepareAllInstitutionalAllocationsForPersistence(params: {
     allocationPreview,
     facultyProfiles,
     subjects,
+    subjectActivations = [],
     existingAllocations,
     savedMappings = [],
     adminUser,
@@ -2511,6 +2718,7 @@ export function prepareAllInstitutionalAllocationsForPersistence(params: {
   let excludedPracticalCount = 0;
   let excludedResearchProjectCount = 0;
   let excludedNonTheoryCount = 0;
+  let excludedInactiveCount = 0;
   let newToCreateCount = 0;
   let existingToUpdateCount = 0;
   let existingUnchangedCount = 0;
@@ -2593,6 +2801,22 @@ export function prepareAllInstitutionalAllocationsForPersistence(params: {
     }
 
     if (matchedSubject) {
+      // Enforce SubjectActivation for NEW allocations: never create a brand-new allocation for a
+      // subject marked Inactive in Subject Management, while strictly preserving existing records.
+      const activationYear =
+        row.sourceAcademicYear ||
+        existingImported?.academicYear ||
+        matchedSubject.academicYear ||
+        undefined;
+      const isActiveForExam =
+        subjectActivations.length === 0 ||
+        isSubjectActiveForExamContext(matchedSubject, subjectActivations, activationYear);
+      if (!isActiveForExam && !existingImported) {
+        eligibleTheoryRowsCount = Math.max(0, eligibleTheoryRowsCount - 1);
+        excludedRows.push(row);
+        excludedInactiveCount++;
+        continue;
+      }
       automaticallyMatchedCount++;
     }
 
@@ -2875,6 +3099,7 @@ export function prepareAllInstitutionalAllocationsForPersistence(params: {
     excludedPracticalCount,
     excludedResearchProjectCount,
     excludedNonTheoryCount,
+    excludedInactiveCount,
     newToCreateCount,
     existingToUpdateCount,
     existingUnchangedCount,

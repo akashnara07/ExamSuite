@@ -19,10 +19,13 @@ import {
   unitLabel,
 } from '../rules/pci2026';
 import { generateId } from '../services/db';
+import {
+  detectPracticalOrNonTheorySubject,
+  findDuplicateSubjectInContext,
+} from '../services/curriculumReconciliation';
 import type {
   CLODefinition,
   CorrelationMapping,
-  CourseClassification,
   Subject,
   SyllabusTopic,
   SyllabusUnit,
@@ -31,21 +34,16 @@ import type {
 
 interface SubjectEditorModalProps {
   subject: Subject;
+  existingSubjects?: Subject[];
+  saveLabel?: string;
   onSave: (updated: Subject) => Promise<void> | void;
   onClose: () => void;
 }
 
 type EditorTab = 'details' | 'units' | 'clos' | 'assessment';
 
-const PO_CODES = ['PO1', 'PO2', 'PO3', 'PO4', 'PO5', 'PO6', 'PO7', 'PO8', 'PO9', 'PO10', 'PO11'];
+const PO_CODES = ['PO1', 'PO2', 'PO3', 'PO4', 'PO5', 'PO6', 'PO7', 'PO8', 'PO9', 'PO10', 'PO11', 'PO12'];
 const PSO_CODES = ['PSO1', 'PSO2', 'PSO3', 'PSO4'];
-const CLASSIFICATIONS: CourseClassification[] = [
-  'Theory',
-  'Practical',
-  'Internship',
-  'Project',
-  'Other',
-];
 
 function ensureFiveUnits(existing: SyllabusUnit[]): SyllabusUnit[] {
   const map = new Map(existing.map((u) => [u.unitNumber, u]));
@@ -61,12 +59,30 @@ function ensureFiveUnits(existing: SyllabusUnit[]): SyllabusUnit[] {
 
 export const SubjectEditorModal: React.FC<SubjectEditorModalProps> = ({
   subject,
+  existingSubjects = [],
+  saveLabel,
   onSave,
   onClose,
 }) => {
   const [tab, setTab] = useState<EditorTab>('details');
   const [form, setForm] = useState<Subject>(() => ({
     ...subject,
+    classification: 'Theory',
+    courseInfo: {
+      lectureHours: subject.courseInfo?.lectureHours ?? subject.credits ?? 3,
+      tutorialHours: subject.courseInfo?.tutorialHours ?? 0,
+      practicalHours: 0,
+      credits: subject.courseInfo?.credits ?? subject.credits ?? 3,
+      offeringDepartment: subject.courseInfo?.offeringDepartment ?? '',
+      prerequisites: subject.courseInfo?.prerequisites ?? '',
+      corequisites: subject.courseInfo?.corequisites ?? '',
+      progressiveCourses: subject.courseInfo?.progressiveCourses ?? '',
+      dataBookStandards: subject.courseInfo?.dataBookStandards ?? '',
+      rationale: [...(subject.courseInfo?.rationale ?? [])],
+    },
+    scope: subject.scope ?? '',
+    objectives: [...(subject.objectives ?? [])],
+    recommendedBooks: [...(subject.recommendedBooks ?? [])],
     units: ensureFiveUnits(subject.units).map((u) => ({
       ...u,
       topics: u.topics.map((t) => ({
@@ -89,14 +105,27 @@ export const SubjectEditorModal: React.FC<SubjectEditorModalProps> = ({
     assessmentDistribution: {
       cla1: { ...subject.assessmentDistribution.cla1 },
       cla2: { ...subject.assessmentDistribution.cla2 },
+      finalExam: subject.assessmentDistribution.finalExam
+        ? { ...subject.assessmentDistribution.finalExam }
+        : { L1: null, L2: null, L3: null },
+      note: subject.assessmentDistribution.note ?? '',
     },
   }));
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const [newTopicText, setNewTopicText] = useState<Record<number, string>>({});
   const [newSubtopicText, setNewSubtopicText] = useState<Record<string, string>>({});
 
   const incompleteFields = useMemo(() => computeIncompleteSubjectFields(form), [form]);
+  const duplicateMatch = useMemo(
+    () => findDuplicateSubjectInContext(form, existingSubjects),
+    [form, existingSubjects]
+  );
+  const practicalCheck = useMemo(
+    () => detectPracticalOrNonTheorySubject({ ...form, classification: 'Theory' }),
+    [form]
+  );
 
   const handleSemesterChange = (sem: number) => {
     const safeSem = Math.min(8, Math.max(1, sem)) as Subject['semester'];
@@ -255,7 +284,7 @@ export const SubjectEditorModal: React.FC<SubjectEditorModalProps> = ({
   };
 
   const setLevelValue = (
-    sessional: 'cla1' | 'cla2',
+    sessional: 'cla1' | 'cla2' | 'finalExam',
     level: 'L1' | 'L2' | 'L3',
     raw: string
   ) => {
@@ -266,7 +295,7 @@ export const SubjectEditorModal: React.FC<SubjectEditorModalProps> = ({
       assessmentDistribution: {
         ...prev.assessmentDistribution,
         [sessional]: {
-          ...prev.assessmentDistribution[sessional],
+          ...(prev.assessmentDistribution[sessional] ?? { L1: null, L2: null, L3: null }),
           [level]: Number.isNaN(val) ? null : val,
         },
       },
@@ -274,22 +303,89 @@ export const SubjectEditorModal: React.FC<SubjectEditorModalProps> = ({
   };
 
   const handleSave = async () => {
+    setSaveError(null);
+    const trimmedCode = form.code.trim().toUpperCase();
+    const trimmedName = form.name.trim();
+
+    if (!trimmedCode || !trimmedName) {
+      setSaveError('Subject Code and Subject Name are required.');
+      setTab('details');
+      return;
+    }
+
+    if (practicalCheck.isPractical || practicalCheck.isNonTheory) {
+      setSaveError(
+        `Practical subjects are excluded from Academic Curriculum (${practicalCheck.reason}). Enter a valid Theory subject only.`
+      );
+      setTab('details');
+      return;
+    }
+
+    if (duplicateMatch) {
+      setSaveError(
+        `Duplicate Subject Code: ${trimmedCode} already exists for ${form.programme} · ${form.regulation} (${duplicateMatch.name}). Edit the existing record instead of creating a duplicate.`
+      );
+      setTab('details');
+      return;
+    }
+
     setSaving(true);
     try {
+      const cleanedObjectives = (form.objectives ?? [])
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const cleanedBooks = (form.recommendedBooks ?? [])
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const cleanedRationale = (form.courseInfo?.rationale ?? [])
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      const finalExamDist = form.assessmentDistribution.finalExam;
+      const hasFinalExam =
+        finalExamDist &&
+        (finalExamDist.L1 != null || finalExamDist.L2 != null || finalExamDist.L3 != null);
+
       const cleaned: Subject = {
         ...form,
         programme: form.programme.trim() || 'B.Pharm',
         regulation: form.regulation.trim() || 'PCI 2026',
-        code: form.code.trim().toUpperCase(),
-        name: form.name.trim(),
-        category: form.category.trim(),
-        academicYear: form.academicYear.trim(),
+        code: trimmedCode,
+        name: trimmedName,
+        category: form.category.trim() || 'Discipline Core Courses',
+        classification: 'Theory',
+        academicYear: form.academicYear.trim() || '2026-2027',
+        courseInfo: {
+          lectureHours: form.courseInfo?.lectureHours ?? form.credits,
+          tutorialHours: form.courseInfo?.tutorialHours ?? 0,
+          practicalHours: 0,
+          credits: form.credits,
+          offeringDepartment: form.courseInfo?.offeringDepartment?.trim() || undefined,
+          prerequisites: form.courseInfo?.prerequisites?.trim() || undefined,
+          corequisites: form.courseInfo?.corequisites?.trim() || undefined,
+          progressiveCourses: form.courseInfo?.progressiveCourses?.trim() || undefined,
+          dataBookStandards: form.courseInfo?.dataBookStandards?.trim() || undefined,
+          rationale: cleanedRationale.length > 0 ? cleanedRationale : undefined,
+        },
+        scope: form.scope?.trim() || undefined,
+        objectives: cleanedObjectives.length > 0 ? cleanedObjectives : undefined,
+        recommendedBooks: cleanedBooks.length > 0 ? cleanedBooks : undefined,
         units: form.units.filter((u) => u.unitNumber >= 1 && u.unitNumber <= 5),
-        incompleteFields: computeIncompleteSubjectFields(form),
+        assessmentDistribution: {
+          cla1: form.assessmentDistribution.cla1,
+          cla2: form.assessmentDistribution.cla2,
+          ...(hasFinalExam ? { finalExam: finalExamDist } : {}),
+          ...(form.assessmentDistribution.note?.trim()
+            ? { note: form.assessmentDistribution.note.trim() }
+            : {}),
+        },
+        incompleteFields: computeIncompleteSubjectFields({ ...form, classification: 'Theory' }),
         updatedAt: new Date().toISOString(),
       };
       await onSave(cleaned);
       onClose();
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Unable to save subject.');
     } finally {
       setSaving(false);
     }
@@ -297,6 +393,7 @@ export const SubjectEditorModal: React.FC<SubjectEditorModalProps> = ({
 
   const cla1 = form.assessmentDistribution.cla1;
   const cla2 = form.assessmentDistribution.cla2;
+  const finalExam = form.assessmentDistribution.finalExam ?? { L1: null, L2: null, L3: null };
   const cla1Total =
     cla1.L1 != null || cla1.L2 != null || cla1.L3 != null
       ? (cla1.L1 ?? 0) + (cla1.L2 ?? 0) + (cla1.L3 ?? 0)
@@ -304,6 +401,10 @@ export const SubjectEditorModal: React.FC<SubjectEditorModalProps> = ({
   const cla2Total =
     cla2.L1 != null || cla2.L2 != null || cla2.L3 != null
       ? (cla2.L1 ?? 0) + (cla2.L2 ?? 0) + (cla2.L3 ?? 0)
+      : null;
+  const finalExamTotal =
+    finalExam.L1 != null || finalExam.L2 != null || finalExam.L3 != null
+      ? (finalExam.L1 ?? 0) + (finalExam.L2 ?? 0) + (finalExam.L3 ?? 0)
       : null;
 
   return (
@@ -356,13 +457,20 @@ export const SubjectEditorModal: React.FC<SubjectEditorModalProps> = ({
           </div>
         )}
 
+        {saveError && (
+          <div className="px-6 py-2.5 bg-rose-50/95 border-b border-rose-200 flex items-start gap-2.5 text-xs text-rose-900">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <span className="font-medium">{saveError}</span>
+          </div>
+        )}
+
         {/* Section Tabs */}
         <div className="px-6 pt-3 pb-2 border-b hairline-divider flex items-center gap-1.5 overflow-x-auto">
           {[
-            { id: 'details' as EditorTab, label: 'Course Metadata', icon: BookOpen },
-            { id: 'units' as EditorTab, label: 'Units & Topics (I–V)', icon: Layers },
+            { id: 'details' as EditorTab, label: 'Course Info & Scope', icon: BookOpen },
+            { id: 'units' as EditorTab, label: 'Units & Sessions (I–V)', icon: Layers },
             { id: 'clos' as EditorTab, label: `CLOs & PO/PSO (${form.clos.length})`, icon: Target },
-            { id: 'assessment' as EditorTab, label: 'Assessment Levels (L1–L3)', icon: Sliders },
+            { id: 'assessment' as EditorTab, label: 'Books & Assessment', icon: Sliders },
           ].map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -444,21 +552,14 @@ export const SubjectEditorModal: React.FC<SubjectEditorModalProps> = ({
               </div>
               <div>
                 <label className="block text-xs font-semibold text-[#172554] mb-1">
-                  Course Classification *
+                  Course Classification
                 </label>
-                <select
-                  value={form.classification}
-                  onChange={(e) =>
-                    setForm((p) => ({ ...p, classification: e.target.value as CourseClassification }))
-                  }
-                  className="glass-input w-full rounded-xl px-3.5 py-2 text-sm"
-                >
-                  {CLASSIFICATIONS.map((c) => (
-                    <option key={c} value={c}>
-                      {c} {c !== 'Theory' ? '(Excluded from pilot QP)' : ''}
-                    </option>
-                  ))}
-                </select>
+                <input
+                  type="text"
+                  value="Theory (Only Theory subjects permitted)"
+                  disabled
+                  className="glass-input w-full rounded-xl px-3.5 py-2 text-sm opacity-80"
+                />
               </div>
               <div>
                 <label className="block text-xs font-semibold text-[#172554] mb-1">
@@ -484,7 +585,7 @@ export const SubjectEditorModal: React.FC<SubjectEditorModalProps> = ({
                   type="text"
                   value={form.category}
                   onChange={(e) => setForm((p) => ({ ...p, category: e.target.value }))}
-                  placeholder="e.g., Core Course, Discipline Specific"
+                  placeholder="e.g., Discipline Core Courses, Elective"
                   className="glass-input w-full rounded-xl px-3.5 py-2 text-sm"
                 />
               </div>
@@ -511,11 +612,156 @@ export const SubjectEditorModal: React.FC<SubjectEditorModalProps> = ({
                   className="glass-input w-full rounded-xl px-3.5 py-2 text-sm opacity-70"
                 />
               </div>
-              {form.classification !== 'Theory' && (
-                <div className="sm:col-span-2 lg:col-span-3 glass-subsurface rounded-2xl p-3.5 text-xs text-[#64748B]">
-                  Non-theory courses ({form.classification}) are preserved in the curriculum log for
-                  audit completeness, but are automatically excluded from Question Bank and Sessional
-                  Question Paper preparation.
+              <div>
+                <label className="block text-xs font-semibold text-[#172554] mb-1">
+                  Offering Department
+                </label>
+                <input
+                  type="text"
+                  value={form.courseInfo?.offeringDepartment ?? ''}
+                  onChange={(e) =>
+                    setForm((p) => ({
+                      ...p,
+                      courseInfo: { ...p.courseInfo, offeringDepartment: e.target.value },
+                    }))
+                  }
+                  placeholder="e.g., Pharmaceutics, Pharmacology"
+                  className="glass-input w-full rounded-xl px-3.5 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#172554] mb-1">
+                  L / T Hours (per week)
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="number"
+                    min={0}
+                    max={10}
+                    value={form.courseInfo?.lectureHours ?? ''}
+                    onChange={(e) =>
+                      setForm((p) => ({
+                        ...p,
+                        courseInfo: {
+                          ...p.courseInfo,
+                          lectureHours: e.target.value === '' ? null : Number(e.target.value),
+                        },
+                      }))
+                    }
+                    placeholder="L"
+                    className="glass-input w-full rounded-xl px-3 py-2 text-sm tabular-nums"
+                  />
+                  <input
+                    type="number"
+                    min={0}
+                    max={10}
+                    value={form.courseInfo?.tutorialHours ?? ''}
+                    onChange={(e) =>
+                      setForm((p) => ({
+                        ...p,
+                        courseInfo: {
+                          ...p.courseInfo,
+                          tutorialHours: e.target.value === '' ? null : Number(e.target.value),
+                        },
+                      }))
+                    }
+                    placeholder="T"
+                    className="glass-input w-full rounded-xl px-3 py-2 text-sm tabular-nums"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#172554] mb-1">
+                  Pre-requisite Courses
+                </label>
+                <input
+                  type="text"
+                  value={form.courseInfo?.prerequisites ?? ''}
+                  onChange={(e) =>
+                    setForm((p) => ({
+                      ...p,
+                      courseInfo: { ...p.courseInfo, prerequisites: e.target.value },
+                    }))
+                  }
+                  placeholder="Nil or course codes"
+                  className="glass-input w-full rounded-xl px-3.5 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#172554] mb-1">
+                  Co-requisite / Progressive Courses
+                </label>
+                <input
+                  type="text"
+                  value={form.courseInfo?.corequisites ?? ''}
+                  onChange={(e) =>
+                    setForm((p) => ({
+                      ...p,
+                      courseInfo: { ...p.courseInfo, corequisites: e.target.value },
+                    }))
+                  }
+                  placeholder="Nil or course codes"
+                  className="glass-input w-full rounded-xl px-3.5 py-2 text-sm"
+                />
+              </div>
+              <div className="sm:col-span-2 lg:col-span-3">
+                <label className="block text-xs font-semibold text-[#172554] mb-1">
+                  Scope (if specified in LOCF)
+                </label>
+                <textarea
+                  rows={3}
+                  value={form.scope ?? ''}
+                  onChange={(e) => setForm((p) => ({ ...p, scope: e.target.value }))}
+                  placeholder="Leave blank if the LOCF document does not define a separate Scope section."
+                  className="glass-input w-full rounded-xl px-3.5 py-2 text-sm"
+                />
+              </div>
+              <div className="sm:col-span-2 lg:col-span-3 grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-[#172554] mb-1">
+                    Course Learning Rationale (CLR — one per line)
+                  </label>
+                  <textarea
+                    rows={4}
+                    value={(form.courseInfo?.rationale ?? []).join('\n')}
+                    onChange={(e) =>
+                      setForm((p) => ({
+                        ...p,
+                        courseInfo: {
+                          ...p.courseInfo,
+                          rationale: e.target.value.split('\n'),
+                        },
+                      }))
+                    }
+                    placeholder="CLR-1: ..."
+                    className="glass-input w-full rounded-xl px-3.5 py-2 text-xs leading-relaxed"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#172554] mb-1">
+                    Course Objectives (one per line)
+                  </label>
+                  <textarea
+                    rows={4}
+                    value={(form.objectives ?? []).join('\n')}
+                    onChange={(e) =>
+                      setForm((p) => ({
+                        ...p,
+                        objectives: e.target.value.split('\n'),
+                      }))
+                    }
+                    placeholder="Enter verbatim course objectives if present in LOCF..."
+                    className="glass-input w-full rounded-xl px-3.5 py-2 text-xs leading-relaxed"
+                  />
+                </div>
+              </div>
+              {duplicateMatch && (
+                <div className="sm:col-span-2 lg:col-span-3 rounded-2xl p-3.5 bg-rose-50/90 border border-rose-200 text-xs text-rose-900">
+                  Duplicate Subject Code detected: <strong>{duplicateMatch.code}</strong> already exists under{' '}
+                  <strong>
+                    {duplicateMatch.programme} · {duplicateMatch.regulation}
+                  </strong>{' '}
+                  ({duplicateMatch.name}).
                 </div>
               )}
             </div>
@@ -890,24 +1136,30 @@ export const SubjectEditorModal: React.FC<SubjectEditorModalProps> = ({
                 total 100%. Do not apply a generic distribution unless stated in the curriculum.
               </p>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 {[
                   {
                     key: 'cla1' as const,
-                    title: 'CLA-1 — Sessional I (Units I, II & III)',
+                    title: 'CLA-1 — Sessional I (Units I–III)',
                     data: cla1,
                     total: cla1Total,
                   },
                   {
                     key: 'cla2' as const,
-                    title: 'CLA-2 — Sessional II (Units IV & V)',
+                    title: 'CLA-2 — Sessional II (Units IV–V)',
                     data: cla2,
                     total: cla2Total,
+                  },
+                  {
+                    key: 'finalExam' as const,
+                    title: 'Final Exam — End Semester (Units I–V)',
+                    data: finalExam,
+                    total: finalExamTotal,
                   },
                 ].map((block) => (
                   <div key={block.key} className="glass-subsurface rounded-2xl p-4 space-y-3">
                     <div className="flex items-center justify-between gap-2">
-                      <h3 className="text-sm font-semibold text-[#172554]">{block.title}</h3>
+                      <h3 className="text-xs font-bold text-[#172554]">{block.title}</h3>
                       <span
                         className={`text-xs font-mono-num font-semibold ${
                           block.total === 100
@@ -917,18 +1169,15 @@ export const SubjectEditorModal: React.FC<SubjectEditorModalProps> = ({
                             : 'text-amber-700'
                         }`}
                       >
-                        Total: {block.total === null ? 'Not set' : `${block.total}%`}
+                        {block.total === null ? 'Not set' : `${block.total}%`}
                       </span>
                     </div>
 
                     {(['L1', 'L2', 'L3'] as const).map((lvl) => (
-                      <div key={lvl} className="flex items-center justify-between gap-3">
+                      <div key={lvl} className="flex items-center justify-between gap-2">
                         <div className="min-w-0">
                           <p className="text-xs font-semibold text-[#172554]">
-                            {lvl} — {ASSESSMENT_LEVELS[lvl].label}
-                          </p>
-                          <p className="text-[11px] text-[#64748B]">
-                            {ASSESSMENT_LEVELS[lvl].bloomsEquivalent}
+                            {lvl} — {ASSESSMENT_LEVELS[lvl].shortLabel}
                           </p>
                         </div>
                         <div className="flex items-center gap-1 shrink-0">
@@ -939,7 +1188,7 @@ export const SubjectEditorModal: React.FC<SubjectEditorModalProps> = ({
                             value={block.data[lvl] ?? ''}
                             onChange={(e) => setLevelValue(block.key, lvl, e.target.value)}
                             placeholder="—"
-                            className="glass-input w-20 rounded-xl px-2.5 py-1.5 text-sm text-right font-mono-num"
+                            className="glass-input w-16 rounded-xl px-2 py-1.5 text-xs text-right font-mono-num"
                           />
                           <span className="text-xs text-[#64748B]">%</span>
                         </div>
@@ -948,6 +1197,45 @@ export const SubjectEditorModal: React.FC<SubjectEditorModalProps> = ({
                   </div>
                 ))}
               </div>
+
+              <div className="glass-subsurface rounded-2xl p-4 space-y-2">
+                <label className="block text-xs font-bold text-[#172554]">
+                  Assessment Pattern Summary / Notes
+                </label>
+                <input
+                  type="text"
+                  value={form.assessmentDistribution.note ?? ''}
+                  onChange={(e) =>
+                    setForm((p) => ({
+                      ...p,
+                      assessmentDistribution: {
+                        ...p.assessmentDistribution,
+                        note: e.target.value,
+                      },
+                    }))
+                  }
+                  placeholder="e.g., CLA-1 (20% · Units I–III), CLA-2 (20% · Units IV–V), Final Exam (60% · Units I–V)"
+                  className="glass-input w-full rounded-xl px-3.5 py-2 text-xs"
+                />
+              </div>
+
+              <div className="glass-subsurface rounded-2xl p-4 space-y-2">
+                <label className="block text-xs font-bold text-[#172554]">
+                  Recommended Books &amp; References (one book per line)
+                </label>
+                <textarea
+                  rows={6}
+                  value={(form.recommendedBooks ?? []).join('\n')}
+                  onChange={(e) =>
+                    setForm((p) => ({
+                      ...p,
+                      recommendedBooks: e.target.value.split('\n'),
+                    }))
+                  }
+                  placeholder="Enter official LOCF recommended textbooks and reference books, one per line..."
+                  className="glass-input w-full rounded-xl px-3.5 py-2 text-xs leading-relaxed"
+                />
+              </div>
             </div>
           )}
         </div>
@@ -955,7 +1243,7 @@ export const SubjectEditorModal: React.FC<SubjectEditorModalProps> = ({
         {/* Footer */}
         <div className="px-6 py-4 border-t hairline-divider flex items-center justify-between gap-3">
           <span className="text-xs text-[#64748B]">
-            {form.published ? 'Published to Faculty Portal' : 'Draft — review before publishing'}
+            Theory subject · {form.published ? 'Active in Academic Curriculum' : 'Pending confirmation'}
           </span>
           <div className="flex items-center gap-2.5">
             <button
@@ -968,11 +1256,11 @@ export const SubjectEditorModal: React.FC<SubjectEditorModalProps> = ({
             <button
               type="button"
               onClick={handleSave}
-              disabled={saving}
-              className="glass-btn-primary rounded-xl px-4 py-2 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+              disabled={saving || Boolean(duplicateMatch) || practicalCheck.isPractical || practicalCheck.isNonTheory}
+              className="glass-btn-primary rounded-xl px-4 py-2 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Save className="w-3.5 h-3.5" />
-              <span>{saving ? 'Saving…' : 'Save Course'}</span>
+              <span>{saving ? 'Saving…' : saveLabel || 'Save Theory Subject'}</span>
             </button>
           </div>
         </div>

@@ -65,6 +65,7 @@ import {
   type DraftSyncOutcome,
 } from './services/syncEngine';
 import type {
+  AcademicYearRecord,
   AllocationDraft,
   AllocationDraftEntry,
   AllocationHistoryRecord,
@@ -78,6 +79,7 @@ import type {
   QuestionRecord,
   SessionalType,
   Subject,
+  SubjectActivation,
   SubjectAllocation,
   SubmittedPaper,
 } from './types/exam';
@@ -121,8 +123,10 @@ export function App() {
   const [storageError, setStorageError] = useState<string | null>(null);
 
   // Persistent IndexedDB + Firestore-synced state — strictly starts empty (zero mock data)
+  const [academicYears, setAcademicYears] = useState<AcademicYearRecord[]>([]);
   const [batches, setBatches] = useState<CurriculumBatch[]>([]);
   const [subjects, setSubjects] = useState<Subject[]>([]);
+  const [subjectActivations, setSubjectActivations] = useState<SubjectActivation[]>([]);
   const [facultyProfiles, setFacultyProfiles] = useState<FacultyProfile[]>([]);
   const [allocations, setAllocations] = useState<SubjectAllocation[]>([]);
   const [allocationDrafts, setAllocationDrafts] = useState<AllocationDraft[]>([]);
@@ -150,10 +154,6 @@ export function App() {
   const lastAutoAuditKeyRef = useRef<string>('');
 
   // Admin Dashboard drill-down filter states
-  const [subjectsInitialViewMode, setSubjectsInitialViewMode] = useState<
-    'theory' | 'non-theory' | 'allocations'
-  >('theory');
-  const [subjectsViewModeNonce, setSubjectsViewModeNonce] = useState(0);
   const [submissionsStatusFilter, setSubmissionsStatusFilter] =
     useState<SubmissionStatusFilter>('ALL');
   const [submissionsAcademicYearFilter, setSubmissionsAcademicYearFilter] =
@@ -163,9 +163,11 @@ export function App() {
   const loadAllData = useCallback(async () => {
     try {
       setStorageError(null);
-      const [b, s, fp, a, ad, ah, sm, q, ij, d, sub, cfg] = await Promise.all([
+      const [ayList, b, s, sa, fp, a, ad, ah, sm, q, ij, d, sub, cfg] = await Promise.all([
+        examRepository.listAcademicYears(),
         examRepository.listBatches(),
         examRepository.listSubjects(),
+        examRepository.listSubjectActivations(),
         examRepository.listFacultyProfiles(),
         examRepository.listAllocations(),
         examRepository.listAllocationDrafts(),
@@ -184,8 +186,10 @@ export function App() {
 
       const normalizedProfiles = fp.map(normalizeFacultyProfileRecord);
 
+      setAcademicYears(ayList);
       setBatches(b);
       setSubjects(s);
+      setSubjectActivations(sa);
       setFacultyProfiles(normalizedProfiles);
       setAllocations(a);
       setAllocationDrafts(ad);
@@ -399,10 +403,7 @@ export function App() {
   };
 
   const handleNavigate = (route: PortalRoute) => {
-    if (route === 'subjects') {
-      setSubjectsInitialViewMode('theory');
-      setSubjectsViewModeNonce((n) => n + 1);
-    } else if (route === 'submissions') {
+    if (route === 'submissions') {
       setSubmissionsStatusFilter('ALL');
       setSubmissionsAcademicYearFilter('ALL');
       setSubmissionsFilterNonce((n) => n + 1);
@@ -415,8 +416,6 @@ export function App() {
       navigateToRoute('faculty-allocation');
       return;
     }
-    setSubjectsInitialViewMode(mode);
-    setSubjectsViewModeNonce((n) => n + 1);
     navigateToRoute('subjects');
   };
 
@@ -534,6 +533,22 @@ export function App() {
     return result;
   };
 
+  const handleCurriculumSynced = useCallback(
+    (nextSubjects: Subject[], nextBatches?: CurriculumBatch[]) => {
+      setSubjects(nextSubjects);
+      if (nextBatches) setBatches(nextBatches);
+    },
+    []
+  );
+
+  const handleRegistrySynced = useCallback(
+    (nextSubjects: Subject[], nextActivations: SubjectActivation[]) => {
+      setSubjects(nextSubjects);
+      setSubjectActivations(nextActivations);
+    },
+    []
+  );
+
   const handleSaveAllocationDraft = async (draft: AllocationDraft) => {
     if (!user || user.role !== 'admin') return;
     await syncEngine.saveAllocationDraftWithSync(draft, user);
@@ -561,6 +576,7 @@ export function App() {
       existingAllocations: allocations,
       existingHistory: allocationHistory,
       allSubjects: subjects,
+      subjectActivations,
       adminUser: user,
     });
     const [nextAllocs, nextDrafts, nextHist] = await Promise.all([
@@ -687,6 +703,7 @@ export function App() {
       subjects,
       existingAllocations: allocations,
       existingHistory: allocationHistory,
+      subjectActivations,
       adminUser: user,
       notes: params.notes,
     });
@@ -1087,11 +1104,43 @@ export function App() {
     setSettings(canonicalSettings);
   };
 
+  const handleSaveAcademicYear = async (
+    record: AcademicYearRecord,
+    onStage?: (stage: 'saving' | 'verifying') => void
+  ) => {
+    if (!user || user.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can manage Academic Years.');
+    }
+    const result = await syncEngine.saveAcademicYearWithReadback({
+      record,
+      existingRecords: academicYears,
+      user,
+      onStage,
+    });
+    // Immediately update shared application-level Academic Years state from verified readback
+    setAcademicYears(result.academicYears);
+
+    // Sync institutional defaultAcademicYear only when Admin explicitly designates a new Current Academic Year
+    if (result.saved.isCurrent && result.saved.name !== settings.defaultAcademicYear) {
+      await handleSaveSettings({
+        ...settings,
+        defaultAcademicYear: result.saved.name,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+
+    return {
+      saved: result.saved,
+      academicYears: result.academicYears,
+      serverConfirmed: result.serverConfirmed,
+    };
+  };
+
   if (!user) {
     return <LoginPage onLoginSuccess={handleLoginSuccess} />;
   }
 
-  const pageMeta: Record<PortalRoute, { title: string; subtitle: string }> = {
+  const pageMeta: Record<PortalRoute, { title: string; subtitle?: string }> = {
     dashboard:
       user.role === 'faculty'
         ? {
@@ -1110,17 +1159,13 @@ export function App() {
     subjects: {
       title: 'Subject Management',
       subtitle:
-        'Published Theory courses and excluded non-theory records across configured programmes and regulations',
+        'Consolidated Theory Subject Registry linked to Academic Curriculum with semester-wise Active/Inactive control',
     },
     'faculty-master': {
       title: 'Faculty Master',
-      subtitle:
-        'Manage institutional faculty profiles, CSV rosters, login identities, and active eligibility',
     },
     'faculty-accounts': {
       title: 'Faculty Account Status',
-      subtitle:
-        'Monitor self-registered faculty accounts, review conflicts, manage access suspension, and inspect audit history',
     },
     'faculty-allocation': {
       title: 'Faculty Allocation',
@@ -1176,10 +1221,12 @@ export function App() {
       d.createdBy === user.username ||
       (userFacultyKey && facultyIdKey(d.createdBy) === userFacultyKey)
   );
-  // Strict published-allocation scope for Faculty Portal (unpublished drafts never grant access)
+  // Strict published-allocation + Active-subject scope for Faculty Portal active workflows
+  // (Historical submissions remain preserved & accessible via SubmissionsView)
   const facultyAllocatedSubjects =
     user.role === 'faculty'
-      ? resolveFacultyAllocatedSubjects(user, subjects, allocations).allocatedSubjects
+      ? resolveFacultyAllocatedSubjects(user, subjects, allocations, subjectActivations)
+          .allocatedSubjects
       : subjects;
 
   // Scope visible import jobs: Faculty sees their own jobs; Admin sees all departmental import jobs
@@ -1215,7 +1262,10 @@ export function App() {
       onLogout={handleLogout}
       pageTitle={meta.title}
       pageSubtitle={meta.subtitle}
-      hidePageHeader={user.role === 'faculty' && safeRoute === 'paper-builder'}
+      hidePageHeader={
+        (user.role === 'faculty' && safeRoute === 'paper-builder') ||
+        (user.role === 'admin' && safeRoute === 'faculty-accounts')
+      }
       submissionCount={user.role === 'faculty' ? facultyOwnSubmissions.length : submissions.length}
       activeImportCount={activeImportCount}
       topBanner={
@@ -1241,6 +1291,7 @@ export function App() {
         <>
           {safeRoute === 'dashboard' && (
             <FacultyDashboard
+              academicYears={academicYears}
               subjects={facultyAllocatedSubjects}
               questions={questions}
               drafts={facultyOwnDrafts}
@@ -1261,6 +1312,7 @@ export function App() {
           {safeRoute === 'question-bank' && (
             <QuestionBankView
               user={user}
+              academicYears={academicYears}
               subjects={facultyAllocatedSubjects}
               questions={questions}
               importJobs={visibleImportJobs}
@@ -1301,6 +1353,7 @@ export function App() {
             <QuestionPaperBuilder
               user={user}
               settings={settings}
+              academicYears={academicYears}
               subjects={facultyAllocatedSubjects}
               allocations={allocations}
               questions={questions}
@@ -1322,6 +1375,7 @@ export function App() {
             <SubmissionsView
               user={user}
               settings={settings}
+              academicYears={academicYears}
               submissions={submissions}
               mode="faculty"
             />
@@ -1331,6 +1385,7 @@ export function App() {
         <>
           {safeRoute === 'dashboard' && (
             <AdminDashboard
+              academicYears={academicYears}
               batches={batches}
               subjects={subjects}
               allocations={allocations}
@@ -1347,13 +1402,20 @@ export function App() {
             <AdminCurriculumModule
               user={user}
               settings={settings}
+              academicYears={academicYears}
               batches={batches}
               subjects={subjects}
+              allocations={allocations}
+              questions={questions}
+              drafts={drafts}
+              submissions={submissions}
+              subjectMappings={subjectMappings}
               onSaveBatchAndSubjects={handleSaveBatchAndSubjects}
               onSaveSubject={handleSaveSubject}
               onDeleteSubject={handleDeleteSubject}
               onPublishSubjects={handlePublishSubjects}
               onDeleteBatch={handleDeleteBatch}
+              onCurriculumSynced={handleCurriculumSynced}
             />
           )}
 
@@ -1361,14 +1423,19 @@ export function App() {
             <AdminSubjectsView
               user={user}
               settings={settings}
+              academicYears={academicYears}
+              batches={batches}
               subjects={subjects}
-              facultyProfiles={facultyProfiles}
+              subjectActivations={subjectActivations}
               allocations={allocations}
-              initialViewMode={subjectsInitialViewMode}
-              viewModeNonce={subjectsViewModeNonce}
+              allocationDrafts={allocationDrafts}
+              questions={questions}
+              drafts={drafts}
+              submissions={submissions}
+              subjectMappings={subjectMappings}
               onSaveSubject={handleSaveSubject}
-              onSaveAllocation={handleSaveAllocation}
-              onDeleteAllocation={handleDeleteAllocation}
+              onSaveAcademicYear={handleSaveAcademicYear}
+              onRegistrySynced={handleRegistrySynced}
               onNavigateCurriculum={() => handleNavigate('curriculum')}
               onOpenFacultyAllocation={() => handleNavigate('faculty-allocation')}
             />
@@ -1383,8 +1450,6 @@ export function App() {
               onSaveFacultyProfile={handleSaveFacultyProfile}
               onImportFacultyProfiles={handleImportFacultyProfiles}
               onSyncRegisteredFaculty={handleSyncRegisteredFaculty}
-              onOpenFacultyAllocation={() => handleNavigate('faculty-allocation')}
-              onOpenAccountProvisioning={() => handleNavigate('faculty-accounts')}
             />
           )}
 
@@ -1400,15 +1465,16 @@ export function App() {
                 }
                 await loadAllData();
               }}
-              onOpenFacultyMaster={() => handleNavigate('faculty-master')}
             />
           )}
 
           {safeRoute === 'faculty-allocation' && (
             <AdminFacultyAllocationView
               user={user}
+              academicYears={academicYears}
               batches={batches}
               subjects={subjects}
+              subjectActivations={subjectActivations}
               facultyProfiles={facultyProfiles}
               allocations={allocations}
               allocationDrafts={allocationDrafts}
@@ -1433,6 +1499,7 @@ export function App() {
           {safeRoute === 'data-import' && (
             <AdminDataImportView
               user={user}
+              academicYears={academicYears}
               batches={batches}
               subjects={subjects}
               facultyProfiles={facultyProfiles}
@@ -1453,12 +1520,17 @@ export function App() {
           )}
 
           {safeRoute === 'exam-pattern' && (
-            <AdminExamPatternView settings={settings} onSaveSettings={handleSaveSettings} />
+            <AdminExamPatternView
+              settings={settings}
+              academicYears={academicYears}
+              onSaveSettings={handleSaveSettings}
+            />
           )}
 
           {safeRoute === 'question-bank' && (
             <QuestionBankView
               user={user}
+              academicYears={academicYears}
               subjects={subjects}
               questions={questions}
               importJobs={visibleImportJobs}
@@ -1495,6 +1567,7 @@ export function App() {
             <SubmissionsView
               user={user}
               settings={settings}
+              academicYears={academicYears}
               batches={batches}
               subjects={subjects}
               allocations={allocations}

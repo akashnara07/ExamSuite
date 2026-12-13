@@ -19,7 +19,9 @@ import {
   X,
 } from 'lucide-react';
 import { computeSubjectAvailability, getSessionalLabel } from '../rules/pci2026';
+import { academicYearMatches, resolveAcademicYearValueList } from '../services/academicYearRegistry';
 import type {
+  AcademicYearRecord,
   CurriculumBatch,
   InstitutionalSettings,
   QuestionRecord,
@@ -31,6 +33,7 @@ import type { AdminRoute } from './PortalShell';
 import type { SubmissionStatusFilter } from './SubmissionsView';
 
 export interface AdminDashboardDataset {
+  academicYears?: AcademicYearRecord[];
   batches: CurriculumBatch[];
   subjects: Subject[];
   allocations: SubjectAllocation[];
@@ -132,7 +135,10 @@ function formatActivityTimestamp(iso: string): string {
 }
 
 export function extractAcademicContextOptions(
-  data: Pick<AdminDashboardDataset, 'batches' | 'subjects' | 'allocations' | 'submissions'>,
+  data: Pick<
+    AdminDashboardDataset,
+    'academicYears' | 'batches' | 'subjects' | 'allocations' | 'submissions'
+  >,
   filter: AcademicContextFilter
 ): AcademicContextOptions {
   const subjectById = new Map<string, Subject>();
@@ -173,34 +179,39 @@ export function extractAcademicContextOptions(
       ? filter.regulation
       : 'ALL';
 
-  const academicYearSet = new Set<string>();
+  const legacyAcademicYears: string[] = [];
   for (const b of data.batches) {
     if (effectiveProgramme !== 'ALL' && b.programme !== effectiveProgramme) continue;
     if (effectiveRegulation !== 'ALL' && b.regulation !== effectiveRegulation) continue;
-    if (b.academicYear?.trim()) academicYearSet.add(b.academicYear.trim());
+    if (b.academicYear?.trim()) legacyAcademicYears.push(b.academicYear.trim());
   }
   for (const s of data.subjects) {
     if (effectiveProgramme !== 'ALL' && s.programme !== effectiveProgramme) continue;
     if (effectiveRegulation !== 'ALL' && s.regulation !== effectiveRegulation) continue;
-    if (s.academicYear?.trim()) academicYearSet.add(s.academicYear.trim());
+    if (s.academicYear?.trim()) legacyAcademicYears.push(s.academicYear.trim());
   }
   for (const sub of data.submissions) {
     if (effectiveProgramme !== 'ALL' && sub.programme !== effectiveProgramme) continue;
     if (effectiveRegulation !== 'ALL' && sub.regulation !== effectiveRegulation) continue;
-    if (sub.academicYear?.trim()) academicYearSet.add(sub.academicYear.trim());
+    if (sub.academicYear?.trim()) legacyAcademicYears.push(sub.academicYear.trim());
   }
   for (const alloc of data.allocations) {
     const linkedSub = subjectById.get(alloc.subjectId);
     if (effectiveProgramme !== 'ALL' && linkedSub?.programme !== effectiveProgramme) continue;
     if (effectiveRegulation !== 'ALL' && linkedSub?.regulation !== effectiveRegulation) continue;
     const ay = alloc.academicYear?.trim() || linkedSub?.academicYear?.trim();
-    if (ay) academicYearSet.add(ay);
+    if (ay) legacyAcademicYears.push(ay);
   }
-  const academicYears = Array.from(academicYearSet).sort((a, b) => b.localeCompare(a));
-  const effectiveAcademicYear =
-    filter.academicYear !== 'ALL' && academicYears.includes(filter.academicYear)
-      ? filter.academicYear
-      : 'ALL';
+  const academicYears = resolveAcademicYearValueList({
+    registry: data.academicYears ?? [],
+    extraValues: legacyAcademicYears,
+    includeInactive: true,
+  });
+  const matchedAcademicYear =
+    filter.academicYear !== 'ALL'
+      ? academicYears.find((ay) => academicYearMatches(ay, filter.academicYear))
+      : undefined;
+  const effectiveAcademicYear = matchedAcademicYear ?? 'ALL';
 
   const hasAnyContext =
     programmes.length > 0 || regulations.length > 0 || academicYears.length > 0;
@@ -229,7 +240,10 @@ function matchesAcademicContext(
   if (ctx.effectiveRegulation !== 'ALL' && record.regulation !== ctx.effectiveRegulation) {
     return false;
   }
-  if (ctx.effectiveAcademicYear !== 'ALL' && record.academicYear !== ctx.effectiveAcademicYear) {
+  if (
+    ctx.effectiveAcademicYear !== 'ALL' &&
+    !academicYearMatches(record.academicYear, ctx.effectiveAcademicYear)
+  ) {
     return false;
   }
   return true;
@@ -238,7 +252,7 @@ function matchesAcademicContext(
 export function computeAdminDashboardMetrics(
   data: Pick<
     AdminDashboardDataset,
-    'batches' | 'subjects' | 'allocations' | 'questions' | 'submissions'
+    'academicYears' | 'batches' | 'subjects' | 'allocations' | 'questions' | 'submissions'
   >,
   filter: AcademicContextFilter
 ): AdminDashboardMetrics {
@@ -302,7 +316,7 @@ export function computeAdminDashboardMetrics(
     }
     if (ctx.effectiveAcademicYear !== 'ALL') {
       const allocYear = alloc.academicYear || linked?.academicYear || '';
-      if (allocYear !== ctx.effectiveAcademicYear) return false;
+      if (!academicYearMatches(allocYear, ctx.effectiveAcademicYear)) return false;
     }
     return true;
   });
@@ -469,7 +483,7 @@ export function buildAdminRecentActivity(
     }
     if (ctx.effectiveAcademicYear !== 'ALL') {
       const allocYear = alloc.academicYear || linked?.academicYear || '';
-      if (allocYear !== ctx.effectiveAcademicYear) continue;
+      if (!academicYearMatches(allocYear, ctx.effectiveAcademicYear)) continue;
     }
 
     const facultyLabel = alloc.facultyUsername
@@ -556,6 +570,7 @@ const ACTIVITY_ICON_MAP: Record<
 };
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
+  academicYears = [],
   batches,
   subjects,
   allocations,
@@ -582,29 +597,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const contextOptions = useMemo(
     () =>
       extractAcademicContextOptions(
-        { batches, subjects, allocations, submissions },
+        { academicYears, batches, subjects, allocations, submissions },
         filter
       ),
-    [batches, subjects, allocations, submissions, filter]
+    [academicYears, batches, subjects, allocations, submissions, filter]
   );
 
   const metrics = useMemo(
     () =>
       computeAdminDashboardMetrics(
-        { batches, subjects, allocations, questions, submissions },
+        { academicYears, batches, subjects, allocations, questions, submissions },
         filter
       ),
-    [batches, subjects, allocations, questions, submissions, filter]
+    [academicYears, batches, subjects, allocations, questions, submissions, filter]
   );
 
   const recentActivity = useMemo(
     () =>
       buildAdminRecentActivity(
-        { batches, subjects, allocations, questions, submissions, settings },
+        { academicYears, batches, subjects, allocations, questions, submissions, settings },
         filter,
         8
       ),
-    [batches, subjects, allocations, questions, submissions, settings, filter]
+    [academicYears, batches, subjects, allocations, questions, submissions, settings, filter]
   );
 
   const hasCustomFilter =

@@ -12,7 +12,9 @@ import {
   Scale,
 } from 'lucide-react';
 import { computeSubjectAvailability, getCreditTier } from '../rules/pci2026';
+import { academicYearMatches, resolveAcademicYearValueList } from '../services/academicYearRegistry';
 import type {
+  AcademicYearRecord,
   DraftPaper,
   QuestionRecord,
   SessionalType,
@@ -21,6 +23,7 @@ import type {
 } from '../types/exam';
 
 interface FacultyDashboardProps {
+  academicYears?: AcademicYearRecord[];
   subjects: Subject[];
   questions: QuestionRecord[];
   drafts: DraftPaper[];
@@ -31,6 +34,7 @@ interface FacultyDashboardProps {
 }
 
 export const FacultyDashboard: React.FC<FacultyDashboardProps> = ({
+  academicYears: academicYearRecords = [],
   subjects,
   questions,
   drafts,
@@ -73,19 +77,18 @@ export const FacultyDashboard: React.FC<FacultyDashboardProps> = ({
 
   const academicYears = useMemo(
     () =>
-      Array.from(
-        new Set(
-          publishedSubjects
-            .filter(
-              (s) =>
-                (programmeFilter === 'ALL' || s.programme === programmeFilter) &&
-                (regulationFilter === 'ALL' || s.regulation === regulationFilter)
-            )
-            .map((s) => s.academicYear)
-            .filter(Boolean)
-        )
-      ).sort(),
-    [publishedSubjects, programmeFilter, regulationFilter]
+      resolveAcademicYearValueList({
+        registry: academicYearRecords,
+        extraValues: publishedSubjects
+          .filter(
+            (s) =>
+              (programmeFilter === 'ALL' || s.programme === programmeFilter) &&
+              (regulationFilter === 'ALL' || s.regulation === regulationFilter)
+          )
+          .map((s) => s.academicYear),
+        includeInactive: true,
+      }),
+    [academicYearRecords, publishedSubjects, programmeFilter, regulationFilter]
   );
 
   const years = useMemo(
@@ -97,7 +100,8 @@ export const FacultyDashboard: React.FC<FacultyDashboardProps> = ({
               (s) =>
                 (programmeFilter === 'ALL' || s.programme === programmeFilter) &&
                 (regulationFilter === 'ALL' || s.regulation === regulationFilter) &&
-                (academicYearFilter === 'ALL' || s.academicYear === academicYearFilter)
+                (academicYearFilter === 'ALL' ||
+                  academicYearMatches(s.academicYear, academicYearFilter))
             )
             .map((s) => s.year)
         )
@@ -114,7 +118,8 @@ export const FacultyDashboard: React.FC<FacultyDashboardProps> = ({
               (s) =>
                 (programmeFilter === 'ALL' || s.programme === programmeFilter) &&
                 (regulationFilter === 'ALL' || s.regulation === regulationFilter) &&
-                (academicYearFilter === 'ALL' || s.academicYear === academicYearFilter) &&
+                (academicYearFilter === 'ALL' ||
+                  academicYearMatches(s.academicYear, academicYearFilter)) &&
                 (yearFilter === 'ALL' || String(s.year) === yearFilter)
             )
             .map((s) => s.semester)
@@ -136,7 +141,12 @@ export const FacultyDashboard: React.FC<FacultyDashboardProps> = ({
     return publishedSubjects.filter((sub) => {
       if (programmeFilter !== 'ALL' && sub.programme !== programmeFilter) return false;
       if (regulationFilter !== 'ALL' && sub.regulation !== regulationFilter) return false;
-      if (academicYearFilter !== 'ALL' && sub.academicYear !== academicYearFilter) return false;
+      if (
+        academicYearFilter !== 'ALL' &&
+        !academicYearMatches(sub.academicYear, academicYearFilter)
+      ) {
+        return false;
+      }
       if (yearFilter !== 'ALL' && String(sub.year) !== yearFilter) return false;
       if (semesterFilter !== 'ALL' && String(sub.semester) !== semesterFilter) return false;
       return true;
@@ -191,7 +201,12 @@ export const FacultyDashboard: React.FC<FacultyDashboardProps> = ({
     return submissions.filter((s) => {
       if (programmeFilter !== 'ALL' && s.programme !== programmeFilter) return false;
       if (regulationFilter !== 'ALL' && s.regulation !== regulationFilter) return false;
-      if (academicYearFilter !== 'ALL' && s.academicYear !== academicYearFilter) return false;
+      if (
+        academicYearFilter !== 'ALL' &&
+        !academicYearMatches(s.academicYear, academicYearFilter)
+      ) {
+        return false;
+      }
       if (yearFilter !== 'ALL' && String(s.year) !== yearFilter) return false;
       if (semesterFilter !== 'ALL' && String(s.semester) !== semesterFilter) return false;
       return true;

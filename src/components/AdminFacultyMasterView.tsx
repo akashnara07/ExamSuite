@@ -2,13 +2,11 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
-  ArrowRight,
   Building2,
   CheckCircle2,
   Download,
   Edit3,
   FileSpreadsheet,
-  KeyRound,
   RefreshCw,
   Search,
   Upload,
@@ -38,8 +36,10 @@ interface AdminFacultyMasterViewProps {
   onSaveFacultyProfile: (profile: FacultyProfile) => Promise<void>;
   onImportFacultyProfiles: (profiles: FacultyProfile[]) => Promise<void>;
   onSyncRegisteredFaculty: () => Promise<{ imported: number; linked: number }>;
-  onOpenFacultyAllocation: () => void;
+  onOpenFacultyAllocation?: () => void;
   onOpenAccountProvisioning?: () => void;
+  embedded?: boolean;
+  onOpenFacultyExcelImport?: () => void;
 }
 
 interface FacultyFormState {
@@ -79,8 +79,7 @@ export const AdminFacultyMasterView: React.FC<AdminFacultyMasterViewProps> = ({
   onSaveFacultyProfile,
   onImportFacultyProfiles,
   onSyncRegisteredFaculty,
-  onOpenFacultyAllocation,
-  onOpenAccountProvisioning,
+  onOpenFacultyExcelImport,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
@@ -431,13 +430,13 @@ export const AdminFacultyMasterView: React.FC<AdminFacultyMasterViewProps> = ({
   return (
     <div className="space-y-5">
       {/* Header Action Bar */}
-      <div className="glass-panel rounded-2xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+      <div className="glass-panel rounded-2xl p-4 sm:p-5 flex flex-col md:flex-row md:items-center md:justify-between gap-3.5">
         <div className="min-w-0">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-xl icon-glass-blue flex items-center justify-center shrink-0">
               <Users className="w-4.5 h-4.5 text-[#3975E8]" />
             </div>
-            <div>
+            <div className="min-w-0">
               <h2 className="text-[17px] font-semibold text-[#172554] leading-tight">
                 Faculty Master Directory
               </h2>
@@ -448,13 +447,13 @@ export const AdminFacultyMasterView: React.FC<AdminFacultyMasterViewProps> = ({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           {cloudSyncEnabled && (
             <button
               type="button"
               onClick={handleSyncRegisteredUsers}
               disabled={syncingUsers}
-              className="glass-btn px-3.5 py-2 rounded-xl text-[12.5px] font-medium flex items-center gap-1.5"
+              className="glass-btn px-3.5 py-2 rounded-xl text-[12.5px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
               title="Link signed-in Firebase faculty accounts into Faculty Master"
             >
               <RefreshCw className={`w-3.5 h-3.5 text-[#3975E8] ${syncingUsers ? 'animate-spin' : ''}`} />
@@ -467,37 +466,29 @@ export const AdminFacultyMasterView: React.FC<AdminFacultyMasterViewProps> = ({
               setCsvText('');
               setImportOpen(true);
             }}
-            className="glass-btn px-3.5 py-2 rounded-xl text-[12.5px] font-medium flex items-center gap-1.5"
+            className="glass-btn px-3.5 py-2 rounded-xl text-[12.5px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Upload className="w-3.5 h-3.5 text-[#5A67E8]" />
             <span>Import CSV</span>
           </button>
-          <button
-            type="button"
-            onClick={openAddModal}
-            className="glass-btn-primary px-4 py-2 rounded-xl text-[12.5px] font-semibold flex items-center gap-1.5"
-          >
-            <UserPlus className="w-3.5 h-3.5" />
-            <span>Add Faculty</span>
-          </button>
-          {onOpenAccountProvisioning && (
+          {onOpenFacultyExcelImport && (
             <button
               type="button"
-              onClick={onOpenAccountProvisioning}
-              className="glass-btn px-3.5 py-2 rounded-xl text-[12.5px] font-medium text-[#172554] flex items-center gap-1.5"
-              title="View self-registered faculty account linkage, verification, and access governance"
+              onClick={onOpenFacultyExcelImport}
+              className="glass-btn px-3.5 py-2 rounded-xl text-[12.5px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              title="Open Advanced Administration Faculty Excel Import (.xlsx)"
             >
-              <KeyRound className="w-3.5 h-3.5 text-[#5A67E8]" />
-              <span>Account Status</span>
+              <FileSpreadsheet className="w-3.5 h-3.5 text-[#3975E8]" />
+              <span>Excel Import (.xlsx)</span>
             </button>
           )}
           <button
             type="button"
-            onClick={onOpenFacultyAllocation}
-            className="glass-btn px-3.5 py-2 rounded-xl text-[12.5px] font-medium text-[#3975E8] flex items-center gap-1.5"
+            onClick={openAddModal}
+            className="glass-btn-primary px-4 py-2 rounded-xl text-[12.5px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <span>Faculty Allocation</span>
-            <ArrowRight className="w-3.5 h-3.5" />
+            <UserPlus className="w-3.5 h-3.5" />
+            <span>Add Faculty</span>
           </button>
         </div>
       </div>

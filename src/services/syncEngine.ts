@@ -14,6 +14,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import type {
+  AcademicYearRecord,
   AllocationDraft,
   AllocationDraftEntry,
   AllocationHistoryEntry,
@@ -29,6 +30,7 @@ import type {
   QuestionRecord,
   SessionalType,
   Subject,
+  SubjectActivation,
   SubjectAllocation,
   SubmittedPaper,
   SyncState,
@@ -71,6 +73,87 @@ import {
   prepareAllInstitutionalAllocationsForPersistence,
   validateAllocationPayloadAgainstRules,
 } from './institutionalImport';
+import {
+  detectPracticalOrNonTheorySubject,
+  sanitizeCurriculumBatchForFirestore,
+  sanitizeSubjectForFirestore,
+  type PracticalCurriculumAuditItem,
+} from './curriculumReconciliation';
+import {
+  isSubjectActiveForExamContext,
+  sanitizeSubjectActivationForFirestore,
+} from './subjectRegistry';
+import {
+  sanitizeAcademicYearForFirestore,
+  sortAcademicYearsNewestFirst,
+} from './academicYearRegistry';
+
+export interface CurriculumServerLoadResult {
+  subjects: Subject[];
+  batches: CurriculumBatch[];
+  syncedAt: string;
+  projectId: string;
+  databaseId: string;
+}
+
+export interface SubjectRegistryServerLoadResult {
+  subjects: Subject[];
+  subjectActivations: SubjectActivation[];
+  syncedAt: string;
+  projectId: string;
+  databaseId: string;
+}
+
+export interface BulkSubjectActivationFailure {
+  activationId: string;
+  subjectId: string;
+  subjectCode: string;
+  error: string;
+}
+
+export interface BulkSubjectActivationResult {
+  projectId: string;
+  databaseId: string;
+  requestedCount: number;
+  savedCount: number;
+  failedWrites: BulkSubjectActivationFailure[];
+  serverReadbackConfirmedCount: number;
+  serverReadbackMismatchedIds: string[];
+  refreshedActivations: SubjectActivation[];
+  verifiedAt: string;
+}
+
+export interface ConsolidatedCurriculumSaveFailure {
+  subjectId: string;
+  subjectCode: string;
+  subjectName: string;
+  error: string;
+}
+
+export interface ConsolidatedCurriculumSaveResult {
+  projectId: string;
+  databaseId: string;
+  savedCount: number;
+  failedWrites: ConsolidatedCurriculumSaveFailure[];
+  batchSaved: boolean;
+  batchError: string | null;
+  serverReadbackConfirmedCount: number;
+  serverReadbackMissingIds: string[];
+  serverTotalSubjects: number;
+  refreshedSubjects: Subject[];
+  refreshedBatches: CurriculumBatch[];
+  verifiedAt: string;
+}
+
+export interface PracticalCurriculumCleanupResult {
+  deletedSubjectIds: string[];
+  deletedSubjectCodes: string[];
+  deletedMappingIds: string[];
+  failedDeletions: { subjectId: string; subjectCode: string; error: string }[];
+  remainingPracticalOnServer: number;
+  refreshedSubjects: Subject[];
+  verifiedAt: string;
+}
 
 export interface DraftConflictPayload {
   draftId: string;
@@ -166,7 +249,7 @@ interface FirestoreTokenDiagnostic {
   projectId: string;
 }
 
-function getRuntimeFirestoreBinding(): { projectId: string; databaseId: string } {
+export function getRuntimeFirestoreBinding(): { projectId: string; databaseId: string } {
   const internal = db as unknown as {
     _databaseId?: { projectId?: string; database?: string };
   };
@@ -497,8 +580,10 @@ export const syncEngine = {
       const userFacultyCode = normalizeFacultyId(user.facultyCode);
 
       const [
+        academicYearsSnap,
         batchesSnap,
         subjectsSnap,
+        subjectActivationsSnap,
         questionsSnap,
         settingsSnap,
         allocationsByUidSnap,
@@ -513,8 +598,10 @@ export const syncEngine = {
         subjectMappingsSnap,
         importJobsSnap,
       ] = await Promise.all([
-        getDocs(query(collection(db, 'curriculumBatches'), limit(100))),
-        getDocs(query(collection(db, 'subjects'), limit(250))),
+        getDocs(query(collection(db, 'academicYears'), limit(100))).catch(() => null),
+        getDocs(query(collection(db, 'curriculumBatches'), limit(150))).catch(() => null),
+        getDocs(query(collection(db, 'subjects'), limit(500))).catch(() => null),
+        getDocs(query(collection(db, 'subjectActivations'), limit(1000))).catch(() => null),
         getDocs(query(collection(db, 'questions'), limit(1000))),
         getDoc(doc(db, 'settings', 'default')),
         user.role === 'admin'
@@ -583,8 +670,18 @@ export const syncEngine = {
             ).catch(() => null),
       ]);
 
-      const remoteBatches = batchesSnap.docs.map((d) => d.data() as CurriculumBatch);
-      const remoteSubjects = subjectsSnap.docs.map((d) => d.data() as Subject);
+      const remoteAcademicYears = academicYearsSnap
+        ? academicYearsSnap.docs.map((d) => d.data() as AcademicYearRecord)
+        : null;
+      const remoteBatches = batchesSnap
+        ? batchesSnap.docs.map((d) => d.data() as CurriculumBatch)
+        : null;
+      const remoteSubjects = subjectsSnap
+        ? subjectsSnap.docs.map((d) => d.data() as Subject)
+        : null;
+      const remoteSubjectActivations = subjectActivationsSnap
+        ? subjectActivationsSnap.docs.map((d) => d.data() as SubjectActivation)
+        : null;
       const rawRemoteQuestions = questionsSnap.docs.map((d) => d.data() as QuestionRecord);
       const { normalizedQuestions: remoteQuestions } =
         recalculateStoredQuestionVerifications(rawRemoteQuestions);
@@ -612,8 +709,62 @@ export const syncEngine = {
         recalculateStoredDraftVerifications(rawRemoteDrafts);
       const remoteSubmissions = submissionsSnap.docs.map((d) => d.data() as SubmittedPaper);
 
-      if (remoteBatches.length > 0) await examRepository.saveBatchesBulk(remoteBatches);
-      if (remoteSubjects.length > 0) await examRepository.saveSubjectsBulk(remoteSubjects);
+      if (remoteAcademicYears) {
+        const hasPendingAY = pendingList.some((m) => m.collection === 'academicYears');
+        if (!hasPendingAY) {
+          const localAYs = await examRepository.listAcademicYears();
+          const remoteAYIds = new Set(remoteAcademicYears.map((a) => a.id));
+          for (const lay of localAYs) {
+            if (!remoteAYIds.has(lay.id)) {
+              await examRepository.deleteAcademicYear(lay.id);
+            }
+          }
+        }
+        if (remoteAcademicYears.length > 0) {
+          await examRepository.saveAcademicYearsBulk(remoteAcademicYears);
+        }
+      }
+      if (remoteBatches) {
+        const hasPendingBatch = pendingList.some((m) => m.collection === 'curriculumBatches');
+        if (!hasPendingBatch) {
+          const localBatches = await examRepository.listBatches();
+          const remoteBatchIds = new Set(remoteBatches.map((b) => b.id));
+          for (const lb of localBatches) {
+            if (!remoteBatchIds.has(lb.id)) {
+              await examRepository.deleteBatch(lb.id);
+            }
+          }
+        }
+        if (remoteBatches.length > 0) await examRepository.saveBatchesBulk(remoteBatches);
+      }
+      if (remoteSubjects) {
+        const hasPendingSubject = pendingList.some((m) => m.collection === 'subjects');
+        if (!hasPendingSubject) {
+          const localSubjects = await examRepository.listSubjects();
+          const remoteSubjectIds = new Set(remoteSubjects.map((s) => s.id));
+          for (const ls of localSubjects) {
+            if (!remoteSubjectIds.has(ls.id)) {
+              await examRepository.deleteSubject(ls.id);
+            }
+          }
+        }
+        if (remoteSubjects.length > 0) await examRepository.saveSubjectsBulk(remoteSubjects);
+      }
+      if (remoteSubjectActivations) {
+        const hasPendingActivation = pendingList.some((m) => m.collection === 'subjectActivations');
+        if (!hasPendingActivation) {
+          const localActs = await examRepository.listSubjectActivations();
+          const remoteActIds = new Set(remoteSubjectActivations.map((a) => a.id));
+          for (const la of localActs) {
+            if (!remoteActIds.has(la.id)) {
+              await examRepository.deleteSubjectActivation(la.id);
+            }
+          }
+        }
+        if (remoteSubjectActivations.length > 0) {
+          await examRepository.saveSubjectActivationsBulk(remoteSubjectActivations);
+        }
+      }
       if (remoteQuestions.length > 0) await examRepository.saveQuestionsBulk(remoteQuestions);
 
       // Sync allocations cleanly: remove stale local allocations that are no longer published in cloud
@@ -1178,6 +1329,788 @@ export const syncEngine = {
     }
   },
 
+  /**
+   * Authoritative server-side read of Academic Curriculum (`subjects` + `curriculumBatches`)
+   * directly from the named Firestore database (`ai-studio-srmcopexamsuite-...`).
+   * Never masks Firestore read errors as an empty curriculum.
+   */
+  async loadCurriculumFromServer(user: AuthUser): Promise<CurriculumServerLoadResult> {
+    const binding = getRuntimeFirestoreBinding();
+    if (!isCloudSyncEnabled(user)) {
+      throw new Error(
+        `Firebase cloud session is not active for ${binding.projectId} / ${binding.databaseId}. Sign in with your verified Firebase account to load live curriculum data.`
+      );
+    }
+    if (!isOnline()) {
+      throw new Error('Network appears offline. Reconnect to load live Academic Curriculum records from Firestore.');
+    }
+
+    const tokenState = await refreshIdTokenForFirestoreWrite();
+
+    let subjectsSnap;
+    let batchesSnap;
+    try {
+      [subjectsSnap, batchesSnap] = await Promise.all([
+        executeWithPermissionRetry(
+          () => getDocsFromServer(query(collection(db, 'subjects'), limit(500))),
+          'subjects (server read)'
+        ),
+        executeWithPermissionRetry(
+          () => getDocsFromServer(query(collection(db, 'curriculumBatches'), limit(150))),
+          'curriculumBatches (server read)'
+        ),
+      ]);
+    } catch (err) {
+      throw new Error(formatFirestoreWriteError(err, 'subjects / curriculumBatches', tokenState));
+    }
+
+    const remoteSubjects = subjectsSnap.docs.map((d) => d.data() as Subject);
+    const remoteBatches = batchesSnap.docs.map((d) => d.data() as CurriculumBatch);
+
+    // Synchronize local IndexedDB mirror cleanly with authoritative server snapshot
+    const pendingList = await examRepository.listPendingSync();
+    const hasPendingSubject = pendingList.some((m) => m.collection === 'subjects');
+    if (!hasPendingSubject) {
+      const localSubjects = await examRepository.listSubjects();
+      const remoteIds = new Set(remoteSubjects.map((s) => s.id));
+      for (const ls of localSubjects) {
+        if (!remoteIds.has(ls.id)) {
+          await examRepository.deleteSubject(ls.id);
+        }
+      }
+    }
+    if (remoteSubjects.length > 0) {
+      await examRepository.saveSubjectsBulk(remoteSubjects);
+    }
+
+    const hasPendingBatch = pendingList.some((m) => m.collection === 'curriculumBatches');
+    if (!hasPendingBatch) {
+      const localBatches = await examRepository.listBatches();
+      const remoteBatchIds = new Set(remoteBatches.map((b) => b.id));
+      for (const lb of localBatches) {
+        if (!remoteBatchIds.has(lb.id)) {
+          await examRepository.deleteBatch(lb.id);
+        }
+      }
+    }
+    if (remoteBatches.length > 0) {
+      await examRepository.saveBatchesBulk(remoteBatches);
+    }
+
+    return {
+      subjects: remoteSubjects,
+      batches: remoteBatches,
+      syncedAt: new Date().toISOString(),
+      projectId: binding.projectId,
+      databaseId: binding.databaseId,
+    };
+  },
+
+  /**
+   * Controlled sequential persistence of a single Theory subject (from Add Subject / Edit Subject)
+   * with strict Practical exclusion, payload sanitization, and Firestore server readback verification.
+   */
+  async saveSingleCurriculumSubjectWithReadback(
+    subject: Subject,
+    user: AuthUser
+  ): Promise<{ subject: Subject; serverConfirmed: boolean; projectId: string; databaseId: string }> {
+    const binding = getRuntimeFirestoreBinding();
+    if (user.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can save Academic Curriculum subjects.');
+    }
+    const practicalCheck = detectPracticalOrNonTheorySubject(subject);
+    if (practicalCheck.isPractical || practicalCheck.isNonTheory) {
+      throw new Error(
+        `Blocked save for ${subject.code || subject.name}: Practical and non-Theory courses cannot be saved in Academic Curriculum.`
+      );
+    }
+
+    const sanitized = sanitizeSubjectForFirestore({ ...subject, classification: 'Theory' });
+
+    if (!isCloudSyncEnabled(user)) {
+      await examRepository.saveSubject(sanitized);
+      return {
+        subject: sanitized,
+        serverConfirmed: false,
+        projectId: binding.projectId,
+        databaseId: binding.databaseId,
+      };
+    }
+
+    if (!isOnline()) {
+      throw new Error('Cannot save subject to Firestore while offline. Reconnect and retry.');
+    }
+
+    const tokenState = await refreshIdTokenForFirestoreWrite();
+    try {
+      await executeWithPermissionRetry(
+        () => setDoc(doc(db, 'subjects', sanitized.id), sanitized),
+        `subjects/${sanitized.id}`
+      );
+    } catch (err) {
+      throw new Error(formatFirestoreWriteError(err, `subjects/${sanitized.id}`, tokenState));
+    }
+
+    // Post-write server readback verification
+    const readbackSnap = await executeWithPermissionRetry(
+      () => getDocFromServer(doc(db, 'subjects', sanitized.id)),
+      `subjects/${sanitized.id} (readback)`
+    );
+    if (!readbackSnap.exists()) {
+      throw new Error(
+        `Write for ${sanitized.code} (${sanitized.id}) was not confirmed on Firestore server readback.`
+      );
+    }
+
+    const confirmed = readbackSnap.data() as Subject;
+    await examRepository.saveSubject(confirmed);
+    await examRepository.removePendingSync(`subjects:${confirmed.id}`);
+
+    return {
+      subject: confirmed,
+      serverConfirmed: true,
+      projectId: binding.projectId,
+      databaseId: binding.databaseId,
+    };
+  },
+
+  /**
+   * Controlled sequential persistence for a consolidated LOCF import with strict Theory-only
+   * enforcement, partial-failure tracking, and mandatory post-save Firestore server readback.
+   */
+  async saveConsolidatedCurriculumWithReadback(params: {
+    batch: CurriculumBatch;
+    subjects: Subject[];
+    user: AuthUser;
+    onProgress?: (completed: number, total: number, currentCode: string) => void;
+  }): Promise<ConsolidatedCurriculumSaveResult> {
+    const { batch, subjects, user, onProgress } = params;
+    const binding = getRuntimeFirestoreBinding();
+
+    if (user.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can save Academic Curriculum imports.');
+    }
+
+    // Hard guard: never write Practical or non-Theory subjects to Academic Curriculum
+    const practicalOffender = subjects.find((s) => {
+      const c = detectPracticalOrNonTheorySubject(s);
+      return c.isPractical || c.isNonTheory;
+    });
+    if (practicalOffender) {
+      throw new Error(
+        `Blocked curriculum save: ${practicalOffender.code} (${practicalOffender.name}) is a Practical/non-Theory course and must be excluded.`
+      );
+    }
+
+    const sanitizedSubjects = subjects.map((s) =>
+      sanitizeSubjectForFirestore({ ...s, classification: 'Theory' })
+    );
+    const sanitizedBatch = sanitizeCurriculumBatchForFirestore({
+      ...batch,
+      status: 'published',
+      publishedAt: new Date().toISOString(),
+      theoryCount: sanitizedSubjects.length,
+      totalExtracted: sanitizedSubjects.length,
+    });
+
+    if (!isCloudSyncEnabled(user)) {
+      await examRepository.saveBatch(sanitizedBatch);
+      if (sanitizedSubjects.length > 0) {
+        await examRepository.saveSubjectsBulk(sanitizedSubjects);
+      }
+      const [refreshedSubjects, refreshedBatches] = await Promise.all([
+        examRepository.listSubjects(),
+        examRepository.listBatches(),
+      ]);
+      return {
+        projectId: binding.projectId,
+        databaseId: binding.databaseId,
+        savedCount: sanitizedSubjects.length,
+        failedWrites: [],
+        batchSaved: true,
+        batchError: null,
+        serverReadbackConfirmedCount: 0,
+        serverReadbackMissingIds: [],
+        serverTotalSubjects: refreshedSubjects.length,
+        refreshedSubjects,
+        refreshedBatches,
+        verifiedAt: new Date().toISOString(),
+      };
+    }
+
+    if (!isOnline()) {
+      throw new Error('Network appears offline. Reconnect before saving consolidated curriculum to Firestore.');
+    }
+
+    const tokenState = await refreshIdTokenForFirestoreWrite();
+
+    const savedIds: string[] = [];
+    const failedWrites: ConsolidatedCurriculumSaveFailure[] = [];
+
+    for (let i = 0; i < sanitizedSubjects.length; i++) {
+      const sub = sanitizedSubjects[i];
+      onProgress?.(i + 1, sanitizedSubjects.length, sub.code);
+      try {
+        await executeWithPermissionRetry(
+          () => setDoc(doc(db, 'subjects', sub.id), sub),
+          `subjects/${sub.id}`
+        );
+        await examRepository.saveSubject(sub);
+        await examRepository.removePendingSync(`subjects:${sub.id}`);
+        savedIds.push(sub.id);
+      } catch (err) {
+        failedWrites.push({
+          subjectId: sub.id,
+          subjectCode: sub.code,
+          subjectName: sub.name,
+          error: formatFirestoreWriteError(err, `subjects/${sub.id}`, tokenState),
+        });
+      }
+    }
+
+    let batchSaved = false;
+    let batchError: string | null = null;
+    try {
+      const finalBatch: CurriculumBatch = {
+        ...sanitizedBatch,
+        status: failedWrites.length === 0 ? 'published' : 'draft',
+        publishedAt: failedWrites.length === 0 ? new Date().toISOString() : null,
+      };
+      await executeWithPermissionRetry(
+        () => setDoc(doc(db, 'curriculumBatches', finalBatch.id), finalBatch),
+        `curriculumBatches/${finalBatch.id}`
+      );
+      await examRepository.saveBatch(finalBatch);
+      await examRepository.removePendingSync(`curriculumBatches:${finalBatch.id}`);
+      batchSaved = true;
+    } catch (err) {
+      batchError = formatFirestoreWriteError(
+        err,
+        `curriculumBatches/${sanitizedBatch.id}`,
+        tokenState
+      );
+    }
+
+    // Mandatory post-save Firestore server readback verification
+    const serverState = await syncEngine.loadCurriculumFromServer(user);
+    const serverIdSet = new Set(serverState.subjects.map((s) => s.id));
+    const serverReadbackMissingIds = savedIds.filter((id) => !serverIdSet.has(id));
+    const serverReadbackConfirmedCount = savedIds.length - serverReadbackMissingIds.length;
+
+    return {
+      projectId: binding.projectId,
+      databaseId: binding.databaseId,
+      savedCount: savedIds.length,
+      failedWrites,
+      batchSaved,
+      batchError,
+      serverReadbackConfirmedCount,
+      serverReadbackMissingIds,
+      serverTotalSubjects: serverState.subjects.length,
+      refreshedSubjects: serverState.subjects,
+      refreshedBatches: serverState.batches,
+      verifiedAt: serverState.syncedAt,
+    };
+  },
+
+  /**
+   * Controlled cleanup of confirmed Practical/non-Theory documents from `/subjects`
+   * ONLY for items verified as safeToDelete (zero historical questions, drafts, or submissions).
+   * Never modifies valid Theory subjects, Faculty Master records, or historical exam records.
+   */
+  async cleanupPracticalCurriculumSubjects(params: {
+    safeItems: PracticalCurriculumAuditItem[];
+    user: AuthUser;
+  }): Promise<PracticalCurriculumCleanupResult> {
+    const { safeItems, user } = params;
+    if (user.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can clean up Practical curriculum records.');
+    }
+
+    const targets = safeItems.filter((item) => item.safeToDelete);
+    const deletedSubjectIds: string[] = [];
+    const deletedSubjectCodes: string[] = [];
+    const deletedMappingIds: string[] = [];
+    const failedDeletions: { subjectId: string; subjectCode: string; error: string }[] = [];
+
+    const cloudActive = isCloudSyncEnabled(user);
+    if (cloudActive && !isOnline()) {
+      throw new Error('Cannot run Practical curriculum cleanup while offline.');
+    }
+    const tokenState = cloudActive ? await refreshIdTokenForFirestoreWrite() : undefined;
+
+    for (const item of targets) {
+      const sub = item.subject;
+      try {
+        if (cloudActive) {
+          await executeWithPermissionRetry(
+            () => deleteDoc(doc(db, 'subjects', sub.id)),
+            `subjects/${sub.id}`
+          );
+          for (const mappingId of item.dependentMappingIds) {
+            await executeWithPermissionRetry(
+              () => deleteDoc(doc(db, 'subjectMappings', mappingId)),
+              `subjectMappings/${mappingId}`
+            ).catch(() => undefined);
+            await examRepository.deleteSubjectMapping(mappingId);
+            deletedMappingIds.push(mappingId);
+          }
+        } else {
+          for (const mappingId of item.dependentMappingIds) {
+            await examRepository.deleteSubjectMapping(mappingId);
+            deletedMappingIds.push(mappingId);
+          }
+        }
+        await examRepository.deleteSubject(sub.id);
+        await examRepository.removePendingSync(`subjects:${sub.id}`);
+        deletedSubjectIds.push(sub.id);
+        deletedSubjectCodes.push(sub.code);
+      } catch (err) {
+        failedDeletions.push({
+          subjectId: sub.id,
+          subjectCode: sub.code,
+          error: formatFirestoreWriteError(err, `subjects/${sub.id}`, tokenState),
+        });
+      }
+    }
+
+    let refreshedSubjects: Subject[];
+    if (cloudActive) {
+      const serverState = await syncEngine.loadCurriculumFromServer(user);
+      refreshedSubjects = serverState.subjects;
+    } else {
+      refreshedSubjects = await examRepository.listSubjects();
+    }
+
+    const remainingPracticalOnServer = refreshedSubjects.filter((s) => {
+      const c = detectPracticalOrNonTheorySubject(s);
+      return c.isPractical || c.isNonTheory;
+    }).length;
+
+    return {
+      deletedSubjectIds,
+      deletedSubjectCodes,
+      deletedMappingIds,
+      failedDeletions,
+      remainingPracticalOnServer,
+      refreshedSubjects,
+      verifiedAt: new Date().toISOString(),
+    };
+  },
+
+  /**
+   * Authoritative server-side read of Subject Management registry data:
+   * - Official Academic Curriculum subjects (`/subjects`)
+   * - Separate context-scoped examination activation statuses (`/subjectActivations`)
+   */
+  async loadSubjectRegistryFromServer(user: AuthUser): Promise<SubjectRegistryServerLoadResult> {
+    const binding = getRuntimeFirestoreBinding();
+    if (!isCloudSyncEnabled(user)) {
+      throw new Error(
+        `Firebase cloud session is not active for ${binding.projectId} / ${binding.databaseId}. Sign in with your verified account to load live Subject Registry data.`
+      );
+    }
+    if (!isOnline()) {
+      throw new Error('Network appears offline. Reconnect to load live Subject Registry data from Firestore.');
+    }
+
+    const tokenState = await refreshIdTokenForFirestoreWrite();
+
+    let subjectsSnap;
+    let activationsSnap;
+    try {
+      [subjectsSnap, activationsSnap] = await Promise.all([
+        executeWithPermissionRetry(
+          () => getDocsFromServer(query(collection(db, 'subjects'), limit(500))),
+          'subjects (registry server read)'
+        ),
+        executeWithPermissionRetry(
+          () => getDocsFromServer(query(collection(db, 'subjectActivations'), limit(1000))),
+          'subjectActivations (registry server read)'
+        ),
+      ]);
+    } catch (err) {
+      throw new Error(formatFirestoreWriteError(err, 'subjects / subjectActivations', tokenState));
+    }
+
+    const remoteSubjects = subjectsSnap.docs.map((d) => d.data() as Subject);
+    const remoteActivations = activationsSnap.docs.map((d) => d.data() as SubjectActivation);
+
+    const pendingList = await examRepository.listPendingSync();
+    if (!pendingList.some((m) => m.collection === 'subjects')) {
+      const localSubjects = await examRepository.listSubjects();
+      const remoteSubIds = new Set(remoteSubjects.map((s) => s.id));
+      for (const ls of localSubjects) {
+        if (!remoteSubIds.has(ls.id)) await examRepository.deleteSubject(ls.id);
+      }
+    }
+    if (remoteSubjects.length > 0) {
+      await examRepository.saveSubjectsBulk(remoteSubjects);
+    }
+
+    if (!pendingList.some((m) => m.collection === 'subjectActivations')) {
+      const localActs = await examRepository.listSubjectActivations();
+      const remoteActIds = new Set(remoteActivations.map((a) => a.id));
+      for (const la of localActs) {
+        if (!remoteActIds.has(la.id)) await examRepository.deleteSubjectActivation(la.id);
+      }
+    }
+    if (remoteActivations.length > 0) {
+      await examRepository.saveSubjectActivationsBulk(remoteActivations);
+    }
+
+    return {
+      subjects: remoteSubjects,
+      subjectActivations: remoteActivations,
+      syncedAt: new Date().toISOString(),
+      projectId: binding.projectId,
+      databaseId: binding.databaseId,
+    };
+  },
+
+  /**
+   * Persists a single context-scoped SubjectActivation status record to `/subjectActivations/{id}`
+   * and verifies via `getDocFromServer` readback without modifying the core Academic Curriculum document.
+   */
+  async saveSubjectActivationWithReadback(
+    record: SubjectActivation,
+    user: AuthUser,
+    onStage?: (stage: 'saving' | 'verifying') => void
+  ): Promise<{
+    activation: SubjectActivation;
+    serverConfirmed: boolean;
+    projectId: string;
+    databaseId: string;
+  }> {
+    const binding = getRuntimeFirestoreBinding();
+    if (user.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can update subject activation status.');
+    }
+    const sanitized = sanitizeSubjectActivationForFirestore(record);
+
+    if (!isCloudSyncEnabled(user)) {
+      onStage?.('saving');
+      await examRepository.saveSubjectActivation(sanitized);
+      return {
+        activation: sanitized,
+        serverConfirmed: false,
+        projectId: binding.projectId,
+        databaseId: binding.databaseId,
+      };
+    }
+
+    if (!isOnline()) {
+      throw new Error('Cannot update subject activation status while offline. Reconnect and retry.');
+    }
+
+    onStage?.('saving');
+    const tokenState = await refreshIdTokenForFirestoreWrite();
+    try {
+      await executeWithPermissionRetry(
+        () => setDoc(doc(db, 'subjectActivations', sanitized.id), sanitized),
+        `subjectActivations/${sanitized.id}`
+      );
+    } catch (err) {
+      throw new Error(
+        formatFirestoreWriteError(err, `subjectActivations/${sanitized.id}`, tokenState)
+      );
+    }
+
+    onStage?.('verifying');
+    const readbackSnap = await executeWithPermissionRetry(
+      () => getDocFromServer(doc(db, 'subjectActivations', sanitized.id)),
+      `subjectActivations/${sanitized.id} (readback)`
+    );
+    if (!readbackSnap.exists()) {
+      throw new Error(
+        `Activation update for ${sanitized.subjectCode} was not confirmed on Firestore server readback.`
+      );
+    }
+    const confirmed = readbackSnap.data() as SubjectActivation;
+    if (confirmed.active !== sanitized.active) {
+      throw new Error(
+        `Server readback mismatch for ${sanitized.subjectCode}: expected active=${sanitized.active}, received active=${confirmed.active}.`
+      );
+    }
+
+    await examRepository.saveSubjectActivation(confirmed);
+    await examRepository.removePendingSync(`subjectActivations:${confirmed.id}`);
+
+    return {
+      activation: confirmed,
+      serverConfirmed: true,
+      projectId: binding.projectId,
+      databaseId: binding.databaseId,
+    };
+  },
+
+  /**
+   * Fetches the authoritative Academic Year registry directly from the Firestore server
+   * and synchronizes the local IndexedDB mirror (no polling).
+   */
+  async fetchAcademicYearsFromServer(user: AuthUser): Promise<{
+    academicYears: AcademicYearRecord[];
+    serverConfirmed: boolean;
+    projectId: string;
+    databaseId: string;
+  }> {
+    const binding = getRuntimeFirestoreBinding();
+    if (!isCloudSyncEnabled(user) || !isOnline()) {
+      const local = await examRepository.listAcademicYears();
+      return {
+        academicYears: sortAcademicYearsNewestFirst(local),
+        serverConfirmed: false,
+        projectId: binding.projectId,
+        databaseId: binding.databaseId,
+      };
+    }
+
+    const tokenState = await refreshIdTokenForFirestoreWrite();
+    try {
+      const snap = await executeWithPermissionRetry(
+        () => getDocsFromServer(query(collection(db, 'academicYears'), limit(100))),
+        'academicYears (server read)'
+      );
+      const remote = sortAcademicYearsNewestFirst(
+        snap.docs.map((d) => d.data() as AcademicYearRecord)
+      );
+      const local = await examRepository.listAcademicYears();
+      const remoteIds = new Set(remote.map((r) => r.id));
+      for (const l of local) {
+        if (!remoteIds.has(l.id)) {
+          await examRepository.deleteAcademicYear(l.id);
+        }
+      }
+      if (remote.length > 0) {
+        await examRepository.saveAcademicYearsBulk(remote);
+      }
+      return {
+        academicYears: remote,
+        serverConfirmed: true,
+        projectId: binding.projectId,
+        databaseId: binding.databaseId,
+      };
+    } catch (err) {
+      throw new Error(formatFirestoreWriteError(err, 'academicYears', tokenState));
+    }
+  },
+
+  /**
+   * Persists a centrally managed Academic Year record to `/academicYears/{id}`,
+   * atomically demotes any previously current Academic Year when `isCurrent === true`,
+   * verifies persistence via `getDocFromServer` + `getDocsFromServer` readback,
+   * and never modifies historical curriculum, allocation, or examination records.
+   */
+  async saveAcademicYearWithReadback(params: {
+    record: AcademicYearRecord;
+    existingRecords: AcademicYearRecord[];
+    user: AuthUser;
+    onStage?: (stage: 'saving' | 'verifying') => void;
+  }): Promise<{
+    saved: AcademicYearRecord;
+    academicYears: AcademicYearRecord[];
+    serverConfirmed: boolean;
+    projectId: string;
+    databaseId: string;
+  }> {
+    const { record, existingRecords, user, onStage } = params;
+    const binding = getRuntimeFirestoreBinding();
+    if (user.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can manage Academic Years.');
+    }
+
+    const sanitized = sanitizeAcademicYearForFirestore(record);
+    const now = sanitized.updatedAt;
+    const actor = sanitized.updatedBy;
+
+    // If marking this Academic Year as Current Active, clear isCurrent on any other registered years
+    const recordsToDemote: AcademicYearRecord[] = sanitized.isCurrent
+      ? existingRecords
+          .filter((r) => r.id !== sanitized.id && r.isCurrent)
+          .map((r) =>
+            sanitizeAcademicYearForFirestore({
+              ...r,
+              isCurrent: false,
+              updatedBy: actor,
+              updatedAt: now,
+            })
+          )
+      : [];
+
+    if (!isCloudSyncEnabled(user)) {
+      onStage?.('saving');
+      await examRepository.saveAcademicYearsBulk([sanitized, ...recordsToDemote]);
+      const localAll = sortAcademicYearsNewestFirst(await examRepository.listAcademicYears());
+      return {
+        saved: sanitized,
+        academicYears: localAll,
+        serverConfirmed: false,
+        projectId: binding.projectId,
+        databaseId: binding.databaseId,
+      };
+    }
+
+    if (!isOnline()) {
+      throw new Error('Cannot save Academic Year while offline. Reconnect to Firestore and retry.');
+    }
+
+    onStage?.('saving');
+    const tokenState = await refreshIdTokenForFirestoreWrite();
+
+    try {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'academicYears', sanitized.id), sanitized);
+      for (const demoted of recordsToDemote) {
+        batch.set(doc(db, 'academicYears', demoted.id), demoted);
+      }
+      await executeWithPermissionRetry(
+        () => batch.commit(),
+        `academicYears/${sanitized.id}`
+      );
+    } catch (err) {
+      throw new Error(formatFirestoreWriteError(err, `academicYears/${sanitized.id}`, tokenState));
+    }
+
+    onStage?.('verifying');
+    const readbackSnap = await executeWithPermissionRetry(
+      () => getDocFromServer(doc(db, 'academicYears', sanitized.id)),
+      `academicYears/${sanitized.id} (readback)`
+    );
+    if (!readbackSnap.exists()) {
+      throw new Error(
+        `Academic Year "${sanitized.name}" was not confirmed on Firestore server readback.`
+      );
+    }
+    const confirmed = readbackSnap.data() as AcademicYearRecord;
+    if (
+      confirmed.name !== sanitized.name ||
+      confirmed.status !== sanitized.status ||
+      confirmed.isCurrent !== sanitized.isCurrent
+    ) {
+      throw new Error(
+        `Server readback mismatch for Academic Year "${sanitized.name}". Please reload and verify.`
+      );
+    }
+
+    const allSnap = await executeWithPermissionRetry(
+      () => getDocsFromServer(query(collection(db, 'academicYears'), limit(100))),
+      'academicYears (collection readback)'
+    );
+    const refreshedList = sortAcademicYearsNewestFirst(
+      allSnap.docs.map((d) => d.data() as AcademicYearRecord)
+    );
+
+    await examRepository.saveAcademicYearsBulk(refreshedList);
+    await examRepository.removePendingSync(`academicYears:${confirmed.id}`);
+
+    return {
+      saved: confirmed,
+      academicYears: refreshedList,
+      serverConfirmed: true,
+      projectId: binding.projectId,
+      databaseId: binding.databaseId,
+    };
+  },
+
+  /**
+   * Persists bulk SubjectActivation updates sequentially with per-record failure tracking
+   * and mandatory post-write `getDocsFromServer` server readback verification.
+   */
+  async saveSubjectActivationsBulkWithReadback(params: {
+    records: SubjectActivation[];
+    user: AuthUser;
+    onProgress?: (completed: number, total: number, subjectCode: string) => void;
+    onStage?: (stage: 'saving' | 'verifying') => void;
+  }): Promise<BulkSubjectActivationResult> {
+    const { records, user, onProgress, onStage } = params;
+    const binding = getRuntimeFirestoreBinding();
+    if (user.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can perform bulk subject activation updates.');
+    }
+
+    const sanitizedList = records.map((r) => sanitizeSubjectActivationForFirestore(r));
+
+    if (!isCloudSyncEnabled(user)) {
+      if (sanitizedList.length > 0) {
+        await examRepository.saveSubjectActivationsBulk(sanitizedList);
+      }
+      const refreshed = await examRepository.listSubjectActivations();
+      return {
+        projectId: binding.projectId,
+        databaseId: binding.databaseId,
+        requestedCount: sanitizedList.length,
+        savedCount: sanitizedList.length,
+        failedWrites: [],
+        serverReadbackConfirmedCount: 0,
+        serverReadbackMismatchedIds: [],
+        refreshedActivations: refreshed,
+        verifiedAt: new Date().toISOString(),
+      };
+    }
+
+    if (!isOnline()) {
+      throw new Error('Network appears offline. Reconnect before applying bulk activation changes.');
+    }
+
+    onStage?.('saving');
+    const tokenState = await refreshIdTokenForFirestoreWrite();
+    const savedExpected = new Map<string, boolean>();
+    const failedWrites: BulkSubjectActivationFailure[] = [];
+
+    for (let i = 0; i < sanitizedList.length; i++) {
+      const rec = sanitizedList[i];
+      onProgress?.(i + 1, sanitizedList.length, rec.subjectCode);
+      try {
+        await executeWithPermissionRetry(
+          () => setDoc(doc(db, 'subjectActivations', rec.id), rec),
+          `subjectActivations/${rec.id}`
+        );
+        await examRepository.saveSubjectActivation(rec);
+        await examRepository.removePendingSync(`subjectActivations:${rec.id}`);
+        savedExpected.set(rec.id, rec.active);
+      } catch (err) {
+        failedWrites.push({
+          activationId: rec.id,
+          subjectId: rec.subjectId,
+          subjectCode: rec.subjectCode,
+          error: formatFirestoreWriteError(err, `subjectActivations/${rec.id}`, tokenState),
+        });
+      }
+    }
+
+    // Mandatory post-save Firestore server readback verification
+    onStage?.('verifying');
+    const serverSnap = await executeWithPermissionRetry(
+      () => getDocsFromServer(query(collection(db, 'subjectActivations'), limit(1000))),
+      'subjectActivations (bulk readback)'
+    );
+    const refreshedActivations = serverSnap.docs.map((d) => d.data() as SubjectActivation);
+    if (refreshedActivations.length > 0) {
+      await examRepository.saveSubjectActivationsBulk(refreshedActivations);
+    }
+
+    const serverMap = new Map(refreshedActivations.map((a) => [a.id, a]));
+    const serverReadbackMismatchedIds: string[] = [];
+    for (const [id, expectedActive] of savedExpected.entries()) {
+      const serverRec = serverMap.get(id);
+      if (!serverRec || serverRec.active !== expectedActive) {
+        serverReadbackMismatchedIds.push(id);
+      }
+    }
+
+    return {
+      projectId: binding.projectId,
+      databaseId: binding.databaseId,
+      requestedCount: sanitizedList.length,
+      savedCount: savedExpected.size,
+      failedWrites,
+      serverReadbackConfirmedCount: savedExpected.size - serverReadbackMismatchedIds.length,
+      serverReadbackMismatchedIds,
+      refreshedActivations,
+      verifiedAt: new Date().toISOString(),
+    };
+  },
+
   async saveFacultyProfileWithSync(profile: FacultyProfile, user: AuthUser): Promise<void> {
     if (user.role !== 'admin') {
       throw new Error('Only Sessional Committee administrators can manage Faculty Master records.');
@@ -1653,6 +2586,7 @@ export const syncEngine = {
     subjects: Subject[];
     existingAllocations: SubjectAllocation[];
     existingHistory: AllocationHistoryRecord[];
+    subjectActivations?: SubjectActivation[];
     adminUser: AuthUser;
     notes?: string;
   }): Promise<{
@@ -1667,6 +2601,7 @@ export const syncEngine = {
       subjects,
       existingAllocations,
       existingHistory,
+      subjectActivations = [],
       adminUser,
       notes,
     } = params;
@@ -1749,6 +2684,13 @@ export const syncEngine = {
         skippedReasons.push({
           courseCode: raw.subjectCode,
           reason: 'Academic Context (Programme, Regulation, Academic Year, Batch, Semester) must be confirmed before publishing.',
+        });
+        continue;
+      }
+      if (!isSubjectActiveForExamContext(sub, subjectActivations, academicYear)) {
+        skippedReasons.push({
+          courseCode: raw.subjectCode,
+          reason: `Subject is currently marked Inactive in Subject Management for AY ${academicYear}. Activate it before publishing new allocations.`,
         });
         continue;
       }
@@ -2499,21 +3441,36 @@ export const syncEngine = {
     if (adminUser.role !== 'admin') {
       throw new Error('Only Sessional Committee administrators can save allocation drafts.');
     }
-    await examRepository.saveAllocationDraft(draft);
-    if (!isCloudSyncEnabled(adminUser)) return;
-    if (!isOnline()) {
-      await queueMutation('allocationDrafts', draft.id, 'upsert', draft);
+    if (!isCloudSyncEnabled(adminUser)) {
+      await examRepository.saveAllocationDraft(draft);
       return;
     }
+    if (!isOnline()) {
+      throw new Error(
+        'Cannot save allocation draft while offline. Reconnect to the network and retry — your unsaved edits remain on screen.'
+      );
+    }
+    const tokenState = await refreshIdTokenForFirestoreWrite();
+    const payload = stripUndefined(draft);
     try {
       await executeWithPermissionRetry(
-        () => setDoc(doc(db, 'allocationDrafts', draft.id), stripUndefined(draft)),
+        () => setDoc(doc(db, 'allocationDrafts', draft.id), payload),
         `allocationDrafts/${draft.id}`
       );
-      await examRepository.removePendingSync(`allocationDrafts:${draft.id}`);
+      const readback = await executeWithPermissionRetry(
+        () => getDocFromServer(doc(db, 'allocationDrafts', draft.id)),
+        `allocationDrafts/${draft.id} (readback)`
+      );
+      if (!readback.exists()) {
+        throw new Error(
+          `Allocation draft (${draft.id}) was not confirmed on Firestore server readback.`
+        );
+      }
     } catch (err) {
-      await queueMutation('allocationDrafts', draft.id, 'upsert', draft, undefined, String(err));
+      throw new Error(formatFirestoreWriteError(err, `allocationDrafts/${draft.id}`, tokenState));
     }
+    await examRepository.saveAllocationDraft(draft);
+    await examRepository.removePendingSync(`allocationDrafts:${draft.id}`);
   },
 
   async deleteAllocationDraftWithSync(contextKey: string, adminUser: AuthUser): Promise<void> {
@@ -2549,6 +3506,7 @@ export const syncEngine = {
     existingAllocations: SubjectAllocation[];
     existingHistory: AllocationHistoryRecord[];
     allSubjects: Subject[];
+    subjectActivations?: SubjectActivation[];
     adminUser: AuthUser;
     notes?: string;
   }): Promise<{
@@ -2563,6 +3521,7 @@ export const syncEngine = {
       existingAllocations,
       existingHistory,
       allSubjects,
+      subjectActivations = [],
       adminUser,
       notes,
     } = params;
@@ -2576,7 +3535,8 @@ export const syncEngine = {
       contextSubjects,
       entries,
       facultyProfiles,
-      existingAllocations
+      existingAllocations,
+      subjectActivations
     );
     if (!validation.valid) {
       throw new Error(
@@ -2687,20 +3647,31 @@ export const syncEngine = {
     };
 
     // Clean up any legacy or superseded allocation doc IDs for this exact context,
-    // plus any unpublished imported placeholder records whose subject was just published
+    // plus any unpublished imported placeholder records belonging strictly to the same context
     const newDocIds = new Set(publishedAllocations.map((a) => a.id));
     const publishedSubIds = new Set(contextSubjects.map((s) => s.id));
     const publishedCodeKeys = new Set(
       contextSubjects.map((s) => s.code.trim().replace(/\s+/g, ' ').toUpperCase())
     );
+    const subjectByIdMap = new Map(allSubjects.map((s) => [s.id, s]));
     const supersededImportedIds = existingAllocations
-      .filter(
-        (a) =>
-          !isPublishedActiveAllocation(a) &&
-          !newDocIds.has(a.id) &&
-          ((a.subjectId && publishedSubIds.has(a.subjectId)) ||
-            publishedCodeKeys.has((a.subjectCode || '').trim().replace(/\s+/g, ' ').toUpperCase()))
-      )
+      .filter((a) => {
+        if (isPublishedActiveAllocation(a) || newDocIds.has(a.id)) return false;
+        const subMatch =
+          (a.subjectId && publishedSubIds.has(a.subjectId)) ||
+          publishedCodeKeys.has((a.subjectCode || '').trim().replace(/\s+/g, ' ').toUpperCase());
+        if (!subMatch) return false;
+        if (a.contextKey) return a.contextKey === context.contextKey;
+        const linkedSub = a.subjectId ? subjectByIdMap.get(a.subjectId) : undefined;
+        const aProg = a.programme || linkedSub?.programme || '';
+        const aReg = a.regulation || linkedSub?.regulation || '';
+        const aSem = a.semester ?? linkedSub?.semester;
+        if (aProg && aProg !== context.programme) return false;
+        if (aReg && aReg !== context.regulation) return false;
+        if (a.academicYear && a.academicYear !== context.academicYear) return false;
+        if (aSem !== undefined && aSem !== context.semester) return false;
+        return true;
+      })
       .map((a) => a.id);
     const staleDocIds = Array.from(
       new Set([
@@ -2709,76 +3680,129 @@ export const syncEngine = {
       ])
     );
 
-    // Persist locally first
+    // Server-authoritative Firestore write + readback verification.
+    // On ANY failure, preserve the existing draft and abort before clearing drafts or local state.
+    if (isCloudSyncEnabled(adminUser)) {
+      if (!isOnline()) {
+        throw new Error(
+          'Cannot publish faculty allocations while offline. Your allocation draft has been preserved — reconnect and try again.'
+        );
+      }
+
+      const tokenState = await refreshIdTokenForFirestoreWrite();
+
+      // 1. Write all sanitized published allocations to Firestore
+      for (const rec of publishedAllocations) {
+        const cleanRec = sanitizeAllocationForFirestore(rec);
+        try {
+          await executeWithPermissionRetry(
+            () => setDoc(doc(db, 'allocations', cleanRec.id), cleanRec),
+            `allocations/${cleanRec.id}`
+          );
+        } catch (err) {
+          throw new Error(
+            `Publication halted on ${rec.subjectCode} (your draft has been preserved): ${formatFirestoreWriteError(
+              err,
+              `allocations/${cleanRec.id}`,
+              tokenState
+            )}`
+          );
+        }
+      }
+
+      // 2. Mandatory server readback verification for every published allocation
+      for (const rec of publishedAllocations) {
+        let readbackSnap;
+        try {
+          readbackSnap = await executeWithPermissionRetry(
+            () => getDocFromServer(doc(db, 'allocations', rec.id)),
+            `allocations/${rec.id} (publish readback)`
+          );
+        } catch (err) {
+          throw new Error(
+            `Server readback failed for ${rec.subjectCode} (your draft has been preserved): ${formatFirestoreWriteError(
+              err,
+              `allocations/${rec.id}`,
+              tokenState
+            )}`
+          );
+        }
+        if (!readbackSnap.exists()) {
+          throw new Error(
+            `Published allocation for ${rec.subjectCode} was not found on Firestore server readback. Your draft has been preserved.`
+          );
+        }
+        const serverData = readbackSnap.data() as SubjectAllocation;
+        if (
+          serverData.approved !== true ||
+          serverData.allocationStatus !== 'published' ||
+          serverData.facultyProfileId !== rec.facultyProfileId
+        ) {
+          throw new Error(
+            `Server readback mismatch for ${rec.subjectCode}. Expected published faculty ${rec.facultyDisplayName}; your draft has been preserved.`
+          );
+        }
+      }
+
+      // 3. Write immutable AllocationHistoryRecord and verify on server
+      try {
+        await executeWithPermissionRetry(
+          () =>
+            setDoc(
+              doc(db, 'allocationHistory', historyRecord.id),
+              stripUndefined(historyRecord)
+            ),
+          `allocationHistory/${historyRecord.id}`
+        );
+        const histSnap = await executeWithPermissionRetry(
+          () => getDocFromServer(doc(db, 'allocationHistory', historyRecord.id)),
+          `allocationHistory/${historyRecord.id} (readback)`
+        );
+        if (!histSnap.exists()) {
+          throw new Error('Allocation history snapshot was not confirmed on Firestore server readback.');
+        }
+      } catch (err) {
+        throw new Error(
+          `Allocation history write failed (your draft has been preserved): ${formatFirestoreWriteError(
+            err,
+            `allocationHistory/${historyRecord.id}`,
+            tokenState
+          )}`
+        );
+      }
+
+      // 4. Clean up superseded stale allocation docs in this context & clear draft only after server confirmation
+      for (const staleId of staleDocIds) {
+        try {
+          await executeWithPermissionRetry(
+            () => deleteDoc(doc(db, 'allocations', staleId)),
+            `allocations/${staleId}`
+          );
+        } catch (err) {
+          await queueMutation('allocations', staleId, 'delete', undefined, undefined, String(err));
+        }
+      }
+
+      try {
+        await deleteDoc(doc(db, 'allocationDrafts', context.contextKey));
+        await examRepository.removePendingSync(`allocationDrafts:${context.contextKey}`);
+      } catch {
+        // Draft may not have existed in cloud if published directly
+      }
+
+      for (const rec of publishedAllocations) {
+        await examRepository.removePendingSync(`allocations:${rec.id}`);
+      }
+      await examRepository.removePendingSync(`allocationHistory:${historyRecord.id}`);
+    }
+
+    // Commit locally only after server confirmation (or directly in local/offline-demo mode)
     for (const staleId of staleDocIds) {
       await examRepository.deleteAllocation(staleId);
     }
     await examRepository.saveAllocationsBulk(publishedAllocations);
     await examRepository.saveAllocationHistory(historyRecord);
     await examRepository.deleteAllocationDraft(context.contextKey);
-
-    // Sync to Firestore
-    if (isCloudSyncEnabled(adminUser)) {
-      for (const staleId of staleDocIds) {
-        if (!isOnline()) {
-          await queueMutation('allocations', staleId, 'delete');
-        } else {
-          try {
-            await executeWithPermissionRetry(
-              () => deleteDoc(doc(db, 'allocations', staleId)),
-              `allocations/${staleId}`
-            );
-          } catch (err) {
-            await queueMutation('allocations', staleId, 'delete', undefined, undefined, String(err));
-          }
-        }
-      }
-
-      for (const rec of publishedAllocations) {
-        const cleanRec = sanitizeAllocationForFirestore(rec);
-        if (!isOnline()) {
-          await queueMutation('allocations', cleanRec.id, 'upsert', cleanRec);
-        } else {
-          try {
-            await executeWithPermissionRetry(
-              () => setDoc(doc(db, 'allocations', cleanRec.id), cleanRec),
-              `allocations/${cleanRec.id}`
-            );
-            await examRepository.removePendingSync(`allocations:${cleanRec.id}`);
-          } catch (err) {
-            await queueMutation('allocations', cleanRec.id, 'upsert', cleanRec, undefined, String(err));
-          }
-        }
-      }
-
-      if (!isOnline()) {
-        await queueMutation('allocationHistory', historyRecord.id, 'upsert', historyRecord);
-        await queueMutation('allocationDrafts', context.contextKey, 'delete');
-      } else {
-        try {
-          await setDoc(
-            doc(db, 'allocationHistory', historyRecord.id),
-            stripUndefined(historyRecord)
-          );
-          await examRepository.removePendingSync(`allocationHistory:${historyRecord.id}`);
-        } catch (err) {
-          await queueMutation(
-            'allocationHistory',
-            historyRecord.id,
-            'upsert',
-            historyRecord,
-            undefined,
-            String(err)
-          );
-        }
-        try {
-          await deleteDoc(doc(db, 'allocationDrafts', context.contextKey));
-          await examRepository.removePendingSync(`allocationDrafts:${context.contextKey}`);
-        } catch {
-          // Draft may not have existed in cloud if published directly
-        }
-      }
-    }
 
     return { publishedAllocations, historyRecord };
   },

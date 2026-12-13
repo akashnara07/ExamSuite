@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
-  ArrowRight,
   Ban,
   CheckCircle2,
   ChevronDown,
@@ -10,7 +9,6 @@ import {
   Clock,
   Flag,
   History,
-  KeyRound,
   MailCheck,
   RefreshCw,
   RotateCcw,
@@ -40,7 +38,6 @@ interface AdminFacultyAccountStatusViewProps {
   cloudSyncEnabled: boolean;
   onSaveFacultyProfile: (profile: FacultyProfile) => Promise<void>;
   onRefreshProfiles: () => Promise<void>;
-  onOpenFacultyMaster: () => void;
 }
 
 type StatusFilterTab = 'all' | 'active' | 'not_registered' | 'conflicts' | 'suspended' | 'inactive';
@@ -92,7 +89,6 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
   cloudSyncEnabled,
   onSaveFacultyProfile,
   onRefreshProfiles,
-  onOpenFacultyMaster,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilterTab>('all');
@@ -251,30 +247,18 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
 
   return (
     <div className="space-y-5">
-      {/* Header Action Bar */}
-      <div className="glass-panel rounded-2xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-        <div className="flex items-start gap-3 min-w-0">
-          <div className="w-9 h-9 rounded-xl icon-glass-blue flex items-center justify-center shrink-0 mt-0.5">
-            <KeyRound className="w-4.5 h-4.5 text-[#3975E8]" />
-          </div>
-          <div className="min-w-0">
-            <h2 className="text-[17px] font-semibold text-[#172554] leading-tight">
-              Faculty Account Status &amp; Access Governance
-            </h2>
-            <p className="text-[12.5px] text-[#64748B] mt-0.5 leading-relaxed">
-              Faculty members self-register with their Faculty ID and institutional email and verify
-              their email before linking to existing Faculty Master records. Use this console to
-              audit linkage, flag conflicts, and suspend or restore access.
-            </p>
-          </div>
-        </div>
+      {/* Page Header & Actions */}
+      <div className="no-print px-1 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <h1 className="font-display text-2xl sm:text-[28px] font-bold text-[#172554] tracking-tight leading-tight">
+          Faculty Account Status
+        </h1>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={handleRefresh}
             disabled={refreshing}
-            className="glass-btn px-3.5 py-2 rounded-xl text-[12.5px] font-medium flex items-center gap-1.5 cursor-pointer"
+            className="glass-btn px-3.5 py-2 rounded-xl text-[12.5px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 text-[#3975E8] ${refreshing ? 'animate-spin' : ''}`} />
             <span>{refreshing ? 'Refreshing…' : 'Refresh Status'}</span>
@@ -282,7 +266,7 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
           <button
             type="button"
             onClick={() => setAuditOpen((prev) => !prev)}
-            className="glass-btn px-3.5 py-2 rounded-xl text-[12.5px] font-medium flex items-center gap-1.5 cursor-pointer"
+            className="glass-btn px-3.5 py-2 rounded-xl text-[12.5px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <History className="w-3.5 h-3.5 text-[#5A67E8]" />
             <span>Audit History</span>
@@ -291,14 +275,6 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
             ) : (
               <ChevronDown className="w-3.5 h-3.5 text-[#64748B]" />
             )}
-          </button>
-          <button
-            type="button"
-            onClick={onOpenFacultyMaster}
-            className="glass-btn px-3.5 py-2 rounded-xl text-[12.5px] font-medium text-[#3975E8] flex items-center gap-1.5 cursor-pointer"
-          >
-            <span>Faculty Master</span>
-            <ArrowRight className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>

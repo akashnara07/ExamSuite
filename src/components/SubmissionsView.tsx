@@ -13,6 +13,7 @@ import {
   AlertTriangle,
 } from 'lucide-react';
 import { getSessionalLabel } from '../rules/pci2026';
+import { academicYearMatches, resolveAcademicYearValueList } from '../services/academicYearRegistry';
 import { computePaperQualityReview } from '../services/alignmentService';
 import { facultyIdKey } from '../services/allocationLogic';
 import {
@@ -20,6 +21,7 @@ import {
   triggerPdfDownload,
 } from '../services/pdfGenerator';
 import type {
+  AcademicYearRecord,
   AuthUser,
   CurriculumBatch,
   InstitutionalSettings,
@@ -36,6 +38,7 @@ export type SubmissionStatusFilter = AdminSubmissionStatusFilter;
 interface SubmissionsViewProps {
   user: AuthUser;
   settings: InstitutionalSettings;
+  academicYears?: AcademicYearRecord[];
   batches?: CurriculumBatch[];
   subjects?: Subject[];
   allocations?: SubjectAllocation[];
@@ -81,6 +84,7 @@ export const SubmissionsView: React.FC<SubmissionsViewProps> = (props) => {
       <AdminSubmissionsModule
         user={props.user}
         settings={props.settings}
+        academicYears={props.academicYears}
         batches={props.batches ?? []}
         subjects={props.subjects ?? []}
         allocations={props.allocations ?? []}
@@ -102,6 +106,7 @@ export const SubmissionsView: React.FC<SubmissionsViewProps> = (props) => {
 const FacultySubmissionsViewInner: React.FC<SubmissionsViewProps> = ({
   user,
   settings,
+  academicYears: academicYearRecords = [],
   submissions,
   mode,
   initialStatusFilter = 'ALL',
@@ -168,8 +173,13 @@ const FacultySubmissionsViewInner: React.FC<SubmissionsViewProps> = ({
   }, [scoped]);
 
   const academicYears = useMemo(
-    () => Array.from(new Set(scoped.map((s) => s.academicYear).filter(Boolean))).sort(),
-    [scoped]
+    () =>
+      resolveAcademicYearValueList({
+        registry: academicYearRecords,
+        extraValues: scoped.map((s) => s.academicYear),
+        includeInactive: true,
+      }),
+    [academicYearRecords, scoped]
   );
 
   const subjectOptions = useMemo(() => {
@@ -183,7 +193,12 @@ const FacultySubmissionsViewInner: React.FC<SubmissionsViewProps> = ({
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return scoped.filter((s) => {
-      if (academicYearFilter !== 'ALL' && s.academicYear !== academicYearFilter) return false;
+      if (
+        academicYearFilter !== 'ALL' &&
+        !academicYearMatches(s.academicYear, academicYearFilter)
+      ) {
+        return false;
+      }
       if (yearFilter !== 'ALL' && String(s.year) !== yearFilter) return false;
       if (semesterFilter !== 'ALL' && String(s.semester) !== semesterFilter) return false;
       if (subjectFilter !== 'ALL' && s.subjectCode !== subjectFilter) return false;

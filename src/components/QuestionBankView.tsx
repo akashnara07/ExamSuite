@@ -44,7 +44,12 @@ import {
   isActiveFacultyRetention,
   verifyQuestionAlignment,
 } from '../services/alignmentService';
+import {
+  academicYearMatches,
+  resolveAcademicYearValueList,
+} from '../services/academicYearRegistry';
 import type {
+  AcademicYearRecord,
   AssessmentLevel,
   AuthUser,
   AvailabilityStatus,
@@ -72,6 +77,7 @@ import { McqOptionsDisplay } from './McqOptionsEditor';
 
 interface QuestionBankViewProps {
   user: AuthUser;
+  academicYears?: AcademicYearRecord[];
   subjects: Subject[];
   questions: QuestionRecord[];
   importJobs?: ImportJobRecord[];
@@ -126,6 +132,7 @@ const SECTION_CARD_ACCENTS: Record<
 
 export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
   user,
+  academicYears: academicYearsRegistry = [],
   subjects,
   questions,
   importJobs = [],
@@ -195,8 +202,14 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
     [theorySubjects]
   );
   const academicYears = useMemo(
-    () => Array.from(new Set(theorySubjects.map((s) => s.academicYear).filter(Boolean))).sort(),
-    [theorySubjects]
+    () =>
+      resolveAcademicYearValueList({
+        registry: academicYearsRegistry,
+        extraValues: theorySubjects.map((s) => s.academicYear),
+        includeInactive: true,
+        preserveValue: academicYearFilter !== 'ALL' ? academicYearFilter : null,
+      }),
+    [academicYearsRegistry, theorySubjects, academicYearFilter]
   );
   const years = useMemo(
     () => Array.from(new Set(theorySubjects.map((s) => s.year))).sort((a, b) => a - b),
@@ -223,7 +236,12 @@ export const QuestionBankView: React.FC<QuestionBankViewProps> = ({
       .filter(({ subject }) => {
         if (programmeFilter !== 'ALL' && subject.programme !== programmeFilter) return false;
         if (regulationFilter !== 'ALL' && subject.regulation !== regulationFilter) return false;
-        if (academicYearFilter !== 'ALL' && subject.academicYear !== academicYearFilter) return false;
+        if (
+          academicYearFilter !== 'ALL' &&
+          !academicYearMatches(subject.academicYear, academicYearFilter)
+        ) {
+          return false;
+        }
         if (yearFilter !== 'ALL' && String(subject.year) !== yearFilter) return false;
         if (semesterFilter !== 'ALL' && String(subject.semester) !== semesterFilter) return false;
         if (!q) return true;

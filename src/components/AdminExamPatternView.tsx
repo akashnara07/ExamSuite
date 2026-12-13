@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Lock, Save, CheckCircle2 } from 'lucide-react';
 import {
   ASSESSMENT_LEVELS,
@@ -7,28 +7,50 @@ import {
   PCI_2026_BLUEPRINTS,
   unitLabel,
 } from '../rules/pci2026';
-import type { CreditTier, InstitutionalSettings } from '../types/exam';
+import {
+  resolveAcademicYearOptions,
+  resolveCurrentAcademicYear,
+} from '../services/academicYearRegistry';
+import type { AcademicYearRecord, CreditTier, InstitutionalSettings } from '../types/exam';
 
 interface AdminExamPatternViewProps {
   settings: InstitutionalSettings;
+  academicYears?: AcademicYearRecord[];
   onSaveSettings: (updated: InstitutionalSettings) => Promise<void>;
 }
 
 export const AdminExamPatternView: React.FC<AdminExamPatternViewProps> = ({
   settings,
+  academicYears = [],
   onSaveSettings,
 }) => {
   const [tier, setTier] = useState<CreditTier>('3');
   const [sessional, setSessional] = useState<'CLA-1' | 'CLA-2'>('CLA-1');
   const [durations, setDurations] = useState({ ...settings.defaultDurations });
   const [tolerance, setTolerance] = useState(settings.levelDeviationTolerancePercent);
+  const [defaultAcademicYear, setDefaultAcademicYear] = useState(
+    () => resolveCurrentAcademicYear(academicYears, settings.defaultAcademicYear) || settings.defaultAcademicYear
+  );
   const [savedNotice, setSavedNotice] = useState(false);
+
+  const academicYearOptions = useMemo(
+    () =>
+      resolveAcademicYearOptions({
+        registry: academicYears,
+        extraValues: [settings.defaultAcademicYear, defaultAcademicYear],
+        includeInactive: false,
+        preserveValue: defaultAcademicYear,
+        fallbackDefault: settings.defaultAcademicYear,
+      }),
+    [academicYears, settings.defaultAcademicYear, defaultAcademicYear]
+  );
 
   const blueprint = PCI_2026_BLUEPRINTS[`${tier}_${sessional}`];
 
   const handleSaveRulesMeta = async () => {
     await onSaveSettings({
       ...settings,
+      defaultAcademicYear: defaultAcademicYear || settings.defaultAcademicYear,
       defaultDurations: { ...durations },
       levelDeviationTolerancePercent: tolerance,
       updatedAt: new Date().toISOString(),
@@ -284,7 +306,31 @@ export const AdminExamPatternView: React.FC<AdminExamPatternViewProps> = ({
           </button>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
+          <div>
+            <label
+              htmlFor="exam-default-ay"
+              className="block font-semibold text-[#172554] mb-1"
+            >
+              Default Academic Year
+            </label>
+            <select
+              id="exam-default-ay"
+              value={defaultAcademicYear}
+              onChange={(e) => setDefaultAcademicYear(e.target.value)}
+              className="glass-input w-full rounded-xl px-3 py-2 text-xs font-mono-num"
+            >
+              {academicYearOptions.map((opt) => (
+                <option key={opt.canonicalKey} value={opt.value}>
+                  {opt.value}
+                  {opt.isCurrent ? ' (Current Active)' : ''}
+                </option>
+              ))}
+            </select>
+            <p className="text-[11px] text-[#64748B] mt-1">
+              From central registry in Subject Management. Never alters historical papers.
+            </p>
+          </div>
           <div>
             <label className="block font-semibold text-[#172554] mb-1">1–2 Credit Duration</label>
             <input

@@ -46,6 +46,7 @@ import {
   type SubjectSubmissionRow,
 } from '../services/submissionsLogic';
 import type {
+  AcademicYearRecord,
   AuthUser,
   CurriculumBatch,
   InstitutionalSettings,
@@ -63,6 +64,7 @@ import {
 export interface AdminSubmissionsModuleProps {
   user: AuthUser;
   settings: InstitutionalSettings;
+  academicYears?: AcademicYearRecord[];
   batches: CurriculumBatch[];
   subjects: Subject[];
   allocations: SubjectAllocation[];
@@ -143,6 +145,7 @@ function formatDateTimeShort(iso: string | null): string {
 
 export const AdminSubmissionsModule: React.FC<AdminSubmissionsModuleProps> = ({
   settings,
+  academicYears = [],
   batches,
   subjects,
   allocations,
@@ -157,8 +160,8 @@ export const AdminSubmissionsModule: React.FC<AdminSubmissionsModuleProps> = ({
   onOpenCurriculum,
 }) => {
   const dataset = useMemo(
-    () => ({ batches, subjects, allocations, submissions }),
-    [batches, subjects, allocations, submissions]
+    () => ({ academicYears, batches, subjects, allocations, submissions }),
+    [academicYears, batches, subjects, allocations, submissions]
   );
 
   // Staged filters (editable in filter panel) & Applied filters (driving table + summary)

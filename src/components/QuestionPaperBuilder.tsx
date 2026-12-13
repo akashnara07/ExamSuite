@@ -68,7 +68,12 @@ import {
   type DraftConflictPayload,
   type DraftSyncOutcome,
 } from '../services/syncEngine';
+import {
+  resolveAcademicYearOptions,
+  resolveCurrentAcademicYear,
+} from '../services/academicYearRegistry';
 import type {
+  AcademicYearRecord,
   AuthUser,
   DraftPaper,
   ExamSection,
@@ -100,6 +105,7 @@ import { McqOptionsDisplay } from './McqOptionsEditor';
 interface QuestionPaperBuilderProps {
   user: AuthUser;
   settings: InstitutionalSettings;
+  academicYears?: AcademicYearRecord[];
   subjects: Subject[];
   allocations: SubjectAllocation[];
   questions: QuestionRecord[];
@@ -155,6 +161,7 @@ const SECTION_HEADER_STYLES: Record<
 export const QuestionPaperBuilder: React.FC<QuestionPaperBuilderProps> = ({
   user,
   settings,
+  academicYears = [],
   subjects,
   allocations,
   questions,
@@ -185,13 +192,34 @@ export const QuestionPaperBuilder: React.FC<QuestionPaperBuilderProps> = ({
     [publishedTheory, selectedSubjectId]
   );
 
-  // Derive default batch from Admin allocation or academic year
+  // Derive default batch from Admin allocation or active academic year
   const defaultBatchForSubject = useMemo(() => {
     if (!activeSubject) return 'Regular';
     const alloc = facultyApprovedAllocations.find((a) => a.subjectId === activeSubject.id);
     if (alloc?.batch) return alloc.batch;
-    return activeSubject.academicYear || settings.defaultAcademicYear || 'Regular';
-  }, [activeSubject, facultyApprovedAllocations, settings.defaultAcademicYear]);
+    return (
+      activeSubject.academicYear ||
+      resolveCurrentAcademicYear(academicYears, settings.defaultAcademicYear) ||
+      'Regular'
+    );
+  }, [activeSubject, facultyApprovedAllocations, academicYears, settings.defaultAcademicYear]);
+
+  const builderAcademicYearOptions = useMemo(
+    () =>
+      resolveAcademicYearOptions({
+        registry: academicYears,
+        extraValues: [
+          settings.defaultAcademicYear,
+          activeSubject?.academicYear,
+          ...facultyApprovedAllocations.map((a) => a.academicYear),
+          ...drafts.map((d) => d.academicYear),
+        ],
+        includeInactive: false,
+        preserveValue: activeSubject?.academicYear || settings.defaultAcademicYear,
+        fallbackDefault: settings.defaultAcademicYear,
+      }),
+    [academicYears, settings.defaultAcademicYear, activeSubject, facultyApprovedAllocations, drafts]
+  );
 
   const [selectedBatch, setSelectedBatch] = useState<string>(defaultBatchForSubject);
 
@@ -1616,15 +1644,29 @@ export const QuestionPaperBuilder: React.FC<QuestionPaperBuilderProps> = ({
             >
               Academic Year
             </label>
-            <input
+            <select
               id="qp-academic-year"
-              type="text"
               disabled={isLockedSubmitted}
               value={draft.academicYear}
               onChange={(e) => handleMetaChange('academicYear', e.target.value)}
-              placeholder="2026–2027"
-              className="glass-input w-full rounded-xl px-3.5 py-2 text-xs font-medium disabled:opacity-65"
-            />
+              className="glass-input w-full rounded-xl px-3.5 py-2 text-xs font-medium font-mono-num disabled:opacity-65"
+            >
+              {resolveAcademicYearOptions({
+                registry: academicYears,
+                extraValues: [
+                  ...builderAcademicYearOptions.map((o) => o.value),
+                  draft.academicYear,
+                ],
+                includeInactive: false,
+                preserveValue: draft.academicYear,
+                fallbackDefault: settings.defaultAcademicYear,
+              }).map((opt) => (
+                <option key={opt.canonicalKey} value={opt.value}>
+                  {opt.value}
+                  {opt.isCurrent ? ' (Current Active)' : opt.status === 'inactive' ? ' (Archived)' : ''}
+                </option>
+              ))}
+            </select>
           </div>
 
           <div>

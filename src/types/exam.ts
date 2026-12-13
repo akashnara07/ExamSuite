@@ -260,6 +260,19 @@ export interface AssessmentDistribution {
   L3: number | null;
 }
 
+export interface SubjectCourseInfo {
+  lectureHours?: number | null; // L
+  tutorialHours?: number | null; // T
+  practicalHours?: number | null; // P
+  credits?: number | null; // C
+  offeringDepartment?: string;
+  prerequisites?: string;
+  corequisites?: string;
+  progressiveCourses?: string;
+  dataBookStandards?: string;
+  rationale?: string[]; // Course Learning Rationale (CLR-1..n) statements verbatim from LOCF
+}
+
 export interface Subject {
   id: string;
   programme: string;
@@ -272,16 +285,72 @@ export interface Subject {
   credits: number; // 1, 2, 3, or 4 for Theory
   category: string; // e.g., "Core Course", "Elective", etc.
   classification: CourseClassification;
+  courseInfo?: SubjectCourseInfo;
+  scope?: string;
+  objectives?: string[];
+  recommendedBooks?: string[];
+  sourcePdfName?: string;
   units: SyllabusUnit[];
   clos: CLODefinition[];
   assessmentDistribution: {
     cla1: AssessmentDistribution;
     cla2: AssessmentDistribution;
+    finalExam?: AssessmentDistribution;
+    note?: string;
   };
   published: boolean;
   curriculumBatchId?: string;
   incompleteFields: string[];
   createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * Context-scoped examination activation status stored separately from the authoritative
+ * Academic Curriculum Subject document (`/subjects/{subjectId}`).
+ * Scoped strictly to (subjectId + programme + regulation + academicYear + semester)
+ * so toggling status in one regulation or examination cycle never alters another.
+ */
+export interface SubjectActivation {
+  id: string;
+  subjectId: string;
+  subjectCode: string;
+  programme: string;
+  regulation: string;
+  academicYear: string;
+  year: 1 | 2 | 3 | 4;
+  semester: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
+  active: boolean;
+  updatedBy: string;
+  updatedAt: string;
+  notes?: string;
+}
+
+export type AcademicYearStatus = 'active' | 'inactive';
+
+/**
+ * Authoritative centrally managed Academic Year record stored at
+ * `/academicYears/{academicYearId}` (deterministic ID `ay_<startYear>_<endYear>`).
+ * Independent of Programme and Regulation (e.g. PCI 2017, PCI 2026).
+ */
+export interface AcademicYearRecord {
+  id: string;
+  /** Display label shown across ExamSuite dropdowns (e.g., "2026-2027" or "2026–27") */
+  name: string;
+  /** Canonical normalized key ("YYYY-YYYY", e.g., "2026-2027") for duplicate prevention & compatible matching */
+  canonicalKey: string;
+  startYear: number;
+  endYear: number;
+  /** Optional ISO date string (YYYY-MM-DD) */
+  startDate?: string | null;
+  /** Optional ISO date string (YYYY-MM-DD) */
+  endDate?: string | null;
+  status: AcademicYearStatus;
+  /** Identifies the single currently active institutional academic year */
+  isCurrent: boolean;
+  createdBy: string;
+  createdAt: string;
+  updatedBy: string;
   updatedAt: string;
 }
 
@@ -906,8 +975,10 @@ export interface InstitutionalSettings {
 export interface PendingSyncMutation {
   id: string;
   collection:
+    | 'academicYears'
     | 'curriculumBatches'
     | 'subjects'
+    | 'subjectActivations'
     | 'facultyProfiles'
     | 'allocations'
     | 'allocationDrafts'

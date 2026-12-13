@@ -2,7 +2,12 @@ import {
   getApplicableSessionalsForProgramme,
   getSessionalLabel,
 } from '../rules/pci2026';
+import {
+  academicYearMatches,
+  resolveAcademicYearValueList,
+} from './academicYearRegistry';
 import type {
+  AcademicYearRecord,
   CurriculumBatch,
   SessionalType,
   Subject,
@@ -33,6 +38,7 @@ export type AdminSubmissionSortField = 'subjectName' | 'submissionDate' | 'statu
 export type SortDirection = 'asc' | 'desc';
 
 export interface AdminSubmissionDataset {
+  academicYears?: AcademicYearRecord[];
   batches: CurriculumBatch[];
   subjects: Subject[];
   allocations: SubjectAllocation[];
@@ -215,33 +221,40 @@ export function resolveDependentFilterOptions(
     (s) => s.published && s.classification === 'Theory'
   );
 
-  // 1. Academic Years (all configured across batches, subjects, allocations, submissions)
-  const aySet = new Set<string>();
-  for (const b of data.batches) if (b.academicYear?.trim()) aySet.add(b.academicYear.trim());
-  for (const s of publishedTheory) if (s.academicYear?.trim()) aySet.add(s.academicYear.trim());
-  for (const a of data.allocations) if (a.academicYear?.trim()) aySet.add(a.academicYear.trim());
-  for (const sub of data.submissions) {
-    if (sub.academicYear?.trim()) aySet.add(sub.academicYear.trim());
-  }
-  const academicYears = Array.from(aySet).sort((a, b) => b.localeCompare(a));
+  // 1. Academic Years (central Academic Year Registry merged compatibly with existing historical records)
+  const academicYears = resolveAcademicYearValueList({
+    registry: data.academicYears,
+    extraValues: [
+      ...data.batches.map((b) => b.academicYear),
+      ...publishedTheory.map((s) => s.academicYear),
+      ...data.allocations.map((a) => a.academicYear),
+      ...data.submissions.map((sub) => sub.academicYear),
+    ],
+    includeInactive: true,
+    preserveValue: requested.academicYear !== 'ALL' ? requested.academicYear : null,
+  });
   const effectiveAY =
     requested.academicYear !== 'ALL' && academicYears.includes(requested.academicYear)
       ? requested.academicYear
       : 'ALL';
 
-  // 2. Programmes (filtered by Academic Year if selected)
+  // 2. Programmes (filtered by Academic Year if records exist for that year, otherwise independent fallback)
   const progSet = new Set<string>();
   for (const b of data.batches) {
-    if (effectiveAY !== 'ALL' && b.academicYear !== effectiveAY) continue;
+    if (effectiveAY !== 'ALL' && !academicYearMatches(b.academicYear, effectiveAY)) continue;
     if (b.programme?.trim()) progSet.add(b.programme.trim());
   }
   for (const s of publishedTheory) {
-    if (effectiveAY !== 'ALL' && s.academicYear !== effectiveAY) continue;
+    if (effectiveAY !== 'ALL' && !academicYearMatches(s.academicYear, effectiveAY)) continue;
     if (s.programme?.trim()) progSet.add(s.programme.trim());
   }
   for (const sub of data.submissions) {
-    if (effectiveAY !== 'ALL' && sub.academicYear !== effectiveAY) continue;
+    if (effectiveAY !== 'ALL' && !academicYearMatches(sub.academicYear, effectiveAY)) continue;
     if (sub.programme?.trim()) progSet.add(sub.programme.trim());
+  }
+  if (progSet.size === 0 && effectiveAY !== 'ALL') {
+    for (const b of data.batches) if (b.programme?.trim()) progSet.add(b.programme.trim());
+    for (const s of publishedTheory) if (s.programme?.trim()) progSet.add(s.programme.trim());
   }
   const programmes = Array.from(progSet).sort((a, b) => a.localeCompare(b));
   const effectiveProgramme =
@@ -249,22 +262,32 @@ export function resolveDependentFilterOptions(
       ? requested.programme
       : 'ALL';
 
-  // 3. Regulations (dependent on Programme and Academic Year)
+  // 3. Regulations (independent dimension from Academic Year; falls back cleanly for newly created years)
   const regSet = new Set<string>();
   for (const b of data.batches) {
-    if (effectiveAY !== 'ALL' && b.academicYear !== effectiveAY) continue;
+    if (effectiveAY !== 'ALL' && !academicYearMatches(b.academicYear, effectiveAY)) continue;
     if (effectiveProgramme !== 'ALL' && b.programme !== effectiveProgramme) continue;
     if (b.regulation?.trim()) regSet.add(b.regulation.trim());
   }
   for (const s of publishedTheory) {
-    if (effectiveAY !== 'ALL' && s.academicYear !== effectiveAY) continue;
+    if (effectiveAY !== 'ALL' && !academicYearMatches(s.academicYear, effectiveAY)) continue;
     if (effectiveProgramme !== 'ALL' && s.programme !== effectiveProgramme) continue;
     if (s.regulation?.trim()) regSet.add(s.regulation.trim());
   }
   for (const sub of data.submissions) {
-    if (effectiveAY !== 'ALL' && sub.academicYear !== effectiveAY) continue;
+    if (effectiveAY !== 'ALL' && !academicYearMatches(sub.academicYear, effectiveAY)) continue;
     if (effectiveProgramme !== 'ALL' && sub.programme !== effectiveProgramme) continue;
     if (sub.regulation?.trim()) regSet.add(sub.regulation.trim());
+  }
+  if (regSet.size === 0 && effectiveAY !== 'ALL') {
+    for (const b of data.batches) {
+      if (effectiveProgramme !== 'ALL' && b.programme !== effectiveProgramme) continue;
+      if (b.regulation?.trim()) regSet.add(b.regulation.trim());
+    }
+    for (const s of publishedTheory) {
+      if (effectiveProgramme !== 'ALL' && s.programme !== effectiveProgramme) continue;
+      if (s.regulation?.trim()) regSet.add(s.regulation.trim());
+    }
   }
   const regulations = Array.from(regSet).sort((a, b) => a.localeCompare(b));
   const effectiveRegulation =
@@ -277,14 +300,14 @@ export function resolveDependentFilterOptions(
   for (const alloc of data.allocations) {
     const linked = subjectById.get(alloc.subjectId);
     const allocAy = alloc.academicYear || linked?.academicYear || '';
-    if (effectiveAY !== 'ALL' && allocAy !== effectiveAY) continue;
+    if (effectiveAY !== 'ALL' && !academicYearMatches(allocAy, effectiveAY)) continue;
     if (effectiveProgramme !== 'ALL' && linked?.programme !== effectiveProgramme) continue;
     if (effectiveRegulation !== 'ALL' && linked?.regulation !== effectiveRegulation) continue;
     const bVal = normalizeBatchValue(alloc.batch);
     if (bVal) batchSet.add(bVal);
   }
   for (const sub of data.submissions) {
-    if (effectiveAY !== 'ALL' && sub.academicYear !== effectiveAY) continue;
+    if (effectiveAY !== 'ALL' && !academicYearMatches(sub.academicYear, effectiveAY)) continue;
     if (effectiveProgramme !== 'ALL' && sub.programme !== effectiveProgramme) continue;
     if (effectiveRegulation !== 'ALL' && sub.regulation !== effectiveRegulation) continue;
     const bVal = normalizeBatchValue(sub.batch);
@@ -297,13 +320,13 @@ export function resolveDependentFilterOptions(
   // 5. Years of Study (dependent on AY, Programme, Regulation)
   const yearSet = new Set<number>();
   for (const s of publishedTheory) {
-    if (effectiveAY !== 'ALL' && s.academicYear !== effectiveAY) continue;
+    if (effectiveAY !== 'ALL' && !academicYearMatches(s.academicYear, effectiveAY)) continue;
     if (effectiveProgramme !== 'ALL' && s.programme !== effectiveProgramme) continue;
     if (effectiveRegulation !== 'ALL' && s.regulation !== effectiveRegulation) continue;
     if (s.year) yearSet.add(s.year);
   }
   for (const sub of data.submissions) {
-    if (effectiveAY !== 'ALL' && sub.academicYear !== effectiveAY) continue;
+    if (effectiveAY !== 'ALL' && !academicYearMatches(sub.academicYear, effectiveAY)) continue;
     if (effectiveProgramme !== 'ALL' && sub.programme !== effectiveProgramme) continue;
     if (effectiveRegulation !== 'ALL' && sub.regulation !== effectiveRegulation) continue;
     if (sub.year) yearSet.add(sub.year);
@@ -317,14 +340,14 @@ export function resolveDependentFilterOptions(
   // 6. Semesters (dependent on Year of Study, AY, Programme, Regulation)
   const semSet = new Set<number>();
   for (const s of publishedTheory) {
-    if (effectiveAY !== 'ALL' && s.academicYear !== effectiveAY) continue;
+    if (effectiveAY !== 'ALL' && !academicYearMatches(s.academicYear, effectiveAY)) continue;
     if (effectiveProgramme !== 'ALL' && s.programme !== effectiveProgramme) continue;
     if (effectiveRegulation !== 'ALL' && s.regulation !== effectiveRegulation) continue;
     if (effectiveYear !== 'ALL' && String(s.year) !== effectiveYear) continue;
     if (s.semester) semSet.add(s.semester);
   }
   for (const sub of data.submissions) {
-    if (effectiveAY !== 'ALL' && sub.academicYear !== effectiveAY) continue;
+    if (effectiveAY !== 'ALL' && !academicYearMatches(sub.academicYear, effectiveAY)) continue;
     if (effectiveProgramme !== 'ALL' && sub.programme !== effectiveProgramme) continue;
     if (effectiveRegulation !== 'ALL' && sub.regulation !== effectiveRegulation) continue;
     if (effectiveYear !== 'ALL' && String(sub.year) !== effectiveYear) continue;
@@ -341,7 +364,7 @@ export function resolveDependentFilterOptions(
     new Set(
       data.submissions
         .filter((sub) => {
-          if (effectiveAY !== 'ALL' && sub.academicYear !== effectiveAY) return false;
+          if (effectiveAY !== 'ALL' && !academicYearMatches(sub.academicYear, effectiveAY)) return false;
           if (effectiveProgramme !== 'ALL' && sub.programme !== effectiveProgramme) return false;
           if (effectiveRegulation !== 'ALL' && sub.regulation !== effectiveRegulation) return false;
           return true;
@@ -423,7 +446,7 @@ export function buildSubjectSubmissionRows(
   }): boolean => {
     if (
       effectiveFilters.academicYear !== 'ALL' &&
-      rec.academicYear !== effectiveFilters.academicYear
+      !academicYearMatches(rec.academicYear, effectiveFilters.academicYear)
     ) {
       return false;
     }
@@ -497,13 +520,17 @@ export function buildSubjectSubmissionRows(
     const matchingAllocs = data.allocations.filter((a) => {
       if (!a.approved || (a.allocationStatus && a.allocationStatus !== 'published')) return false;
       if (a.subjectId !== subject.id) return false;
-      if (academicYear && a.academicYear && a.academicYear !== academicYear) return false;
+      if (academicYear && a.academicYear && !academicYearMatches(a.academicYear, academicYear)) {
+        return false;
+      }
       return true;
     });
 
     // Submissions for this subject, academicYear, and sessional
     const subjectSubs = sessionalSubmissions.filter(
-      (s) => s.subjectId === subject.id && (s.academicYear || '') === academicYear
+      (s) =>
+        s.subjectId === subject.id &&
+        (academicYear ? academicYearMatches(s.academicYear || '', academicYear) : !s.academicYear)
     );
 
     // Determine distinct batches for this subject-year context

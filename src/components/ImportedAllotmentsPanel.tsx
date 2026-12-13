@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { SearchableFacultySelect } from './SearchableFacultySelect';
 import type {
+  AcademicYearRecord,
   AllocationDraft,
   AllocationHistoryRecord,
   AuthUser,
@@ -32,6 +33,7 @@ import type {
   Subject,
   SubjectAllocation,
 } from '../types/exam';
+import { academicYearMatches, resolveAcademicYearValueList } from '../services/academicYearRegistry';
 import {
   buildAllocationContextKey,
   buildDeterministicFacultyUid,
@@ -61,6 +63,7 @@ import { ControlledAllocationImportPanel } from './ControlledAllocationImportPan
 
 export interface ImportedAllotmentsPanelProps {
   user: AuthUser;
+  academicYears?: AcademicYearRecord[];
   batches: CurriculumBatch[];
   subjects: Subject[];
   facultyProfiles: FacultyProfile[];
@@ -215,6 +218,7 @@ function getRowPublishBlockReason(
 
 export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = ({
   user,
+  academicYears = [],
   batches,
   subjects,
   facultyProfiles,
@@ -416,13 +420,17 @@ export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = (
       departments: Array.from(depts).sort((a, b) => a.localeCompare(b)),
       programmes: Array.from(progs).sort((a, b) => a.localeCompare(b)),
       regulations: Array.from(regs).sort((a, b) => a.localeCompare(b)),
-      academicYears: Array.from(ays).sort((a, b) => b.localeCompare(a)),
+      academicYears: resolveAcademicYearValueList({
+        registry: academicYears,
+        extraValues: Array.from(ays),
+        includeInactive: true,
+      }),
       batches: Array.from(batchOpts).sort((a, b) => a.localeCompare(b)),
       semesters: Array.from(sems).sort((a, b) => a - b),
     };
-  }, [visibleAllocations]);
+  }, [academicYears, visibleAllocations]);
 
-  // Context modal real options from existing curriculum batches & subjects (never fabricated)
+  // Context modal real options from Central Academic Year Registry + existing curriculum batches & subjects (never fabricated)
   const contextModalOptions = useMemo(() => {
     const progSet = new Set<string>();
     const regSet = new Set<string>();
@@ -463,12 +471,16 @@ export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = (
     return {
       programmes: Array.from(progSet).sort((a, b) => a.localeCompare(b)),
       regulations: Array.from(regSet).sort((a, b) => a.localeCompare(b)),
-      academicYears: Array.from(aySet).sort((a, b) => b.localeCompare(a)),
+      academicYears: resolveAcademicYearValueList({
+        registry: academicYears,
+        extraValues: Array.from(aySet),
+        includeInactive: false,
+      }),
       batches: Array.from(batchSet).sort((a, b) => a.localeCompare(b)),
       semesters:
         semSet.size > 0 ? Array.from(semSet).sort((a, b) => a - b) : [1, 2, 3, 4, 5, 6, 7, 8],
     };
-  }, [subjects, batches, allocations, ctxProgramme, ctxRegulation, ctxBatch]);
+  }, [academicYears, subjects, batches, allocations, ctxProgramme, ctxRegulation, ctxBatch]);
 
   const filteredAllocations = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -476,7 +488,9 @@ export const ImportedAllotmentsPanel: React.FC<ImportedAllotmentsPanelProps> = (
       if (departmentFilter && (a.department || '').trim() !== departmentFilter) return false;
       if (programmeFilter && (a.programme || '').trim() !== programmeFilter) return false;
       if (regulationFilter && (a.regulation || '').trim() !== regulationFilter) return false;
-      if (academicYearFilter && (a.academicYear || '').trim() !== academicYearFilter) return false;
+      if (academicYearFilter && !academicYearMatches(a.academicYear, academicYearFilter)) {
+        return false;
+      }
       if (batchFilter && (a.batch || '').trim() !== batchFilter) return false;
       if (semesterFilter && String(a.semester ?? '') !== semesterFilter) return false;
 

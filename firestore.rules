@@ -34,11 +34,13 @@ service cloud.firestore {
     }
 
     function isOptionalString(data, field, maxLen) {
-      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+      let v = data.get(field, null);
+      return v == null || (v is string && v.size() <= maxLen);
     }
 
     function isOptionalIntRange(data, field, minVal, maxVal) {
-      return !(field in data) || data[field] == null || (data[field] is int && data[field] >= minVal && data[field] <= maxVal);
+      let v = data.get(field, null);
+      return v == null || (v is int && v >= minVal && v <= maxVal);
     }
 
     function isValidRole(role) {
@@ -242,11 +244,17 @@ service cloud.firestore {
     }
 
     function isValidSubject(data, subjectId) {
+      let courseInfo = data.get('courseInfo', null);
+      let scope = data.get('scope', null);
+      let objectives = data.get('objectives', null);
+      let books = data.get('recommendedBooks', null);
+      let sourcePdf = data.get('sourcePdfName', null);
       return data.keys().hasOnly([
           'id', 'programme', 'regulation', 'academicYear', 'year', 'semester',
           'code', 'name', 'credits', 'category', 'classification', 'units',
           'clos', 'assessmentDistribution', 'published', 'curriculumBatchId',
-          'incompleteFields', 'createdAt', 'updatedAt'
+          'incompleteFields', 'courseInfo', 'scope', 'objectives',
+          'recommendedBooks', 'sourcePdfName', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasAll([
           'id', 'programme', 'regulation', 'code', 'name', 'credits',
@@ -261,7 +269,37 @@ service cloud.firestore {
         && data.published is bool
         && data.units is list && data.units.size() <= 10
         && data.clos is list && data.clos.size() <= 20
+        && (courseInfo == null || courseInfo is map)
+        && (scope == null || (scope is string && scope.size() <= 12000))
+        && (objectives == null || (objectives is list && objectives.size() <= 30))
+        && (books == null || (books is list && books.size() <= 50))
+        && (sourcePdf == null || (sourcePdf is string && sourcePdf.size() <= 260))
         && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidSubjectActivation(data, activationId) {
+      let notes = data.get('notes', null);
+      return data.keys().hasOnly([
+          'id', 'subjectId', 'subjectCode', 'programme', 'regulation',
+          'academicYear', 'year', 'semester', 'active', 'updatedBy',
+          'updatedAt', 'notes'
+        ])
+        && data.keys().hasAll([
+          'id', 'subjectId', 'subjectCode', 'programme', 'regulation',
+          'academicYear', 'year', 'semester', 'active', 'updatedBy', 'updatedAt'
+        ])
+        && data.id == activationId
+        && isNonEmptyString(data.subjectId, 128)
+        && isNonEmptyString(data.subjectCode, 40)
+        && isNonEmptyString(data.programme, 120)
+        && isNonEmptyString(data.regulation, 120)
+        && isNonEmptyString(data.academicYear, 40)
+        && data.year is int && data.year >= 1 && data.year <= 8
+        && data.semester is int && data.semester >= 1 && data.semester <= 16
+        && data.active is bool
+        && isNonEmptyString(data.updatedBy, 160)
+        && isNonEmptyString(data.updatedAt, 64)
+        && (notes == null || (notes is string && notes.size() <= 500));
     }
 
     function isValidSubjectMapping(data, mappingId) {
@@ -293,18 +331,113 @@ service cloud.firestore {
     }
 
     function isValidAllocationStatus(status) {
-      return status == 'published'
-        || status == 'revoked'
-        || status == 'imported'
-        || status == 'draft'
-        || status == 'not_allocated';
+      return status in ['published', 'revoked', 'imported', 'draft', 'not_allocated'];
     }
 
     function isValidAllocationMatchStatus(status) {
-      return status == 'matched_by_exact_email'
-        || status == 'review_no_exact_email_match'
-        || status == 'not_allocated'
-        || status == 'admin_resolved';
+      return status in [
+        'matched_by_exact_email',
+        'review_no_exact_email_match',
+        'not_allocated',
+        'admin_resolved'
+      ];
+    }
+
+    function isValidAllocationContextStrings(data) {
+      let contextKey = data.get('contextKey', null);
+      let programme = data.get('programme', null);
+      let regulation = data.get('regulation', null);
+      let department = data.get('department', null);
+      let sourceSheet = data.get('sourceSheet', null);
+      let subjectId = data.get('subjectId', null);
+      let subjectCode = data.get('subjectCode', null);
+      let subjectName = data.get('subjectName', null);
+      let batch = data.get('batch', null);
+      return (contextKey == null || (contextKey is string && contextKey.size() <= 128))
+        && (programme == null || (programme is string && programme.size() <= 120))
+        && (regulation == null || (regulation is string && regulation.size() <= 120))
+        && (department == null || (department is string && department.size() <= 160))
+        && (sourceSheet == null || (sourceSheet is string && sourceSheet.size() <= 120))
+        && (subjectId == null || (subjectId is string && subjectId.size() <= 128))
+        && (subjectCode == null || (subjectCode is string && subjectCode.size() <= 40))
+        && (subjectName == null || (subjectName is string && subjectName.size() <= 260))
+        && (batch == null || (batch is string && batch.size() <= 64));
+    }
+
+    function isValidAllocationFacultyStrings(data) {
+      let academicYear = data.get('academicYear', null);
+      let facultyProfileId = data.get('facultyProfileId', null);
+      let facultyCode = data.get('facultyCode', null);
+      let facultyUid = data.get('facultyUid', null);
+      let facultyEmail = data.get('facultyEmail', null);
+      let facultyUsername = data.get('facultyUsername', null);
+      let facultyDisplayName = data.get('facultyDisplayName', null);
+      let sourceFacultyName = data.get('sourceFacultyName', null);
+      let sourceFacultyEmail = data.get('sourceFacultyEmail', null);
+      return (academicYear == null || (academicYear is string && academicYear.size() <= 40))
+        && (facultyProfileId == null || (facultyProfileId is string && facultyProfileId.size() <= 128))
+        && (facultyCode == null || (facultyCode is string && facultyCode.size() <= 40))
+        && (facultyUid == null || (facultyUid is string && facultyUid.size() <= 128))
+        && (facultyEmail == null || (facultyEmail is string && facultyEmail.size() <= 254))
+        && (facultyUsername == null || (facultyUsername is string && facultyUsername.size() <= 120))
+        && (facultyDisplayName == null || (facultyDisplayName is string && facultyDisplayName.size() <= 160))
+        && (sourceFacultyName == null || (sourceFacultyName is string && sourceFacultyName.size() <= 160))
+        && (sourceFacultyEmail == null || (sourceFacultyEmail is string && sourceFacultyEmail.size() <= 254));
+    }
+
+    function isValidAllocationImportAuditStrings(data) {
+      let importRowKey = data.get('importRowKey', null);
+      let importBatchRef = data.get('importBatchRef', null);
+      let importedAt = data.get('importedAt', null);
+      let matchedFacultyIdSource = data.get('matchedFacultyIdSource', null);
+      let createdBy = data.get('createdBy', null);
+      let createdAt = data.get('createdAt', null);
+      let updatedBy = data.get('updatedBy', null);
+      let publishedBy = data.get('publishedBy', null);
+      let publishedAt = data.get('publishedAt', null);
+      return (importRowKey == null || (importRowKey is string && importRowKey.size() <= 128))
+        && (importBatchRef == null || (importBatchRef is string && importBatchRef.size() <= 128))
+        && (importedAt == null || (importedAt is string && importedAt.size() <= 64))
+        && (matchedFacultyIdSource == null || (matchedFacultyIdSource is string && matchedFacultyIdSource.size() <= 40))
+        && (createdBy == null || (createdBy is string && createdBy.size() <= 160))
+        && (createdAt == null || (createdAt is string && createdAt.size() <= 64))
+        && (updatedBy == null || (updatedBy is string && updatedBy.size() <= 160))
+        && (publishedBy == null || (publishedBy is string && publishedBy.size() <= 160))
+        && (publishedAt == null || (publishedAt is string && publishedAt.size() <= 64));
+    }
+
+    function isValidAllocationNumericAndStatus(data) {
+      let year = data.get('year', null);
+      let semester = data.get('semester', null);
+      let publishedVersion = data.get('publishedVersion', null);
+      let credits = data.get('credits', null);
+      let status = data.get('allocationStatus', null);
+      let importSource = data.get('importSource', null);
+      let matchStatus = data.get('matchStatus', null);
+      let currStatus = data.get('curriculumMappingStatus', null);
+      let ctxStatus = data.get('academicContextStatus', null);
+      return (year == null || (year is int && year >= 1 && year <= 8))
+        && (semester == null || (semester is int && semester >= 1 && semester <= 16))
+        && (publishedVersion == null || (publishedVersion is int && publishedVersion >= 1 && publishedVersion <= 1000))
+        && (credits == null || (credits is number && credits >= 0 && credits <= 12))
+        && (status == null || isValidAllocationStatus(status))
+        && (importSource == null || importSource == 'manual' || importSource == 'institutional_import')
+        && (matchStatus == null || isValidAllocationMatchStatus(matchStatus))
+        && (currStatus == null || currStatus == 'matched' || currStatus == 'requires_curriculum_mapping')
+        && (ctxStatus == null || ctxStatus == 'verified' || ctxStatus == 'requires_admin_confirmation')
+        && (
+          (
+            data.approved == true
+            && (status == null || status == 'published')
+            && isNonEmptyString(data.get('subjectId', null), 128)
+            && isNonEmptyString(data.get('facultyUsername', null), 120)
+          )
+          || (
+            data.approved == false
+            && isNonEmptyString(data.get('subjectCode', null), 40)
+            && status != 'published'
+          )
+        );
     }
 
     function isValidAllocation(data, allocationId) {
@@ -322,57 +455,12 @@ service cloud.firestore {
         ])
         && data.keys().hasAll(['id', 'approved', 'updatedAt'])
         && data.id == allocationId
-        && isOptionalString(data, 'contextKey', 128)
-        && isOptionalString(data, 'programme', 120)
-        && isOptionalString(data, 'regulation', 120)
-        && isOptionalIntRange(data, 'year', 1, 8)
-        && isOptionalIntRange(data, 'semester', 1, 16)
-        && isOptionalString(data, 'department', 160)
-        && isOptionalString(data, 'sourceSheet', 120)
-        && isOptionalString(data, 'facultyProfileId', 128)
-        && isOptionalString(data, 'facultyCode', 40)
-        && isOptionalString(data, 'facultyUid', 128)
-        && isOptionalString(data, 'facultyEmail', 254)
-        && isOptionalString(data, 'facultyUsername', 120)
-        && isOptionalString(data, 'facultyDisplayName', 160)
-        && isOptionalString(data, 'subjectId', 128)
-        && isOptionalString(data, 'subjectCode', 40)
-        && isOptionalString(data, 'subjectName', 260)
-        && (!('credits' in data) || data.credits == null || (data.credits is number && data.credits >= 0 && data.credits <= 12))
-        && isOptionalString(data, 'batch', 64)
-        && isOptionalString(data, 'academicYear', 40)
         && data.approved is bool
-        && (!('allocationStatus' in data) || data.allocationStatus == null || isValidAllocationStatus(data.allocationStatus))
-        && isOptionalIntRange(data, 'publishedVersion', 1, 1000)
-        && (!('importSource' in data) || data.importSource == null || data.importSource == 'manual' || data.importSource == 'institutional_import')
-        && isOptionalString(data, 'importRowKey', 128)
-        && isOptionalString(data, 'importBatchRef', 128)
-        && isOptionalString(data, 'importedAt', 64)
-        && (!('matchStatus' in data) || data.matchStatus == null || isValidAllocationMatchStatus(data.matchStatus))
-        && isOptionalString(data, 'sourceFacultyName', 160)
-        && isOptionalString(data, 'sourceFacultyEmail', 254)
-        && isOptionalString(data, 'matchedFacultyIdSource', 40)
-        && (!('curriculumMappingStatus' in data) || data.curriculumMappingStatus == null || data.curriculumMappingStatus == 'matched' || data.curriculumMappingStatus == 'requires_curriculum_mapping')
-        && (!('academicContextStatus' in data) || data.academicContextStatus == null || data.academicContextStatus == 'verified' || data.academicContextStatus == 'requires_admin_confirmation')
-        && isOptionalString(data, 'createdBy', 160)
-        && isOptionalString(data, 'createdAt', 64)
-        && isOptionalString(data, 'updatedBy', 160)
         && isNonEmptyString(data.updatedAt, 64)
-        && isOptionalString(data, 'publishedBy', 160)
-        && isOptionalString(data, 'publishedAt', 64)
-        && (
-          (
-            data.approved == true
-            && (!('allocationStatus' in data) || data.allocationStatus == null || data.allocationStatus == 'published')
-            && 'subjectId' in data && isNonEmptyString(data.subjectId, 128)
-            && 'facultyUsername' in data && isNonEmptyString(data.facultyUsername, 120)
-          )
-          || (
-            data.approved == false
-            && 'subjectCode' in data && isNonEmptyString(data.subjectCode, 40)
-            && (!('allocationStatus' in data) || data.allocationStatus != 'published')
-          )
-        );
+        && isValidAllocationContextStrings(data)
+        && isValidAllocationFacultyStrings(data)
+        && isValidAllocationImportAuditStrings(data)
+        && isValidAllocationNumericAndStatus(data);
     }
 
     function isValidAllocationDraft(data, contextKey) {
@@ -436,6 +524,36 @@ service cloud.firestore {
         && isNonEmptyString(data.updatedAt, 64)
         && isNonEmptyString(data.publishedAt, 64)
         && isOptionalString(data, 'notes', 1000);
+    }
+
+    function isValidAcademicYear(data, academicYearId) {
+      return data.keys().hasOnly([
+          'id', 'name', 'canonicalKey', 'startYear', 'endYear',
+          'startDate', 'endDate', 'status', 'isCurrent',
+          'createdBy', 'createdAt', 'updatedBy', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'id', 'name', 'canonicalKey', 'startYear', 'endYear',
+          'status', 'isCurrent', 'createdBy', 'createdAt', 'updatedBy', 'updatedAt'
+        ])
+        && data.id == academicYearId
+        && academicYearId.size() <= 64
+        && academicYearId.matches('^ay_[0-9]{4}_[0-9]{4}$')
+        && isNonEmptyString(data.name, 32)
+        && data.canonicalKey is string
+        && data.canonicalKey.size() == 9
+        && data.canonicalKey.matches('^[0-9]{4}-[0-9]{4}$')
+        && data.startYear is int && data.startYear >= 2000 && data.startYear <= 2100
+        && data.endYear is int && data.endYear == data.startYear + 1
+        && isOptionalString(data, 'startDate', 32)
+        && isOptionalString(data, 'endDate', 32)
+        && data.status in ['active', 'inactive']
+        && data.isCurrent is bool
+        && (!data.isCurrent || data.status == 'active')
+        && isNonEmptyString(data.createdBy, 160)
+        && isNonEmptyString(data.createdAt, 64)
+        && isNonEmptyString(data.updatedBy, 160)
+        && isNonEmptyString(data.updatedAt, 64);
     }
 
     function isValidMcqOptionKey(key) {
@@ -880,6 +998,27 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
+    match /academicYears/{academicYearId} {
+      allow get: if (isAdmin() || isAuthorizedActiveFaculty()) && isValidId(academicYearId);
+      allow list: if isAdmin() || isAuthorizedActiveFaculty();
+      allow create: if isAdmin()
+        && isValidId(academicYearId)
+        && isValidAcademicYear(request.resource.data, academicYearId);
+      allow update: if isAdmin()
+        && isValidId(academicYearId)
+        && isValidAcademicYear(request.resource.data, academicYearId)
+        && request.resource.data.id == resource.data.id
+        && request.resource.data.canonicalKey == resource.data.canonicalKey
+        && request.resource.data.startYear == resource.data.startYear
+        && request.resource.data.endYear == resource.data.endYear
+        && request.resource.data.createdBy == resource.data.createdBy
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'name', 'startDate', 'endDate', 'status', 'isCurrent', 'updatedBy', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
     match /curriculumBatches/{batchId} {
       allow get, list: if isAdmin() || isAuthorizedActiveFaculty();
       allow create, update: if isAdmin() && isValidId(batchId) && isValidCurriculumBatch(request.resource.data, batchId);
@@ -889,6 +1028,12 @@ service cloud.firestore {
     match /subjects/{subjectId} {
       allow get, list: if isAdmin() || isAuthorizedActiveFaculty();
       allow create, update: if isAdmin() && isValidId(subjectId) && isValidSubject(request.resource.data, subjectId);
+      allow delete: if isAdmin();
+    }
+
+    match /subjectActivations/{activationId} {
+      allow get, list: if isAdmin() || isAuthorizedActiveFaculty();
+      allow create, update: if isAdmin() && isValidId(activationId) && isValidSubjectActivation(request.resource.data, activationId);
       allow delete: if isAdmin();
     }
 

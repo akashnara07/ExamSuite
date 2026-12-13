@@ -1,31 +1,53 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertCircle,
   AlertTriangle,
   BookOpen,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Clock,
   Copy,
   Database,
+  Eye,
   EyeOff,
-  FileCheck2,
-  Filter,
+  FileSpreadsheet,
   History,
+  Loader2,
   Plus,
   RotateCcw,
   Save,
+  Search,
   Send,
+  ShieldAlert,
   ShieldCheck,
-  Trash2,
-  UserCog,
+  SlidersHorizontal,
+  UserCheck,
   Users,
   X,
 } from 'lucide-react';
-import { ImportedAllotmentsPanel } from './ImportedAllotmentsPanel';
-import { SearchableFacultySelect } from './SearchableFacultySelect';
+import { toRomanNumeral } from '../rules/pci2026';
+import {
+  buildDeterministicFacultyUid,
+  buildFacultyWiseAllocationSummaries,
+  buildWorkingAllocationEntriesWithExisting,
+  computeCarryForwardSuggestions,
+  detectFacultyIdIssues,
+  formatContextLabel,
+  getContextLifecycleStatus,
+  getPublishedAllocationsForContext,
+  getSubjectsForAllocationContext,
+  normalizeFacultyId,
+  resolveSubjectAllocationBoardState,
+  resolveSubjectFirstContextOptions,
+  validateAllocationForPublish,
+  type FacultyWiseSummaryRow,
+  type ResolvedAllocationContext,
+  type SubjectAllocationRowView,
+  type SubjectFirstFilterSelection,
+  type SubjectRowAllocationStatus,
+} from '../services/allocationLogic';
+import { academicYearMatches, resolveAcademicYearValueList } from '../services/academicYearRegistry';
 import type {
+  AcademicYearRecord,
   AllocationDraft,
   AllocationDraftEntry,
   AllocationHistoryRecord,
@@ -34,32 +56,24 @@ import type {
   CurriculumSubjectMapping,
   FacultyProfile,
   Subject,
+  SubjectActivation,
   SubjectAllocation,
 } from '../types/exam';
-import {
-  buildDeterministicFacultyUid,
-  buildWorkingAllocationEntries,
-  classifyAllocationRecordEligibility,
-  computeCarryForwardSuggestions,
-  detectFacultyIdIssues,
-  formatContextLabel,
-  formatFacultyDisplayWithId,
-  getContextLifecycleStatus,
-  getPublishedAllocationsForContext,
-  getSubjectsForAllocationContext,
-  normalizeFacultyId,
-  resolveAllocationFilterOptions,
-  validateAllocationForPublish,
-  type AllocationContextSelection,
-  type AllocationValidationIssue,
-  type CarryForwardSuggestionResult,
-  type ResolvedAllocationContext,
-} from '../services/allocationLogic';
+import { AdminDataImportView } from './AdminDataImportView';
+import { AdminFacultyMasterView } from './AdminFacultyMasterView';
+import { AllocationReviewPublishModal } from './AllocationReviewPublishModal';
+import { FacultyAssignedSubjectsModal } from './FacultyAssignedSubjectsModal';
+import { FirestoreDiagnosticsTool } from './FirestoreDiagnosticsTool';
+import { ImportedAllotmentsPanel } from './ImportedAllotmentsPanel';
+import { SubjectAssignmentModal } from './SubjectAssignmentModal';
+import { SubjectDetailInspectorModal } from './SubjectDetailInspectorModal';
 
 interface AdminFacultyAllocationViewProps {
   user: AuthUser;
+  academicYears?: AcademicYearRecord[];
   batches: CurriculumBatch[];
   subjects: Subject[];
+  subjectActivations?: SubjectActivation[];
   facultyProfiles: FacultyProfile[];
   allocations: SubjectAllocation[];
   allocationDrafts: AllocationDraft[];
@@ -125,14 +139,29 @@ interface AdminFacultyAllocationViewProps {
   }>;
   onOpenFacultyMaster: () => void;
   onOpenCurriculum: () => void;
+  cloudSyncEnabled?: boolean;
+  onSaveFacultyProfile?: (profile: FacultyProfile) => Promise<void>;
+  onImportFacultyProfiles?: (profiles: FacultyProfile[]) => Promise<void>;
+  onSyncRegisteredFaculty?: () => Promise<{ imported: number; linked: number }>;
+  onOpenAccountProvisioning?: () => void;
+  initialPrimaryTab?: PrimarySectionTab;
+  initialAdvancedTool?: AdvancedAdminTool | null;
+  onPrimaryTabChange?: (tab: PrimarySectionTab) => void;
 }
 
-const EMPTY_SELECTION: AllocationContextSelection = {
-  programme: '',
-  regulation: '',
-  academicYear: '',
-  batch: '',
-  semester: '',
+export type PrimarySectionTab = 'subjects' | 'faculty' | 'faculty-master';
+export type AdvancedAdminTool =
+  | 'faculty-import'
+  | 'allocation-import'
+  | 'imported-allotments'
+  | 'diagnostics'
+  | 'history';
+
+const ROW_STATUS_META: Record<SubjectRowAllocationStatus, { label: string; className: string }> = {
+  published: { label: 'Published', className: 'text-emerald-700' },
+  allocated: { label: 'Allocated', className: 'text-sky-700' },
+  draft: { label: 'Draft', className: 'text-amber-700' },
+  not_allocated: { label: 'Not Allocated', className: 'text-slate-500' },
 };
 
 function formatTimestamp(iso: string | null | undefined): string {
@@ -150,8 +179,10 @@ function formatTimestamp(iso: string | null | undefined): string {
 
 export const AdminFacultyAllocationView: React.FC<AdminFacultyAllocationViewProps> = ({
   user,
+  academicYears = [],
   batches,
   subjects,
+  subjectActivations = [],
   facultyProfiles,
   allocations,
   allocationDrafts,
@@ -170,95 +201,228 @@ export const AdminFacultyAllocationView: React.FC<AdminFacultyAllocationViewProp
   onPublishAllocationContext,
   onOpenFacultyMaster,
   onOpenCurriculum,
+  cloudSyncEnabled = false,
+  onSaveFacultyProfile,
+  onImportFacultyProfiles,
+  onSyncRegisteredFaculty,
+  onOpenAccountProvisioning,
+  initialPrimaryTab = 'subjects',
+  initialAdvancedTool = null,
+  onPrimaryTabChange,
 }) => {
-  const [activeTab, setActiveTab] = useState<'allotments' | 'manage' | 'history'>('allotments');
-  const [selection, setSelection] = useState<AllocationContextSelection>(EMPTY_SELECTION);
+  // Primary section defaults to Subject-wise Allocation
+  const [activeTab, setActiveTab] = useState<PrimarySectionTab>(initialPrimaryTab);
 
-  // Inline new batch input (for fresh AY cohorts that don't have a batch record yet)
-  const [addingNewBatch, setAddingNewBatch] = useState(false);
-  const [newBatchInput, setNewBatchInput] = useState('');
+  // Visually secondary collapsible Advanced Administration section (collapsed by default)
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(Boolean(initialAdvancedTool));
+  const [activeAdvancedTool, setActiveAdvancedTool] = useState<AdvancedAdminTool>(
+    initialAdvancedTool || 'faculty-import'
+  );
+  const advancedSectionRef = useRef<HTMLDivElement | null>(null);
 
-  // Working editable entries for the selected context
+  useEffect(() => {
+    setActiveTab(initialPrimaryTab);
+  }, [initialPrimaryTab]);
+
+  useEffect(() => {
+    if (initialAdvancedTool) {
+      setAdvancedOpen(true);
+      setActiveAdvancedTool(initialAdvancedTool);
+    } else {
+      setAdvancedOpen(false);
+    }
+  }, [initialAdvancedTool]);
+
+  const handleSelectPrimaryTab = (tab: PrimarySectionTab) => {
+    setActiveTab(tab);
+    onPrimaryTabChange?.(tab);
+  };
+
+  const handleOpenAdvancedTool = (tool: AdvancedAdminTool) => {
+    setAdvancedOpen(true);
+    setActiveAdvancedTool(tool);
+    window.setTimeout(() => {
+      advancedSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  };
+
+  // Subject-first 4-filter selection (Programme -> Regulation -> Academic Year -> Semester + optional Batch)
+  const [selection, setSelection] = useState<SubjectFirstFilterSelection>({
+    programme: '',
+    regulation: '',
+    academicYear: '',
+    semester: '',
+    batch: '',
+  });
+  const [addingCustomBatch, setAddingCustomBatch] = useState(false);
+  const [customBatchInput, setCustomBatchInput] = useState('');
+  const [subjectSearch, setSubjectSearch] = useState('');
+
+  // Working draft entries for the active context
   const [workingEntries, setWorkingEntries] = useState<AllocationDraftEntry[]>([]);
-  const [hasUnsavedEdits, setHasUnsavedEdits] = useState(false);
-  const [carriedMeta, setCarriedMeta] = useState<{
-    contextKey: string | null;
-    label: string | null;
-    summary: CarryForwardSuggestionResult | null;
-  }>({ contextKey: null, label: null, summary: null });
-
-  // Validation, publish confirmation, unpublish confirmation, and single-subject reassignment
-  const [validationIssues, setValidationIssues] = useState<AllocationValidationIssue[]>([]);
-  const [publishModalOpen, setPublishModalOpen] = useState(false);
-  const [publishNote, setPublishNote] = useState('');
-  const [unpublishContextModalOpen, setUnpublishContextModalOpen] = useState(false);
-  const [unpublishContextNote, setUnpublishContextNote] = useState('');
-  const [unpublishingContext, setUnpublishingContext] = useState(false);
-  const [quickReassignAlloc, setQuickReassignAlloc] = useState<SubjectAllocation | null>(null);
-  const [quickReassignFacultyId, setQuickReassignFacultyId] = useState('');
-  const [quickReassignReason, setQuickReassignReason] = useState('');
-  const [savingQuickReassign, setSavingQuickReassign] = useState(false);
-  const [savingDraft, setSavingDraft] = useState(false);
-  const [publishing, setPublishing] = useState(false);
-  const [discardingDraft, setDiscardingDraft] = useState(false);
-  const [banner, setBanner] = useState<{
-    type: 'success' | 'error' | 'info' | 'warning';
-    message: string;
+  const [carriedFromMeta, setCarriedFromMeta] = useState<{
+    contextKey: string;
+    label: string;
   } | null>(null);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [unpublishing, setUnpublishing] = useState(false);
+  const [showUnpublishConfirm, setShowUnpublishConfirm] = useState(false);
 
-  // History view filters & expanded state
-  const [historyFilterProg, setHistoryFilterProg] = useState('');
-  const [historyFilterAY, setHistoryFilterAY] = useState('');
-  const [historyFilterSem, setHistoryFilterSem] = useState('');
+  // Modals
+  const [assigningSubjectId, setAssigningSubjectId] = useState<string | null>(null);
+  const [showReviewPublishModal, setShowReviewPublishModal] = useState(false);
+  const [inspectingCurriculumSubject, setInspectingCurriculumSubject] = useState<Subject | null>(
+    null
+  );
+  const [inspectingFaculty, setInspectingFaculty] = useState<FacultyWiseSummaryRow | null>(null);
+
+  // Faculty-wise tab filters
+  const [facProgrammeFilter, setFacProgrammeFilter] = useState('ALL');
+  const [facRegulationFilter, setFacRegulationFilter] = useState('ALL');
+  const [facAcademicYearFilter, setFacAcademicYearFilter] = useState('ALL');
+  const [facSemesterFilter, setFacSemesterFilter] = useState('ALL');
+  const [facDepartmentFilter, setFacDepartmentFilter] = useState('ALL');
+  const [facSearchQuery, setFacSearchQuery] = useState('');
+
+  // History tab expand state
   const [expandedHistoryId, setExpandedHistoryId] = useState<string | null>(null);
 
-  const subjectById = useMemo(() => new Map(subjects.map((s) => [s.id, s])), [subjects]);
-  const facultyById = useMemo(
-    () => new Map(facultyProfiles.map((f) => [f.id, f])),
+  // Action feedback banner
+  const [statusBanner, setStatusBanner] = useState<{
+    tone: 'success' | 'warning' | 'error';
+    title: string;
+    detail: string;
+  } | null>(null);
+
+  // Faculty ID integrity audit (non-blocking notice when duplicates/missing IDs exist)
+  const facultyIdAudit = useMemo(
+    () => detectFacultyIdIssues(facultyProfiles),
     [facultyProfiles]
   );
 
-  const visibleTheoryAllotmentsCount = useMemo(
+  // Resolve dynamic 4-filter options strictly from live Firestore records + Central Academic Year Registry
+  const contextOptions = useMemo(
     () =>
-      allocations.filter(
-        (a) =>
-          a.allocationStatus !== 'revoked' &&
-          classifyAllocationRecordEligibility(
-            a,
-            a.subjectId ? subjectById.get(a.subjectId) ?? null : null
-          ).eligible
-      ).length,
-    [allocations, subjectById]
-  );
-
-  const activeFacultyProfiles = useMemo(
-    () =>
-      facultyProfiles
-        .filter((f) => f.active)
-        .sort((a, b) => a.fullName.localeCompare(b.fullName)),
-    [facultyProfiles]
-  );
-
-  const filterOptions = useMemo(
-    () =>
-      resolveAllocationFilterOptions(
-        { batches, subjects, allocations, allocationDrafts, allocationHistory },
+      resolveSubjectFirstContextOptions(
+        {
+          academicYears,
+          batches,
+          subjects,
+          subjectActivations,
+          allocations,
+          allocationDrafts,
+          allocationHistory,
+        },
         selection
       ),
-    [batches, subjects, allocations, allocationDrafts, allocationHistory, selection]
+    [
+      academicYears,
+      batches,
+      subjects,
+      subjectActivations,
+      allocations,
+      allocationDrafts,
+      allocationHistory,
+      selection,
+    ]
   );
 
-  const resolvedContext = filterOptions.resolved;
+  // Smoothly auto-select Programme -> Regulation -> Academic Year -> Semester when empty & available
+  useEffect(() => {
+    setSelection((prev) => {
+      let nextProg = prev.programme;
+      let nextReg = prev.regulation;
+      let nextAY = prev.academicYear;
+      let nextSem = prev.semester;
+      let changed = false;
 
+      if ((!nextProg || !contextOptions.programmes.includes(nextProg)) && contextOptions.programmes.length > 0) {
+        nextProg = contextOptions.programmes[0];
+        nextReg = '';
+        nextAY = '';
+        nextSem = '';
+        changed = true;
+      } else if (
+        nextProg &&
+        (!nextReg || !contextOptions.regulations.includes(nextReg)) &&
+        contextOptions.regulations.length > 0
+      ) {
+        nextReg = contextOptions.regulations[0];
+        nextAY = '';
+        nextSem = '';
+        changed = true;
+      } else if (
+        nextProg &&
+        nextReg &&
+        (!nextAY || !contextOptions.academicYears.includes(nextAY)) &&
+        contextOptions.academicYears.length > 0
+      ) {
+        nextAY = contextOptions.academicYears[0];
+        nextSem = '';
+        changed = true;
+      } else if (
+        nextProg &&
+        nextReg &&
+        nextAY &&
+        (!nextSem || !contextOptions.semesters.includes(Number(nextSem))) &&
+        contextOptions.semesters.length > 0
+      ) {
+        nextSem = String(contextOptions.semesters[0]);
+        changed = true;
+      }
+
+      if (!changed) return prev;
+      return {
+        ...prev,
+        programme: nextProg,
+        regulation: nextReg,
+        academicYear: nextAY,
+        semester: nextSem,
+      };
+    });
+  }, [
+    contextOptions.programmes,
+    contextOptions.regulations,
+    contextOptions.academicYears,
+    contextOptions.semesters,
+  ]);
+
+  const resolvedContext = contextOptions.resolved;
+
+  // Eligible Active published Theory subjects for the resolved context
   const contextSubjects = useMemo(() => {
     if (!resolvedContext) return [];
-    return getSubjectsForAllocationContext(subjects, resolvedContext);
-  }, [subjects, resolvedContext]);
+    return getSubjectsForAllocationContext(subjects, resolvedContext, subjectActivations);
+  }, [subjects, resolvedContext, subjectActivations]);
 
-  const savedDraftForContext = useMemo(() => {
+  // Existing saved AllocationDraft for this context
+  const activeDraft = useMemo(() => {
     if (!resolvedContext) return null;
     return allocationDrafts.find((d) => d.id === resolvedContext.contextKey) ?? null;
   }, [allocationDrafts, resolvedContext]);
+
+  // All non-revoked allocations matching this context (published + verified imported)
+  const contextMatchingAllocations = useMemo(() => {
+    if (!resolvedContext) return [];
+    const subMap = new Map(subjects.map((s) => [s.id, s]));
+    return allocations.filter((a) => {
+      if (a.allocationStatus === 'revoked') return false;
+      if (a.contextKey && a.contextKey === resolvedContext.contextKey) return true;
+      const sub = subMap.get(a.subjectId);
+      const prog = (a.programme || sub?.programme || '').trim();
+      const reg = (a.regulation || sub?.regulation || '').trim();
+      const sem = a.semester ?? sub?.semester;
+      if (prog && prog !== resolvedContext.programme) return false;
+      if (reg && reg !== resolvedContext.regulation) return false;
+      if (a.academicYear && !academicYearMatches(a.academicYear, resolvedContext.academicYear)) {
+        return false;
+      }
+      if (sem !== undefined && sem !== resolvedContext.semester) return false;
+      const aBatch = (a.batch || 'Regular').trim().toLowerCase();
+      const cBatch = (resolvedContext.batch || 'Regular').trim().toLowerCase();
+      return aBatch === cBatch;
+    });
+  }, [allocations, subjects, resolvedContext]);
 
   const publishedForContext = useMemo(() => {
     if (!resolvedContext) return [];
@@ -270,158 +434,116 @@ export const AdminFacultyAllocationView: React.FC<AdminFacultyAllocationViewProp
     return allocationHistory.filter((h) => h.contextKey === resolvedContext.contextKey);
   }, [allocationHistory, resolvedContext]);
 
-  const lifecycle = useMemo(
-    () =>
-      getContextLifecycleStatus(savedDraftForContext, publishedForContext, historyForContext),
-    [savedDraftForContext, publishedForContext, historyForContext]
+  const contextLifecycle = useMemo(
+    () => getContextLifecycleStatus(activeDraft, publishedForContext, historyForContext),
+    [activeDraft, publishedForContext, historyForContext]
   );
 
-  // Rebuild working entries whenever the resolved academic context or persisted draft/published state changes
-  const contextSyncSignature = resolvedContext
-    ? `${resolvedContext.contextKey}::${savedDraftForContext?.updatedAt ?? 'nodraft'}::${
-        lifecycle.latestPublishedVersion
-      }::${publishedForContext.length}::${contextSubjects.length}`
-    : 'none';
-
+  // Hydrate workingEntries whenever resolved context or underlying persisted records change
   useEffect(() => {
     if (!resolvedContext) {
       setWorkingEntries([]);
-      setHasUnsavedEdits(false);
-      setValidationIssues([]);
-      setCarriedMeta({ contextKey: null, label: null, summary: null });
+      setCarriedFromMeta(null);
       return;
     }
-
-    const built = buildWorkingAllocationEntries(
+    const hydrated = buildWorkingAllocationEntriesWithExisting(
       contextSubjects,
-      savedDraftForContext,
-      publishedForContext,
+      activeDraft,
+      contextMatchingAllocations,
       facultyProfiles
     );
-    setWorkingEntries(built);
-    setHasUnsavedEdits(false);
-    setValidationIssues([]);
-    setCarriedMeta({
-      contextKey: savedDraftForContext?.carriedFromContextKey ?? null,
-      label: savedDraftForContext?.carriedFromLabel ?? null,
-      summary: null,
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [contextSyncSignature]);
-
-  // Selection handlers enforcing strict dependent cascading resets
-  const handleSelectProgramme = (programme: string) => {
-    setAddingNewBatch(false);
-    setNewBatchInput('');
-    setSelection({
-      programme,
-      regulation: '',
-      academicYear: '',
-      batch: '',
-      semester: '',
-    });
-    setBanner(null);
-  };
-
-  const handleSelectRegulation = (regulation: string) => {
-    setAddingNewBatch(false);
-    setNewBatchInput('');
-    setSelection((prev) => ({
-      ...prev,
-      regulation,
-      academicYear: '',
-      batch: '',
-      semester: '',
-    }));
-    setBanner(null);
-  };
-
-  const handleSelectAcademicYear = (academicYear: string) => {
-    setAddingNewBatch(false);
-    setNewBatchInput('');
-    setSelection((prev) => ({
-      ...prev,
-      academicYear,
-      batch: '',
-      semester: '',
-    }));
-    setBanner(null);
-  };
-
-  const handleSelectBatch = (batch: string) => {
-    setSelection((prev) => ({ ...prev, batch }));
-    setBanner(null);
-  };
-
-  const handleApplyNewBatch = () => {
-    const trimmed = newBatchInput.trim();
-    if (!trimmed) return;
-    setSelection((prev) => ({ ...prev, batch: trimmed }));
-    setAddingNewBatch(false);
-    setNewBatchInput('');
-    setBanner(null);
-  };
-
-  const handleSelectSemester = (semester: string) => {
-    setSelection((prev) => ({ ...prev, semester }));
-    setBanner(null);
-  };
-
-  const handleResetContext = () => {
-    setSelection(EMPTY_SELECTION);
-    setAddingNewBatch(false);
-    setNewBatchInput('');
-    setValidationIssues([]);
-    setBanner(null);
-  };
-
-  // Update a single subject's primary faculty (strictly one primary faculty per subject)
-  const handleAssignFaculty = (subjectId: string, facultyProfileId: string) => {
-    const profile = facultyProfileId
-      ? activeFacultyProfiles.find((f) => f.id === facultyProfileId) ?? null
-      : null;
-
-    setWorkingEntries((prev) =>
-      prev.map((entry) => {
-        if (entry.subjectId !== subjectId) return entry;
-        if (!profile) {
-          return {
-            ...entry,
-            facultyProfileId: null,
-            facultyCode: '',
-            facultyUid: '',
-            facultyEmail: '',
-            facultyUsername: '',
-            facultyDisplayName: '',
-            source: 'manual',
-            inactiveFacultyFlag: false,
-            inactiveFacultyLabel: null,
-          };
-        }
-        const canonicalCode = normalizeFacultyId(profile.facultyCode);
-        return {
-          ...entry,
-          facultyProfileId: profile.id,
-          facultyCode: canonicalCode,
-          facultyUid: buildDeterministicFacultyUid(canonicalCode || profile.username, profile.authUid),
-          facultyEmail: profile.email,
-          facultyUsername: canonicalCode || profile.username,
-          facultyDisplayName: profile.fullName,
-          source: 'manual',
-          inactiveFacultyFlag: false,
-          inactiveFacultyLabel: null,
-          unmatchedNewSubject: false,
-        };
-      })
+    setWorkingEntries(hydrated);
+    setCarriedFromMeta(
+      activeDraft?.carriedFromContextKey
+        ? {
+            contextKey: activeDraft.carriedFromContextKey,
+            label: activeDraft.carriedFromLabel || activeDraft.carriedFromContextKey,
+          }
+        : null
     );
-    setHasUnsavedEdits(true);
-    setValidationIssues((prev) => prev.filter((i) => i.subjectId !== subjectId));
-  };
+  }, [resolvedContext, contextSubjects, activeDraft, contextMatchingAllocations, facultyProfiles]);
 
-  const buildDraftObject = (entriesToSave: AllocationDraftEntry[]): AllocationDraft | null => {
+  // Subject-first board view model (Active eligible rows + preserved inactive rows + summary)
+  const boardState = useMemo(() => {
+    if (!resolvedContext) {
+      return {
+        eligibleRows: [],
+        preservedInactiveRows: [],
+        summary: {
+          totalEligible: 0,
+          publishedCount: 0,
+          allocatedCount: 0,
+          draftCount: 0,
+          unallocatedCount: 0,
+          assignedCount: 0,
+          preservedInactiveCount: 0,
+        },
+      };
+    }
+    return resolveSubjectAllocationBoardState({
+      context: resolvedContext,
+      subjects,
+      subjectActivations,
+      allocations,
+      allocationDraft: activeDraft,
+      workingEntries,
+      facultyProfiles,
+    });
+  }, [
+    resolvedContext,
+    subjects,
+    subjectActivations,
+    allocations,
+    activeDraft,
+    workingEntries,
+    facultyProfiles,
+  ]);
+
+  // Client search filter on Subject Code and Subject Name
+  const visibleSubjectRows = useMemo(() => {
+    const q = subjectSearch.trim().toLowerCase();
+    if (!q) return boardState.eligibleRows;
+    return boardState.eligibleRows.filter((row) => {
+      const hay = `${row.subject.code} ${row.subject.name} ${row.assignedDisplayName} ${row.assignedFacultyCode}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [boardState.eligibleRows, subjectSearch]);
+
+  const hasUnsavedChanges = useMemo(
+    () => boardState.eligibleRows.some((r) => r.hasUnsavedChange),
+    [boardState.eligibleRows]
+  );
+
+  // Pre-publish validation (used by Review & Publish modal)
+  const publishValidation = useMemo(() => {
+    if (!resolvedContext) return { valid: false, issues: [] };
+    return validateAllocationForPublish(
+      resolvedContext,
+      contextSubjects,
+      workingEntries,
+      facultyProfiles,
+      allocations,
+      subjectActivations
+    );
+  }, [
+    resolvedContext,
+    contextSubjects,
+    workingEntries,
+    facultyProfiles,
+    allocations,
+    subjectActivations,
+  ]);
+
+  const assigningRow: SubjectAllocationRowView | null = useMemo(() => {
+    if (!assigningSubjectId) return null;
+    return boardState.eligibleRows.find((r) => r.subject.id === assigningSubjectId) ?? null;
+  }, [assigningSubjectId, boardState.eligibleRows]);
+
+  // Build AllocationDraft object from entries
+  const buildDraftDocument = (entriesToSave: AllocationDraftEntry[]): AllocationDraft | null => {
     if (!resolvedContext) return null;
     const now = new Date().toISOString();
-    const actor = user.displayName || user.username;
+    const actor = user.displayName || user.email || user.username;
     return {
       id: resolvedContext.contextKey,
       programme: resolvedContext.programme,
@@ -432,77 +554,147 @@ export const AdminFacultyAllocationView: React.FC<AdminFacultyAllocationViewProp
       semester: resolvedContext.semester,
       status: 'draft',
       entries: entriesToSave,
-      carriedFromContextKey: carriedMeta.contextKey,
-      carriedFromLabel: carriedMeta.label,
-      basePublishedVersion: lifecycle.latestPublishedVersion,
-      createdBy: savedDraftForContext?.createdBy || actor,
-      createdAt: savedDraftForContext?.createdAt || now,
+      carriedFromContextKey: carriedFromMeta?.contextKey ?? null,
+      carriedFromLabel: carriedFromMeta?.label ?? null,
+      basePublishedVersion: contextLifecycle.latestPublishedVersion,
+      createdBy: activeDraft?.createdBy || actor,
+      createdAt: activeDraft?.createdAt || now,
       updatedBy: actor,
       updatedAt: now,
     };
   };
 
-  const handleSaveDraft = async (customEntries?: AllocationDraftEntry[], rowLabel?: string) => {
+  // Persist single subject assignment from Dedicated Subject Allocation Modal directly to draft
+  const handleSaveSingleSubjectAssignment = async (
+    subjectId: string,
+    faculty: FacultyProfile | null
+  ) => {
     if (!resolvedContext) return;
-    const targetEntries = customEntries ?? workingEntries;
-    const draft = buildDraftObject(targetEntries);
-    if (!draft) return;
+    const nextEntries = workingEntries.map((entry) => {
+      if (entry.subjectId !== subjectId) return entry;
+      if (!faculty) {
+        return {
+          ...entry,
+          facultyProfileId: null,
+          facultyCode: '',
+          facultyUid: '',
+          facultyEmail: '',
+          facultyUsername: '',
+          facultyDisplayName: '',
+          source: 'manual' as const,
+          inactiveFacultyFlag: false,
+          inactiveFacultyLabel: null,
+        };
+      }
+      const canonicalCode = normalizeFacultyId(faculty.facultyCode);
+      return {
+        ...entry,
+        facultyProfileId: faculty.id,
+        facultyCode: canonicalCode,
+        facultyUid: buildDeterministicFacultyUid(canonicalCode || faculty.username, faculty.authUid),
+        facultyEmail: faculty.email,
+        facultyUsername: canonicalCode || faculty.username,
+        facultyDisplayName: faculty.fullName,
+        source: 'manual' as const,
+        inactiveFacultyFlag: false,
+        inactiveFacultyLabel: null,
+      };
+    });
 
+    const draftDoc = buildDraftDocument(nextEntries);
+    if (!draftDoc) return;
+
+    await onSaveAllocationDraft(draftDoc);
+    setWorkingEntries(nextEntries);
+
+    const targetSub = contextSubjects.find((s) => s.id === subjectId);
+    setStatusBanner({
+      tone: 'success',
+      title: faculty ? 'Draft Assignment Saved' : 'Assignment Cleared in Draft',
+      detail: faculty
+        ? `${targetSub?.code || 'Subject'} assigned to ${faculty.fullName} (${normalizeFacultyId(
+            faculty.facultyCode
+          )}) in draft. Use Review & Publish when ready to make it live for Faculty Portal.`
+        : `${targetSub?.code || 'Subject'} assignment cleared in draft.`,
+    });
+  };
+
+  // Direct replacement of an already-published allocation (preserves immutable history version)
+  const handleReplacePublishedDirectly = async (
+    allocationId: string,
+    newFaculty: FacultyProfile
+  ) => {
+    const targetAlloc = allocations.find((a) => a.id === allocationId);
+    if (!targetAlloc) {
+      throw new Error('Published allocation record could not be located.');
+    }
+    const result = await onReassignFacultyAllocation({
+      allocation: targetAlloc,
+      newFaculty,
+      reason: 'Reassigned from Subject-First Allocation modal',
+    });
+    setStatusBanner({
+      tone: 'success',
+      title: 'Published Faculty Reassigned',
+      detail: `${targetAlloc.subjectCode || 'Subject'} reassigned from ${
+        result.previousFacultyLabel
+      } to ${result.newFacultyLabel}. Faculty Portal access updated immediately.`,
+    });
+  };
+
+  // Explicit Save Draft button for the full context
+  const handleSaveFullDraft = async () => {
+    const draftDoc = buildDraftDocument(workingEntries);
+    if (!draftDoc) return;
     setSavingDraft(true);
-    setBanner(null);
+    setStatusBanner(null);
     try {
-      await onSaveAllocationDraft(draft);
-      setHasUnsavedEdits(false);
-      setBanner({
-        type: 'info',
-        message: rowLabel
-          ? `Saved draft update for ${rowLabel}. Draft changes remain hidden from Faculty Portal until published.`
-          : `Saved allocation draft for ${formatContextLabel(
-              resolvedContext
-            )}. Faculty Portal access is unaffected until you publish.`,
+      await onSaveAllocationDraft(draftDoc);
+      setStatusBanner({
+        tone: 'success',
+        title: 'Allocation Draft Saved',
+        detail: `Saved ${boardState.summary.assignedCount} of ${boardState.summary.totalEligible} subject assignment(s) for ${formatContextLabel(
+          resolvedContext!
+        )}. Drafts remain Admin-only until published.`,
       });
     } catch (err) {
-      setBanner({
-        type: 'error',
-        message: err instanceof Error ? err.message : 'Unable to save allocation draft.',
+      setStatusBanner({
+        tone: 'error',
+        title: 'Draft Save Failed',
+        detail: err instanceof Error ? err.message : 'Unable to save allocation draft.',
       });
     } finally {
       setSavingDraft(false);
     }
   };
 
+  // Discard saved draft and revert to published/imported baseline
   const handleDiscardDraft = async () => {
-    if (!resolvedContext || !savedDraftForContext) return;
-    setDiscardingDraft(true);
-    setBanner(null);
+    if (!resolvedContext || !activeDraft) return;
+    setSavingDraft(true);
+    setStatusBanner(null);
     try {
       await onDeleteAllocationDraft(resolvedContext.contextKey);
-      setHasUnsavedEdits(false);
-      setValidationIssues([]);
-      setCarriedMeta({ contextKey: null, label: null, summary: null });
-      setBanner({
-        type: 'info',
-        message:
-          lifecycle.latestPublishedVersion > 0
-            ? `Discarded unpublished draft. Restored active published allocation (Version v${lifecycle.latestPublishedVersion}).`
-            : 'Discarded draft allocation for this academic context.',
+      setStatusBanner({
+        tone: 'success',
+        title: 'Draft Discarded',
+        detail: `Reverted ${formatContextLabel(resolvedContext)} to the last saved allocation baseline.`,
       });
     } catch (err) {
-      setBanner({
-        type: 'error',
-        message: err instanceof Error ? err.message : 'Unable to discard draft.',
+      setStatusBanner({
+        tone: 'error',
+        title: 'Discard Draft Failed',
+        detail: err instanceof Error ? err.message : 'Unable to discard allocation draft.',
       });
     } finally {
-      setDiscardingDraft(false);
+      setSavingDraft(false);
     }
   };
 
+  // Carry forward previous allocation into editable working draft
   const handleCarryForward = () => {
-    if (!resolvedContext || contextSubjects.length === 0) return;
-    setBanner(null);
-    setValidationIssues([]);
-
-    const result = computeCarryForwardSuggestions(
+    if (!resolvedContext) return;
+    const suggestion = computeCarryForwardSuggestions(
       resolvedContext,
       contextSubjects,
       facultyProfiles,
@@ -510,381 +702,408 @@ export const AdminFacultyAllocationView: React.FC<AdminFacultyAllocationViewProp
       allocationHistory,
       subjects
     );
-
-    if (!result.found) {
-      setBanner({
-        type: 'warning',
-        message: `No prior published allocation was found for ${resolvedContext.programme} (${resolvedContext.regulation}) with matching curriculum subjects.`,
+    if (!suggestion.found) {
+      setStatusBanner({
+        tone: 'warning',
+        title: 'No Previous Allocation Found to Carry Forward',
+        detail: `No prior published allocations were found for ${resolvedContext.programme} (${resolvedContext.regulation}).`,
       });
       return;
     }
-
-    setWorkingEntries(result.entries);
-    setHasUnsavedEdits(true);
-    setCarriedMeta({
-      contextKey: result.sourceContextKey,
-      label: result.sourceLabel,
-      summary: result,
+    setWorkingEntries(suggestion.entries);
+    setCarriedFromMeta(
+      suggestion.sourceContextKey
+        ? {
+            contextKey: suggestion.sourceContextKey,
+            label: suggestion.sourceLabel || suggestion.sourceContextKey,
+          }
+        : null
+    );
+    setStatusBanner({
+      tone: 'success',
+      title: `Carried Forward ${suggestion.matchedActiveCount} Subject(s) into Draft`,
+      detail: `Populated from ${suggestion.sourceLabel}. ${
+        suggestion.inactiveFlaggedCount > 0
+          ? `${suggestion.inactiveFlaggedCount} inactive faculty flagged for replacement. `
+          : ''
+      }${
+        suggestion.unmatchedNewCount > 0
+          ? `${suggestion.unmatchedNewCount} new subject(s) require assignment. `
+          : ''
+      }Click Save Draft or Review & Publish when ready.`,
     });
   };
 
-  // Detect subjects whose assigned faculty changed compared to the currently published version
-  const pendingReassignments = useMemo(() => {
-    if (publishedForContext.length === 0) return [];
-    const pubBySub = new Map(publishedForContext.map((a) => [a.subjectId, a]));
-    const changes: {
-      subjectCode: string;
-      subjectName: string;
-      previousFaculty: string;
-      newFaculty: string;
-    }[] = [];
-    for (const entry of workingEntries) {
-      const prev = pubBySub.get(entry.subjectId);
-      if (!prev || !entry.facultyProfileId) continue;
-      const sameFaculty =
-        (prev.facultyProfileId && prev.facultyProfileId === entry.facultyProfileId) ||
-        (prev.facultyEmail &&
-          entry.facultyEmail &&
-          prev.facultyEmail.toLowerCase() === entry.facultyEmail.toLowerCase());
-      if (!sameFaculty) {
-        changes.push({
-          subjectCode: entry.subjectCode,
-          subjectName: entry.subjectName,
-          previousFaculty: formatFacultyDisplayWithId(
-            prev.facultyDisplayName,
-            prev.facultyCode,
-            prev.facultyUsername
-          ),
-          newFaculty: formatFacultyDisplayWithId(
-            entry.facultyDisplayName,
-            entry.facultyCode,
-            entry.facultyUsername
-          ),
-        });
-      }
-    }
-    return changes;
-  }, [publishedForContext, workingEntries]);
-
-  const facultyIdIntegrity = useMemo(
-    () => detectFacultyIdIssues(facultyProfiles),
-    [facultyProfiles]
-  );
-
-  const handleRequestPublish = () => {
+  // Confirm publish from Consolidated Review Modal
+  const handleConfirmPublish = async (notes: string) => {
     if (!resolvedContext) return;
-    setBanner(null);
-    const result = validateAllocationForPublish(
-      resolvedContext,
+    const result = await onPublishAllocationContext({
+      context: resolvedContext,
       contextSubjects,
-      workingEntries,
-      facultyProfiles,
-      allocations
-    );
-    if (!result.valid) {
-      setValidationIssues(result.issues);
-      setBanner({
-        type: 'error',
-        message: `Allocation cannot be published yet: ${result.issues.length} validation issue${
-          result.issues.length === 1 ? '' : 's'
-        } require resolution.`,
-      });
-      return;
-    }
-    setValidationIssues([]);
-    setPublishNote('');
-    setPublishModalOpen(true);
+      entries: workingEntries,
+      notes: notes || undefined,
+    });
+    setStatusBanner({
+      tone: 'success',
+      title: `Published ${result.publishedAllocations.length} Subject Allocation(s) (v${result.historyRecord.publishedVersion})`,
+      detail: `${formatContextLabel(
+        resolvedContext
+      )} confirmed on Firestore server readback and live for Faculty Portal.`,
+    });
   };
 
-  const handleConfirmPublish = async () => {
-    if (!resolvedContext) return;
-    setPublishing(true);
-    setBanner(null);
+  // Unpublish currently published context (reversible, preserves history)
+  const handleConfirmUnpublishContext = async () => {
+    if (!resolvedContext || publishedForContext.length === 0) return;
+    setUnpublishing(true);
+    setStatusBanner(null);
     try {
-      const { historyRecord } = await onPublishAllocationContext({
-        context: resolvedContext,
-        contextSubjects,
-        entries: workingEntries,
-        notes: publishNote,
+      const res = await onUnpublishAllocations({
+        targetAllocations: publishedForContext,
+        notes: `Unpublished ${formatContextLabel(resolvedContext)} from Subject-First view`,
       });
-      setPublishModalOpen(false);
-      setHasUnsavedEdits(false);
-      setValidationIssues([]);
-      setCarriedMeta({ contextKey: null, label: null, summary: null });
-      setBanner({
-        type: 'success',
-        message: `Published Faculty Allocation Version v${historyRecord.publishedVersion} for ${formatContextLabel(
+      setShowUnpublishConfirm(false);
+      setStatusBanner({
+        tone: 'success',
+        title: `Unpublished ${res.unpublishedCount} Allocation(s)`,
+        detail: `${formatContextLabel(
           resolvedContext
-        )} at ${formatTimestamp(historyRecord.publishedAt)}. Assigned faculty now have immediate access in Faculty Portal.`,
+        )} moved back to draft/unpublished status. Faculty Portal access was revoked and Allocation History was preserved.`,
       });
     } catch (err) {
-      setPublishModalOpen(false);
-      setBanner({
-        type: 'error',
-        message: err instanceof Error ? err.message : 'Unable to publish faculty allocation.',
+      setStatusBanner({
+        tone: 'error',
+        title: 'Unpublish Failed',
+        detail: err instanceof Error ? err.message : 'Unable to unpublish allocations.',
       });
     } finally {
-      setPublishing(false);
+      setUnpublishing(false);
     }
   };
 
-  // Summary metrics for current working table
-  const allocationProgress = useMemo(() => {
-    const total = workingEntries.length;
-    const allocated = workingEntries.filter(
-      (e) => Boolean(e.facultyProfileId) && !e.inactiveFacultyFlag
-    ).length;
-    const unallocated = total - allocated;
-    return { total, allocated, unallocated };
-  }, [workingEntries]);
+  // Apply custom batch name
+  const handleApplyCustomBatch = () => {
+    const trimmed = customBatchInput.trim();
+    if (!trimmed) return;
+    setSelection((prev) => ({ ...prev, batch: trimmed }));
+    setCustomBatchInput('');
+    setAddingCustomBatch(false);
+  };
 
-  // History view filtering
-  const historyFilterOptions = useMemo(() => {
-    const progs = Array.from(new Set(allocationHistory.map((h) => h.programme))).sort();
-    const ays = Array.from(new Set(allocationHistory.map((h) => h.academicYear))).sort((a, b) =>
-      b.localeCompare(a)
-    );
-    const sems = Array.from(new Set(allocationHistory.map((h) => h.semester))).sort(
-      (a, b) => a - b
-    );
-    return { progs, ays, sems };
-  }, [allocationHistory]);
+  // --- Faculty-wise View Data (Read-Only Projection from existing records) ---
+  const facultyWiseFilterOptions = useMemo(() => {
+    const progs = new Set<string>();
+    const regs = new Set<string>();
+    const ays = new Set<string>();
+    const sems = new Set<number>();
+    const depts = new Set<string>();
+    const subMap = new Map(subjects.map((s) => [s.id, s]));
 
-  const filteredHistory = useMemo(() => {
-    return [...allocationHistory]
-      .filter((h) => {
-        if (historyFilterProg && h.programme !== historyFilterProg) return false;
-        if (historyFilterAY && h.academicYear !== historyFilterAY) return false;
-        if (historyFilterSem && String(h.semester) !== historyFilterSem) return false;
-        return true;
-      })
-      .sort(
+    for (const a of allocations) {
+      if (a.allocationStatus === 'revoked' || a.allocationStatus === 'not_allocated') continue;
+      const sub = subMap.get(a.subjectId);
+      const p = (a.programme || sub?.programme || '').trim();
+      const r = (a.regulation || sub?.regulation || '').trim();
+      const ay = (a.academicYear || sub?.academicYear || '').trim();
+      const sem = a.semester ?? sub?.semester;
+      if (p) progs.add(p);
+      if (r) regs.add(r);
+      if (ay) ays.add(ay);
+      if (sem) sems.add(sem);
+    }
+    for (const d of allocationDrafts) {
+      if (d.programme) progs.add(d.programme);
+      if (d.regulation) regs.add(d.regulation);
+      if (d.academicYear) ays.add(d.academicYear);
+      if (d.semester) sems.add(d.semester);
+    }
+    for (const f of facultyProfiles) {
+      if (f.department?.trim()) depts.add(f.department.trim());
+    }
+
+    return {
+      programmes: Array.from(progs).sort(),
+      regulations: Array.from(regs).sort((a, b) => b.localeCompare(a)),
+      academicYears: resolveAcademicYearValueList({
+        registry: academicYears,
+        extraValues: Array.from(ays),
+        includeInactive: true,
+      }),
+      semesters: Array.from(sems).sort((a, b) => a - b),
+      departments: Array.from(depts).sort(),
+    };
+  }, [academicYears, allocations, allocationDrafts, subjects, facultyProfiles]);
+
+  const facultyWiseRows = useMemo(
+    () =>
+      buildFacultyWiseAllocationSummaries({
+        facultyProfiles,
+        allocations,
+        allocationDrafts,
+        subjects,
+        subjectActivations,
+        filters: {
+          programme: facProgrammeFilter,
+          regulation: facRegulationFilter,
+          academicYear: facAcademicYearFilter,
+          semester: facSemesterFilter,
+          department: facDepartmentFilter,
+          searchQuery: facSearchQuery,
+        },
+      }),
+    [
+      facultyProfiles,
+      allocations,
+      allocationDrafts,
+      subjects,
+      subjectActivations,
+      facProgrammeFilter,
+      facRegulationFilter,
+      facAcademicYearFilter,
+      facSemesterFilter,
+      facDepartmentFilter,
+      facSearchQuery,
+    ]
+  );
+
+  // Sorted immutable allocation history
+  const sortedHistory = useMemo(
+    () =>
+      [...allocationHistory].sort(
         (a, b) =>
           b.publishedAt.localeCompare(a.publishedAt) ||
           b.publishedVersion - a.publishedVersion
-      );
-  }, [allocationHistory, historyFilterProg, historyFilterAY, historyFilterSem]);
-
-  const validationBySubjectId = useMemo(() => {
-    const map = new Map<string, string[]>();
-    for (const issue of validationIssues) {
-      const list = map.get(issue.subjectId) ?? [];
-      list.push(issue.reason);
-      map.set(issue.subjectId, list);
-    }
-    return map;
-  }, [validationIssues]);
+      ),
+    [allocationHistory]
+  );
 
   return (
-    <div className="space-y-5">
-      {/* Top Bar & Mode Tabs */}
-      <div className="glass-panel rounded-2xl p-4 sm:p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
-        <div className="flex items-center gap-2.5">
-          <div className="w-9 h-9 rounded-xl icon-glass-blue flex items-center justify-center shrink-0">
-            <ShieldCheck className="w-4.5 h-4.5 text-[#3975E8]" />
-          </div>
-          <div>
-            <h2 className="text-[17px] font-semibold text-[#172554] leading-tight">
-              Faculty Subject Allocation
-            </h2>
-            <p className="text-[12.5px] text-[#64748B] mt-0.5">
-              Assign one primary faculty member per published Theory subject, carry forward prior terms, and publish authoritative access.
+    <div className="space-y-5 pb-10">
+      {/* Header & Navigation Tabs */}
+      <div className="glass-panel rounded-3xl p-6 space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 text-xs font-semibold text-sky-700 uppercase tracking-wider">
+              <UserCheck className="w-4 h-4" />
+              <span>Subject-First Faculty Allocation</span>
+            </div>
+            <h1 className="mt-1 font-display text-2xl sm:text-3xl font-bold text-[#172554] tracking-tight">
+              Faculty Subject Allotment
+            </h1>
+            <p className="mt-1 text-sm text-slate-600 max-w-2xl">
+              Select an academic context to view Active Theory subjects from Academic Curriculum,
+              assign primary faculty from Faculty Master, review all assignments together, and
+              publish to the Faculty Portal.
             </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onOpenCurriculum}
+              className="glass-btn px-3.5 py-2 rounded-2xl text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <BookOpen className="w-3.5 h-3.5 text-sky-600" />
+              <span>Academic Curriculum</span>
+            </button>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex items-center bg-white/60 p-1 rounded-xl border border-white/85">
-            <button
-              type="button"
-              onClick={() => setActiveTab('allotments')}
-              className={`px-3.5 py-1.5 rounded-lg text-[12.5px] font-semibold transition flex items-center gap-1.5 cursor-pointer ${
-                activeTab === 'allotments'
-                  ? 'bg-gradient-to-r from-[#3975E8] to-[#7657E8] text-white shadow-sm'
-                  : 'text-[#64748B] hover:text-[#172554]'
-              }`}
-            >
-              <Database className="w-3.5 h-3.5" />
-              <span>Subject Allotments ({visibleTheoryAllotmentsCount})</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('manage')}
-              className={`px-3.5 py-1.5 rounded-lg text-[12.5px] font-semibold transition flex items-center gap-1.5 cursor-pointer ${
-                activeTab === 'manage'
-                  ? 'bg-gradient-to-r from-[#3975E8] to-[#7657E8] text-white shadow-sm'
-                  : 'text-[#64748B] hover:text-[#172554]'
-              }`}
-            >
-              <FileCheck2 className="w-3.5 h-3.5" />
-              <span>Manage by Context</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('history')}
-              className={`px-3.5 py-1.5 rounded-lg text-[12.5px] font-semibold transition flex items-center gap-1.5 cursor-pointer ${
-                activeTab === 'history'
-                  ? 'bg-gradient-to-r from-[#3975E8] to-[#7657E8] text-white shadow-sm'
-                  : 'text-[#64748B] hover:text-[#172554]'
-              }`}
-            >
-              <History className="w-3.5 h-3.5" />
-              <span>History ({allocationHistory.length})</span>
-            </button>
-          </div>
-
-          <button
-            type="button"
-            onClick={onOpenFacultyMaster}
-            className="glass-btn px-3.5 py-2 rounded-xl text-[12.5px] font-medium inline-flex items-center gap-1.5"
-          >
-            <Users className="w-3.5 h-3.5 text-[#3975E8]" />
-            <span>Faculty Master</span>
-          </button>
+        {/* Clean Primary Segmented View Switcher (3 routine sections; Subject-wise Allocation default) */}
+        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-white/60">
+          {(
+            [
+              { id: 'subjects', label: 'Subject-wise Allocation', icon: BookOpen },
+              {
+                id: 'faculty',
+                label: `Faculty-wise View (${facultyWiseRows.length})`,
+                icon: UserCheck,
+              },
+              {
+                id: 'faculty-master',
+                label: `Faculty Master (${facultyProfiles.length})`,
+                icon: Users,
+              },
+            ] as const
+          ).map((tab) => {
+            const Icon = tab.icon;
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => handleSelectPrimaryTab(tab.id)}
+                className={`px-4 py-2 rounded-2xl text-xs font-semibold inline-flex items-center gap-1.5 transition-all cursor-pointer tabular-nums ${
+                  isActive
+                    ? 'bg-[#172554] text-white shadow-sm'
+                    : 'text-slate-600 hover:bg-white/70 hover:text-[#172554]'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
         </div>
       </div>
 
-      {/* Feedback Notification Banner */}
-      {banner && (
-        <div
-          className={`rounded-2xl px-4 py-3 flex items-center justify-between gap-3 border text-[13px] ${
-            banner.type === 'success'
-              ? 'bg-emerald-50/90 border-emerald-200 text-emerald-900'
-              : banner.type === 'error'
-              ? 'bg-rose-50/90 border-rose-200 text-rose-900'
-              : banner.type === 'warning'
-              ? 'bg-amber-50/90 border-amber-200 text-amber-900'
-              : 'bg-blue-50/90 border-blue-200 text-[#172554]'
-          }`}
-        >
-          <div className="flex items-start gap-2 min-w-0">
-            {banner.type === 'error' ? (
-              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
-            ) : banner.type === 'warning' ? (
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
-            ) : (
-              <CheckCircle2
-                className={`w-4 h-4 shrink-0 mt-0.5 ${
-                  banner.type === 'success' ? 'text-emerald-600' : 'text-[#3975E8]'
-                }`}
-              />
-            )}
-            <span className="font-medium leading-snug">{banner.message}</span>
+      {/* Faculty Master ID Integrity Warning (only if real issues exist) */}
+      {facultyIdAudit.hasIssues && (
+        <div className="rounded-2xl px-5 py-3.5 bg-amber-50/90 border border-amber-200/80 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 text-xs text-amber-950">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold">Faculty ID Integrity Notice</p>
+              <p className="mt-0.5">
+                {facultyIdAudit.missing.length > 0
+                  ? `${facultyIdAudit.missing.length} faculty profile(s) missing a Faculty ID. `
+                  : ''}
+                {facultyIdAudit.duplicates.length > 0
+                  ? `${facultyIdAudit.duplicates.length} duplicate Faculty ID(s) detected. `
+                  : ''}
+                Resolve Faculty Master IDs before publishing affected subjects.
+              </p>
+            </div>
           </div>
           <button
             type="button"
-            onClick={() => setBanner(null)}
-            className="p-1 rounded-lg hover:bg-white/60 transition shrink-0"
-            aria-label="Dismiss message"
+            onClick={() => handleSelectPrimaryTab('faculty-master')}
+            className="glass-btn px-3.5 py-1.5 rounded-xl text-xs font-semibold text-amber-950 shrink-0 cursor-pointer"
           >
-            <X className="w-3.5 h-3.5" />
+            Open Faculty Master
           </button>
         </div>
       )}
 
-      {activeTab === 'allotments' ? (
-        <ImportedAllotmentsPanel
-          user={user}
-          batches={batches}
-          subjects={subjects}
-          facultyProfiles={facultyProfiles}
-          allocations={allocations}
-          allocationDrafts={allocationDrafts}
-          subjectMappings={subjectMappings}
-          onSaveAllocation={onSaveAllocation}
-          onSaveSubjectMapping={onSaveSubjectMapping}
-          onCleanupAllocations={onCleanupAllocations}
-          onPersistImportedAllocations={onPersistImportedAllocations}
-          onReloadAllocations={onReloadAllocations}
-          onPublishImportedAllocations={onPublishImportedAllocations}
-          onReassignFacultyAllocation={onReassignFacultyAllocation}
-          onUnpublishAllocations={onUnpublishAllocations}
-          onOpenFacultyMaster={onOpenFacultyMaster}
-          onOpenCurriculum={onOpenCurriculum}
-        />
-      ) : activeTab === 'manage' ? (
-        <>
-          {/* Compact Dependent Academic Context Filter Panel */}
-          <div className="glass-panel rounded-2xl p-4 sm:p-5 space-y-3.5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Filter className="w-4 h-4 text-[#3975E8]" />
-                <h3 className="text-[13.5px] font-semibold text-[#172554]">
-                  Academic Context
-                </h3>
-                <span className="text-[12px] text-[#64748B]">
-                  Select all five filters to load subjects for allocation
-                </span>
-              </div>
-              {(selection.programme ||
-                selection.regulation ||
-                selection.academicYear ||
-                selection.batch ||
-                selection.semester) && (
-                <button
-                  type="button"
-                  onClick={handleResetContext}
-                  className="text-[12px] font-medium text-[#64748B] hover:text-[#172554] inline-flex items-center gap-1"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Reset</span>
-                </button>
-              )}
+      {/* Dismissible Status Feedback Banner */}
+      {statusBanner && (
+        <div
+          className={`rounded-2xl px-5 py-3.5 border flex items-start justify-between gap-3 text-sm ${
+            statusBanner.tone === 'success'
+              ? 'bg-emerald-50/90 border-emerald-200/80 text-emerald-950'
+              : statusBanner.tone === 'warning'
+              ? 'bg-amber-50/90 border-amber-200/80 text-amber-950'
+              : 'bg-rose-50/90 border-rose-200/80 text-rose-950'
+          }`}
+        >
+          <div className="flex items-start gap-2.5">
+            {statusBanner.tone === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            ) : (
+              <AlertTriangle
+                className={`w-4 h-4 shrink-0 mt-0.5 ${
+                  statusBanner.tone === 'warning' ? 'text-amber-600' : 'text-rose-600'
+                }`}
+              />
+            )}
+            <div>
+              <p className="font-semibold text-xs sm:text-sm">{statusBanner.title}</p>
+              <p className="text-xs opacity-90 mt-0.5 break-words">{statusBanner.detail}</p>
             </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setStatusBanner(null)}
+            className="p-1 rounded-lg hover:bg-black/5 text-current cursor-pointer"
+            aria-label="Dismiss notification"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-              {/* 1. Programme */}
-              <div>
-                <label className="block text-[11.5px] font-semibold text-[#475569] mb-1">
+      {/* ===================================================================== */}
+      {/* TAB 1 (PRIMARY): SUBJECT-WISE ALLOCATION                              */}
+      {/* ===================================================================== */}
+      {activeTab === 'subjects' && (
+        <div className="space-y-5">
+          {/* Context Filter Bar (Programme -> Regulation -> Academic Year -> Semester) */}
+          <div className="glass-panel rounded-3xl p-5 space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="space-y-1">
+                <label
+                  htmlFor="alloc-programme"
+                  className="text-[11px] font-semibold uppercase tracking-wider text-slate-500"
+                >
                   Programme
                 </label>
                 <select
+                  id="alloc-programme"
                   value={selection.programme}
-                  onChange={(e) => handleSelectProgramme(e.target.value)}
-                  className="glass-input w-full px-3 py-2 rounded-xl text-[13px]"
+                  onChange={(e) =>
+                    setSelection({
+                      programme: e.target.value,
+                      regulation: '',
+                      academicYear: '',
+                      semester: '',
+                      batch: '',
+                    })
+                  }
+                  className="glass-input w-full rounded-xl px-3 py-2 text-xs font-semibold text-[#172554]"
                 >
                   <option value="">Select Programme</option>
-                  {filterOptions.programmes.map((prog) => (
-                    <option key={prog} value={prog}>
-                      {prog}
+                  {contextOptions.programmes.map((p) => (
+                    <option key={p} value={p}>
+                      {p}
                     </option>
                   ))}
                 </select>
               </div>
 
-              {/* 2. Regulation */}
-              <div>
-                <label className="block text-[11.5px] font-semibold text-[#475569] mb-1">
+              <div className="space-y-1">
+                <label
+                  htmlFor="alloc-regulation"
+                  className="text-[11px] font-semibold uppercase tracking-wider text-slate-500"
+                >
                   Regulation
                 </label>
                 <select
+                  id="alloc-regulation"
                   value={selection.regulation}
-                  onChange={(e) => handleSelectRegulation(e.target.value)}
                   disabled={!selection.programme}
-                  className="glass-input w-full px-3 py-2 rounded-xl text-[13px] disabled:opacity-55"
+                  onChange={(e) =>
+                    setSelection((prev) => ({
+                      ...prev,
+                      regulation: e.target.value,
+                      academicYear: '',
+                      semester: '',
+                      batch: '',
+                    }))
+                  }
+                  className="glass-input w-full rounded-xl px-3 py-2 text-xs font-semibold text-[#172554] disabled:opacity-50"
                 >
                   <option value="">Select Regulation</option>
-                  {filterOptions.regulations.map((reg) => (
-                    <option key={reg} value={reg}>
-                      {reg}
+                  {contextOptions.regulations.map((r) => (
+                    <option key={r} value={r}>
+                      {r}
                     </option>
                   ))}
                 </select>
               </div>
 
-              {/* 3. Academic Year */}
-              <div>
-                <label className="block text-[11.5px] font-semibold text-[#475569] mb-1">
+              <div className="space-y-1">
+                <label
+                  htmlFor="alloc-ay"
+                  className="text-[11px] font-semibold uppercase tracking-wider text-slate-500"
+                >
                   Academic Year
                 </label>
                 <select
+                  id="alloc-ay"
                   value={selection.academicYear}
-                  onChange={(e) => handleSelectAcademicYear(e.target.value)}
                   disabled={!selection.regulation}
-                  className="glass-input w-full px-3 py-2 rounded-xl text-[13px] disabled:opacity-55"
+                  onChange={(e) =>
+                    setSelection((prev) => ({
+                      ...prev,
+                      academicYear: e.target.value,
+                      semester: '',
+                      batch: '',
+                    }))
+                  }
+                  className="glass-input w-full rounded-xl px-3 py-2 text-xs font-semibold text-[#172554] font-mono-num disabled:opacity-50"
                 >
                   <option value="">Select Academic Year</option>
-                  {filterOptions.academicYears.map((ay) => (
+                  {contextOptions.academicYears.map((ay) => (
                     <option key={ay} value={ay}>
                       {ay}
                     </option>
@@ -892,102 +1111,537 @@ export const AdminFacultyAllocationView: React.FC<AdminFacultyAllocationViewProp
                 </select>
               </div>
 
-              {/* 4. Batch (Dynamic existing batches + inline New Batch option for fresh cohorts) */}
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label className="text-[11.5px] font-semibold text-[#475569]">Batch</label>
-                  {selection.academicYear && !addingNewBatch && (
-                    <button
-                      type="button"
-                      onClick={() => setAddingNewBatch(true)}
-                      className="text-[11px] font-semibold text-[#3975E8] hover:underline inline-flex items-center gap-0.5"
-                    >
-                      <Plus className="w-3 h-3" />
-                      <span>New Batch</span>
-                    </button>
-                  )}
-                </div>
-                {addingNewBatch ? (
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="text"
-                      value={newBatchInput}
-                      onChange={(e) => setNewBatchInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          handleApplyNewBatch();
-                        }
-                      }}
-                      placeholder="e.g., 2026-2030"
-                      className="glass-input w-full px-2.5 py-2 rounded-xl text-[12.5px]"
-                      autoFocus
-                    />
-                    <button
-                      type="button"
-                      onClick={handleApplyNewBatch}
-                      disabled={!newBatchInput.trim()}
-                      className="glass-btn-primary px-2.5 py-2 rounded-xl text-[12px] font-semibold shrink-0"
-                    >
-                      Set
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAddingNewBatch(false);
-                        setNewBatchInput('');
-                      }}
-                      className="glass-btn p-2 rounded-xl shrink-0"
-                      aria-label="Cancel new batch"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ) : (
-                  <select
-                    value={selection.batch}
-                    onChange={(e) => {
-                      if (e.target.value === '__ADD_NEW__') {
-                        setAddingNewBatch(true);
-                      } else {
-                        handleSelectBatch(e.target.value);
-                      }
-                    }}
-                    disabled={!selection.academicYear}
-                    className="glass-input w-full px-3 py-2 rounded-xl text-[13px] disabled:opacity-55"
-                  >
-                    <option value="">
-                      {selection.academicYear && filterOptions.batches.length === 0
-                        ? 'Define a Batch…'
-                        : 'Select Batch'}
+              <div className="space-y-1">
+                <label
+                  htmlFor="alloc-semester"
+                  className="text-[11px] font-semibold uppercase tracking-wider text-slate-500"
+                >
+                  Semester
+                </label>
+                <select
+                  id="alloc-semester"
+                  value={selection.semester}
+                  disabled={!selection.academicYear}
+                  onChange={(e) =>
+                    setSelection((prev) => ({
+                      ...prev,
+                      semester: e.target.value,
+                    }))
+                  }
+                  className="glass-input w-full rounded-xl px-3 py-2 text-xs font-semibold text-[#172554] tabular-nums disabled:opacity-50"
+                >
+                  <option value="">Select Semester</option>
+                  {contextOptions.semesters.map((sem) => (
+                    <option key={sem} value={String(sem)}>
+                      Semester {toRomanNumeral(sem)} ({sem})
                     </option>
-                    {filterOptions.batches.map((b) => (
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {/* Search + Optional Batch Control */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+              <div className="relative flex-1 max-w-md">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="search"
+                  value={subjectSearch}
+                  onChange={(e) => setSubjectSearch(e.target.value)}
+                  placeholder="Search subjects by code or name…"
+                  className="glass-input w-full rounded-xl pl-8 pr-3 py-2 text-xs"
+                />
+              </div>
+
+              {selection.academicYear && (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="text-slate-500 font-medium">Batch:</span>
+                  <select
+                    value={contextOptions.effectiveBatch}
+                    onChange={(e) =>
+                      setSelection((prev) => ({ ...prev, batch: e.target.value }))
+                    }
+                    aria-label="Select Batch"
+                    className="glass-input rounded-xl px-2.5 py-1.5 text-xs font-semibold text-slate-700"
+                  >
+                    {contextOptions.batches.map((b) => (
                       <option key={b} value={b}>
                         {b}
                       </option>
                     ))}
-                    {selection.academicYear && (
-                      <option value="__ADD_NEW__">+ Add New Batch…</option>
-                    )}
                   </select>
+                  {!addingCustomBatch ? (
+                    <button
+                      type="button"
+                      onClick={() => setAddingCustomBatch(true)}
+                      className="text-xs font-semibold text-sky-700 hover:text-sky-900 inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Batch</span>
+                    </button>
+                  ) : (
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="text"
+                        value={customBatchInput}
+                        onChange={(e) => setCustomBatchInput(e.target.value)}
+                        placeholder="e.g. Batch A"
+                        className="glass-input rounded-xl px-2.5 py-1 text-xs w-28"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleApplyCustomBatch}
+                        className="glass-btn-primary px-2.5 py-1 rounded-xl text-xs font-semibold cursor-pointer"
+                      >
+                        Use
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAddingCustomBatch(false);
+                          setCustomBatchInput('');
+                        }}
+                        className="p-1 text-slate-500 hover:text-slate-800 cursor-pointer"
+                        aria-label="Cancel custom batch"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Main Subject-First Table Panel */}
+          <div className="glass-panel rounded-3xl overflow-hidden">
+            {!resolvedContext ? (
+              <div className="p-14 text-center space-y-2">
+                <BookOpen className="w-9 h-9 text-slate-300 mx-auto" />
+                <h2 className="text-sm font-bold text-slate-800">
+                  Select Programme, Regulation, Academic Year, and Semester
+                </h2>
+                <p className="text-xs text-slate-500 max-w-md mx-auto">
+                  Choose an academic context above to load eligible Active Theory subjects from
+                  Academic Curriculum and manage faculty assignments.
+                </p>
+              </div>
+            ) : (
+              <>
+                {/* Context Action Bar & Summary Strip */}
+                <div className="px-6 py-4 border-b border-white/60 bg-white/45 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
+                  <div className="space-y-1">
+                    <h2 className="text-sm sm:text-base font-bold text-[#172554]">
+                      {resolvedContext.programme} · {resolvedContext.regulation} · AY{' '}
+                      {resolvedContext.academicYear} · Semester {toRomanNumeral(resolvedContext.semester)} (
+                      {resolvedContext.semester})
+                    </h2>
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 tabular-nums">
+                      <span>
+                        Eligible Theory:{' '}
+                        <strong className="text-[#172554]">
+                          {boardState.summary.totalEligible}
+                        </strong>
+                      </span>
+                      <span>
+                        Published:{' '}
+                        <strong className="text-emerald-700">
+                          {boardState.summary.publishedCount}
+                        </strong>
+                      </span>
+                      {boardState.summary.allocatedCount > 0 && (
+                        <span>
+                          Allocated:{' '}
+                          <strong className="text-sky-700">
+                            {boardState.summary.allocatedCount}
+                          </strong>
+                        </span>
+                      )}
+                      {boardState.summary.draftCount > 0 && (
+                        <span>
+                          Draft:{' '}
+                          <strong className="text-amber-700">
+                            {boardState.summary.draftCount}
+                          </strong>
+                        </span>
+                      )}
+                      <span>
+                        Unallocated:{' '}
+                        <strong
+                          className={
+                            boardState.summary.unallocatedCount > 0
+                              ? 'text-rose-700'
+                              : 'text-slate-700'
+                          }
+                        >
+                          {boardState.summary.unallocatedCount}
+                        </strong>
+                      </span>
+                      {contextLifecycle.lastPublishedAt && (
+                        <span className="text-slate-500">
+                          Last published {formatTimestamp(contextLifecycle.lastPublishedAt)} (v
+                          {contextLifecycle.latestPublishedVersion})
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleCarryForward}
+                      disabled={savingDraft || boardState.summary.totalEligible === 0}
+                      className="glass-btn px-3 py-2 rounded-xl text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      title="Populate draft from the most recent prior published allocation for this programme & regulation"
+                    >
+                      <Copy className="w-3.5 h-3.5 text-sky-600" />
+                      <span>Carry Forward</span>
+                    </button>
+
+                    {activeDraft && (
+                      <button
+                        type="button"
+                        onClick={() => void handleDiscardDraft()}
+                        disabled={savingDraft}
+                        className="glass-btn px-3 py-2 rounded-xl text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        title="Discard saved draft and revert to published allocations"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Discard Draft</span>
+                      </button>
+                    )}
+
+                    {publishedForContext.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowUnpublishConfirm(true)}
+                        disabled={savingDraft || unpublishing}
+                        className="glass-btn px-3 py-2 rounded-xl text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <EyeOff className="w-3.5 h-3.5" />
+                        <span>Unpublish</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveFullDraft()}
+                      disabled={savingDraft || boardState.summary.totalEligible === 0}
+                      className="glass-btn px-3.5 py-2 rounded-xl text-xs font-semibold text-[#172554] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      {savingDraft ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Save className="w-3.5 h-3.5 text-sky-600" />
+                      )}
+                      <span>
+                        {savingDraft
+                          ? 'Saving…'
+                          : hasUnsavedChanges
+                          ? 'Save Draft *'
+                          : 'Save Draft'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowReviewPublishModal(true)}
+                      disabled={boardState.summary.totalEligible === 0}
+                      className="glass-btn-primary px-4 py-2 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>Review &amp; Publish</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Subject-wise Allocation Table */}
+                {boardState.eligibleRows.length === 0 ? (
+                  <div className="p-14 text-center space-y-2">
+                    <BookOpen className="w-9 h-9 text-slate-300 mx-auto" />
+                    <h3 className="text-sm font-bold text-slate-800">
+                      No Active Theory Subjects for This Context
+                    </h3>
+                    <p className="text-xs text-slate-500 max-w-md mx-auto">
+                      Practical, Internship, Project, and Inactive subjects are excluded from new
+                      faculty allocations. Activate eligible Theory subjects in Subject Management
+                      or verify Academic Curriculum for this semester.
+                    </p>
+                  </div>
+                ) : visibleSubjectRows.length === 0 ? (
+                  <div className="p-12 text-center text-xs text-slate-500">
+                    No subjects match &ldquo;{subjectSearch}&rdquo; in Semester{' '}
+                    {resolvedContext.semester}.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200/70 bg-white/55 text-slate-500 uppercase tracking-wider">
+                          <th className="py-3 px-4 font-semibold">Subject Code</th>
+                          <th className="py-3 px-4 font-semibold">Subject Name</th>
+                          <th className="py-3 px-3 font-semibold text-center">Year</th>
+                          <th className="py-3 px-3 font-semibold text-center">Semester</th>
+                          <th className="py-3 px-3 font-semibold text-center">Credits</th>
+                          <th className="py-3 px-4 font-semibold">Assigned Faculty</th>
+                          <th className="py-3 px-4 font-semibold">Allocation Status</th>
+                          <th className="py-3 px-4 font-semibold text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200/50">
+                        {visibleSubjectRows.map((row) => {
+                          const statusMeta = ROW_STATUS_META[row.status];
+                          return (
+                            <tr
+                              key={row.subject.id}
+                              onClick={() => setAssigningSubjectId(row.subject.id)}
+                              className="hover:bg-white/75 transition-colors cursor-pointer"
+                            >
+                              <td className="py-3.5 px-4 font-mono font-bold text-[#1e3a8a] whitespace-nowrap">
+                                {row.subject.code}
+                              </td>
+                              <td className="py-3.5 px-4">
+                                <p className="font-semibold text-slate-900 leading-snug">
+                                  {row.subject.name}
+                                </p>
+                                <p className="text-[11px] text-slate-500 mt-0.5">
+                                  {row.subject.category || 'Theory Course'}
+                                </p>
+                              </td>
+                              <td className="py-3.5 px-3 text-center tabular-nums text-slate-700 whitespace-nowrap">
+                                Year {row.subject.year}
+                              </td>
+                              <td className="py-3.5 px-3 text-center tabular-nums text-slate-700 whitespace-nowrap">
+                                Sem {row.subject.semester}
+                              </td>
+                              <td className="py-3.5 px-3 text-center tabular-nums font-semibold text-slate-900">
+                                {row.subject.credits}
+                              </td>
+                              <td className="py-3.5 px-4">
+                                {row.assignedDisplayName ? (
+                                  <div>
+                                    <p className="font-semibold text-slate-900">
+                                      {row.assignedDisplayName}
+                                      {row.assignedFacultyCode && (
+                                        <span className="ml-1.5 font-mono text-[11px] font-medium text-slate-500">
+                                          {row.assignedFacultyCode}
+                                        </span>
+                                      )}
+                                    </p>
+                                    {row.assignedDepartment && (
+                                      <p className="text-[11px] text-slate-500">
+                                        {row.assignedDepartment}
+                                      </p>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <span className="text-slate-400 italic">Not assigned</span>
+                                )}
+                                {row.hasInactiveFacultyWarning && (
+                                  <p className="text-[11px] font-semibold text-amber-700 mt-0.5 inline-flex items-center gap-1">
+                                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                                    <span>
+                                      Previous faculty inactive ({row.inactiveFacultyLabel})
+                                    </span>
+                                  </p>
+                                )}
+                              </td>
+                              <td className="py-3.5 px-4 whitespace-nowrap">
+                                <span className={`font-semibold ${statusMeta.className}`}>
+                                  {statusMeta.label}
+                                </span>
+                                {row.hasUnsavedChange && (
+                                  <span className="ml-1.5 text-[11px] text-amber-700">
+                                    (Unsaved)
+                                  </span>
+                                )}
+                              </td>
+                              <td
+                                className="py-3.5 px-4 text-right whitespace-nowrap"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => setAssigningSubjectId(row.subject.id)}
+                                  className={`px-3 py-1.5 rounded-xl text-[11px] font-semibold cursor-pointer ${
+                                    row.status === 'not_allocated'
+                                      ? 'glass-btn-primary'
+                                      : 'glass-btn text-[#172554]'
+                                  }`}
+                                >
+                                  {row.status === 'not_allocated'
+                                    ? 'Assign Faculty'
+                                    : 'Edit Assignment'}
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
                 )}
+              </>
+            )}
+          </div>
+
+          {/* Preserved Allocations for Inactive Subjects (shown only if present — never deleted) */}
+          {resolvedContext && boardState.preservedInactiveRows.length > 0 && (
+            <div className="glass-panel rounded-3xl p-5 border border-slate-200/80 space-y-3">
+              <div className="flex items-start gap-2.5">
+                <ShieldAlert className="w-4 h-4 text-slate-600 shrink-0 mt-0.5" />
+                <div>
+                  <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
+                    Preserved Allocations for Inactive Subjects (
+                    {boardState.preservedInactiveRows.length})
+                  </h3>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    These existing allocation records are preserved for audit continuity while their
+                    subject is marked Inactive in Subject Management for AY{' '}
+                    {resolvedContext.academicYear}. Reactivating a subject restores normal status
+                    automatically without duplicating records.
+                  </p>
+                </div>
+              </div>
+              <div className="rounded-2xl bg-white/65 border border-slate-200/70 overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200/70 text-slate-500 uppercase tracking-wider bg-slate-50/70">
+                      <th className="py-2 px-3.5 font-semibold">Subject Code</th>
+                      <th className="py-2 px-3.5 font-semibold">Subject Name</th>
+                      <th className="py-2 px-3.5 font-semibold">Preserved Faculty</th>
+                      <th className="py-2 px-3.5 font-semibold">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200/50 text-slate-600">
+                    {boardState.preservedInactiveRows.map((row) => (
+                      <tr key={row.allocation.id}>
+                        <td className="py-2 px-3.5 font-mono font-bold text-slate-700 whitespace-nowrap">
+                          {row.subjectCode}
+                        </td>
+                        <td className="py-2 px-3.5">{row.subjectName}</td>
+                        <td className="py-2 px-3.5">
+                          <span className="font-semibold text-slate-800">
+                            {row.facultyDisplayName}
+                          </span>
+                          {row.facultyCode && (
+                            <span className="ml-1.5 font-mono text-[11px] text-slate-500">
+                              {row.facultyCode}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 px-3.5 whitespace-nowrap font-semibold text-slate-500">
+                          Preserved · Subject Inactive
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* TAB 2 (SECONDARY): FACULTY-WISE VIEW (READ-ORIENTED PROJECTION)       */}
+      {/* ===================================================================== */}
+      {activeTab === 'faculty' && (
+        <div className="glass-panel rounded-3xl overflow-hidden">
+          <div className="p-5 border-b border-white/60 bg-white/45 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+              <div>
+                <h2 className="text-base font-bold text-[#172554]">
+                  Faculty-wise Subject Allotment Summary
+                </h2>
+                <p className="text-xs text-slate-600">
+                  Derived directly from existing allocation records without creating duplicate
+                  entries. Click any faculty member to inspect their complete assigned subjects.
+                </p>
+              </div>
+              <span className="text-xs font-semibold text-slate-600 tabular-nums shrink-0">
+                {facultyWiseRows.length} faculty member{facultyWiseRows.length === 1 ? '' : 's'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
+              <div className="relative lg:col-span-2">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="search"
+                  value={facSearchQuery}
+                  onChange={(e) => setFacSearchQuery(e.target.value)}
+                  placeholder="Search faculty name, ID, department, or subject…"
+                  className="glass-input w-full rounded-xl pl-8 pr-3 py-2 text-xs"
+                />
               </div>
 
-              {/* 5. Semester */}
-              <div>
-                <label className="block text-[11.5px] font-semibold text-[#475569] mb-1">
-                  Semester
-                </label>
+              <select
+                value={facProgrammeFilter}
+                onChange={(e) => setFacProgrammeFilter(e.target.value)}
+                aria-label="Filter Faculty View by Programme"
+                className="glass-input rounded-xl px-3 py-2 text-xs"
+              >
+                <option value="ALL">All Programmes</option>
+                {facultyWiseFilterOptions.programmes.map((p) => (
+                  <option key={p} value={p}>
+                    {p}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={facRegulationFilter}
+                onChange={(e) => setFacRegulationFilter(e.target.value)}
+                aria-label="Filter Faculty View by Regulation"
+                className="glass-input rounded-xl px-3 py-2 text-xs"
+              >
+                <option value="ALL">All Regulations</option>
+                {facultyWiseFilterOptions.regulations.map((r) => (
+                  <option key={r} value={r}>
+                    {r}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={facAcademicYearFilter}
+                onChange={(e) => setFacAcademicYearFilter(e.target.value)}
+                aria-label="Filter Faculty View by Academic Year"
+                className="glass-input rounded-xl px-3 py-2 text-xs font-mono-num"
+              >
+                <option value="ALL">All Academic Years</option>
+                {facultyWiseFilterOptions.academicYears.map((ay) => (
+                  <option key={ay} value={ay}>
+                    {ay}
+                  </option>
+                ))}
+              </select>
+
+              <div className="grid grid-cols-2 gap-2">
                 <select
-                  value={selection.semester}
-                  onChange={(e) => handleSelectSemester(e.target.value)}
-                  disabled={!selection.academicYear}
-                  className="glass-input w-full px-3 py-2 rounded-xl text-[13px] disabled:opacity-55"
+                  value={facSemesterFilter}
+                  onChange={(e) => setFacSemesterFilter(e.target.value)}
+                  aria-label="Filter Faculty View by Semester"
+                  className="glass-input rounded-xl px-2 py-2 text-xs tabular-nums"
                 >
-                  <option value="">Select Semester</option>
-                  {filterOptions.semesters.map((sem) => (
-                    <option key={sem} value={String(sem)}>
-                      Semester {sem} (Year {Math.ceil(sem / 2)})
+                  <option value="ALL">All Sems</option>
+                  {facultyWiseFilterOptions.semesters.map((s) => (
+                    <option key={s} value={String(s)}>
+                      Sem {s}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={facDepartmentFilter}
+                  onChange={(e) => setFacDepartmentFilter(e.target.value)}
+                  aria-label="Filter Faculty View by Department"
+                  className="glass-input rounded-xl px-2 py-2 text-xs"
+                >
+                  <option value="ALL">All Depts</option>
+                  {facultyWiseFilterOptions.departments.map((d) => (
+                    <option key={d} value={d}>
+                      {d}
                     </option>
                   ))}
                 </select>
@@ -995,1028 +1649,476 @@ export const AdminFacultyAllocationView: React.FC<AdminFacultyAllocationViewProp
             </div>
           </div>
 
-          {/* Empty State 1: No Academic Context Selected */}
-          {!resolvedContext ? (
-            <div className="glass-panel rounded-2xl p-10 text-center">
-              <div className="w-12 h-12 rounded-2xl icon-glass-blue flex items-center justify-center mx-auto mb-3">
-                <Filter className="w-6 h-6 text-[#3975E8]" />
-              </div>
-              <h3 className="text-[15.5px] font-semibold text-[#172554]">
-                Select an Academic Context to Begin Allocation
-              </h3>
-              <p className="text-[13px] text-[#64748B] max-w-lg mx-auto mt-1.5 leading-relaxed">
-                Choose the Programme, Regulation, Academic Year, Batch, and Semester above to load
-                published Theory subjects and assign one primary faculty member to each course.
-              </p>
-              {filterOptions.programmes.length === 0 && (
-                <div className="mt-4">
-                  <button
-                    type="button"
-                    onClick={onOpenCurriculum}
-                    className="glass-btn-primary px-4 py-2 rounded-xl text-[12.5px] font-semibold inline-flex items-center gap-1.5"
-                  >
-                    <BookOpen className="w-3.5 h-3.5" />
-                    <span>Upload & Publish LOCF Curriculum</span>
-                  </button>
-                </div>
-              )}
-            </div>
-          ) : contextSubjects.length === 0 ? (
-            /* Empty State 2: No Subjects Available for Selected Context */
-            <div className="glass-panel rounded-2xl p-10 text-center">
-              <div className="w-12 h-12 rounded-2xl icon-glass-blue flex items-center justify-center mx-auto mb-3">
-                <BookOpen className="w-6 h-6 text-[#3975E8]" />
-              </div>
-              <h3 className="text-[15.5px] font-semibold text-[#172554]">
-                No Published Theory Subjects Available
-              </h3>
-              <p className="text-[13px] text-[#64748B] max-w-lg mx-auto mt-1.5 leading-relaxed">
-                No published Theory subjects were found for{' '}
-                <span className="font-semibold text-[#172554]">
-                  {formatContextLabel(resolvedContext)}
-                </span>
-                . Publish the official curriculum subjects first before allocating faculty.
-              </p>
-              <div className="mt-4">
-                <button
-                  type="button"
-                  onClick={onOpenCurriculum}
-                  className="glass-btn-primary px-4 py-2 rounded-xl text-[12.5px] font-semibold inline-flex items-center gap-1.5"
-                >
-                  <BookOpen className="w-3.5 h-3.5" />
-                  <span>Open Academic Curriculum</span>
-                </button>
-              </div>
+          {facultyWiseRows.length === 0 ? (
+            <div className="p-14 text-center text-xs text-slate-500">
+              No faculty subject allocations match the current filters.
             </div>
           ) : (
-            <>
-              {/* Data Integrity Warning if Faculty Master has missing/duplicate Faculty IDs */}
-              {facultyIdIntegrity.hasIssues && (
-                <div className="rounded-2xl bg-amber-50/90 border border-amber-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="flex items-start gap-2.5">
-                    <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
-                    <div>
-                      <p className="text-[13px] font-semibold text-amber-950">
-                        Missing or Duplicate Faculty IDs Detected in Faculty Master
-                      </p>
-                      <p className="text-[12px] text-amber-800 mt-0.5">
-                        Every assigned faculty member must have a unique Faculty ID before
-                        allocations can be published.
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={onOpenFacultyMaster}
-                    className="glass-btn px-3.5 py-2 rounded-xl text-[12px] font-semibold shrink-0 inline-flex items-center gap-1.5 text-amber-900"
-                  >
-                    <Users className="w-3.5 h-3.5" />
-                    <span>Review Faculty Master</span>
-                  </button>
-                </div>
-              )}
-
-              {/* Empty State 3: No Active Faculty Members Available */}
-              {activeFacultyProfiles.length === 0 && (
-                <div className="rounded-2xl bg-amber-50/90 border border-amber-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="flex items-start gap-2.5">
-                    <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
-                    <div>
-                      <p className="text-[13.5px] font-semibold text-amber-950">
-                        No Active Faculty Members Available in Faculty Master
-                      </p>
-                      <p className="text-[12.5px] text-amber-800 mt-0.5">
-                        Add or activate faculty profiles in Faculty Master before assigning primary
-                        faculty to these subjects.
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={onOpenFacultyMaster}
-                    className="glass-btn-primary px-4 py-2 rounded-xl text-[12.5px] font-semibold shrink-0 inline-flex items-center gap-1.5"
-                  >
-                    <Users className="w-3.5 h-3.5" />
-                    <span>Open Faculty Master</span>
-                  </button>
-                </div>
-              )}
-
-              {/* Sticky Context Lifecycle Status & Action Toolbar */}
-              <div className="sticky top-3 z-20 glass-panel-strong rounded-2xl p-4 sm:p-5 border border-white/90 shadow-[0_12px_30px_-10px_rgba(23,37,84,0.18)] flex flex-col xl:flex-row xl:items-center justify-between gap-4">
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <span className="text-[14px] font-semibold text-[#172554]">
-                      {formatContextLabel(resolvedContext)}
-                    </span>
-                    {/* Explicit Lifecycle State Indicators: Not Started / Saved as Draft / Published */}
-                    {lifecycle.status === 'not_started' && (
-                      <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#64748B]">
-                        <span className="w-2 h-2 rounded-full bg-slate-400" />
-                        Allocation Not Started
-                      </span>
-                    )}
-                    {lifecycle.status === 'draft' && (
-                      <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-amber-700">
-                        <span className="w-2 h-2 rounded-full bg-amber-500" />
-                        Saved as Draft
-                        {lifecycle.latestPublishedVersion > 0
-                          ? ` (Unpublished changes over v${lifecycle.latestPublishedVersion})`
-                          : ''}
-                      </span>
-                    )}
-                    {lifecycle.status === 'published' && (
-                      <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-emerald-700">
-                        <span className="w-2 h-2 rounded-full bg-emerald-500" />
-                        Published · Version v{lifecycle.latestPublishedVersion}
-                      </span>
-                    )}
-                    {hasUnsavedEdits && (
-                      <span className="text-[11.5px] font-semibold text-[#3975E8]">
-                        • Unsaved edits
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[#64748B] tabular-nums">
-                    <span>
-                      Assigned:{' '}
-                      <strong className="text-[#172554]">
-                        {allocationProgress.allocated} / {allocationProgress.total}
-                      </strong>{' '}
-                      subjects
-                    </span>
-                    {allocationProgress.unallocated > 0 && (
-                      <span className="text-amber-700 font-medium">
-                        {allocationProgress.unallocated} awaiting primary faculty
-                      </span>
-                    )}
-                    {lifecycle.lastPublishedAt && (
-                      <span className="inline-flex items-center gap-1">
-                        <Clock className="w-3.5 h-3.5" />
-                        Last published {formatTimestamp(lifecycle.lastPublishedAt)}
-                        {lifecycle.lastPublishedBy ? ` by ${lifecycle.lastPublishedBy}` : ''}
-                      </span>
-                    )}
-                    {savedDraftForContext && (
-                      <span>
-                        Draft saved {formatTimestamp(savedDraftForContext.updatedAt)} by{' '}
-                        {savedDraftForContext.updatedBy}
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={handleCarryForward}
-                    className="glass-btn px-3.5 py-2 rounded-xl text-[12.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                    title="Load editable faculty suggestions from the most recent matching prior term"
-                  >
-                    <Copy className="w-3.5 h-3.5 text-[#5A67E8]" />
-                    <span>Carry Forward</span>
-                  </button>
-
-                  {savedDraftForContext && (
-                    <button
-                      type="button"
-                      onClick={handleDiscardDraft}
-                      disabled={discardingDraft}
-                      className="glass-btn px-3 py-2 rounded-xl text-[12.5px] font-medium text-rose-700 inline-flex items-center gap-1.5 cursor-pointer"
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200/70 bg-white/55 text-slate-500 uppercase tracking-wider">
+                    <th className="py-3 px-4 font-semibold">Faculty Name</th>
+                    <th className="py-3 px-4 font-semibold">Department</th>
+                    <th className="py-3 px-3 font-semibold text-center">Assigned</th>
+                    <th className="py-3 px-4 font-semibold">Assigned Subjects</th>
+                    <th className="py-3 px-4 font-semibold">Status Summary</th>
+                    <th className="py-3 px-4 font-semibold text-right">Inspect</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200/50">
+                  {facultyWiseRows.map((row) => (
+                    <tr
+                      key={row.facultyKey}
+                      onClick={() => setInspectingFaculty(row)}
+                      className="hover:bg-white/75 transition-colors cursor-pointer"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>{discardingDraft ? 'Discarding…' : 'Discard Draft'}</span>
-                    </button>
-                  )}
-
-                  {publishedForContext.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setUnpublishContextNote('');
-                        setUnpublishContextModalOpen(true);
-                      }}
-                      disabled={unpublishingContext}
-                      className="glass-btn px-3 py-2 rounded-xl text-[12.5px] font-semibold text-amber-800 hover:bg-amber-50/80 inline-flex items-center gap-1.5 cursor-pointer"
-                      title="Unpublish all active published allocations in this context"
-                    >
-                      <EyeOff className="w-3.5 h-3.5" />
-                      <span>Unpublish ({publishedForContext.length})</span>
-                    </button>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() => handleSaveDraft()}
-                    disabled={savingDraft}
-                    className="glass-btn px-3.5 py-2 rounded-xl text-[12.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Save className="w-3.5 h-3.5 text-[#3975E8]" />
-                    <span>{savingDraft ? 'Saving…' : 'Save Draft'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleRequestPublish}
-                    disabled={publishing}
-                    className="glass-btn-primary px-4 py-2 rounded-xl text-[12.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Send className="w-3.5 h-3.5" />
-                    <span>Publish Allocation</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Carry Forward Review Banner */}
-              {carriedMeta.summary && (
-                <div className="rounded-2xl bg-indigo-50/85 border border-indigo-200 p-4 space-y-2">
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <p className="text-[13.5px] font-semibold text-[#172554]">
-                        Carry Forward Suggestions Loaded (Editable Draft — Not Published)
-                      </p>
-                      <p className="text-[12px] text-[#475569] mt-0.5">
-                        Source: <span className="font-semibold">{carriedMeta.summary.sourceLabel}</span>{' '}
-                        (Version v{carriedMeta.summary.sourceVersion}). Previous records remain untouched.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setCarriedMeta((prev) => ({ ...prev, summary: null }))
-                      }
-                      className="p-1 rounded-lg hover:bg-white/70 text-[#64748B]"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-4 text-[12px] tabular-nums pt-0.5">
-                    <span className="font-semibold text-emerald-800">
-                      {carriedMeta.summary.matchedActiveCount} active faculty matched
-                    </span>
-                    {carriedMeta.summary.inactiveFlaggedCount > 0 && (
-                      <span className="font-semibold text-amber-800">
-                        {carriedMeta.summary.inactiveFlaggedCount} inactive faculty flagged &amp; excluded
-                      </span>
-                    )}
-                    {carriedMeta.summary.unmatchedNewCount > 0 && (
-                      <span className="font-semibold text-[#3975E8]">
-                        {carriedMeta.summary.unmatchedNewCount} new/unmatched subject
-                        {carriedMeta.summary.unmatchedNewCount === 1 ? '' : 's'} requiring assignment
-                      </span>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {/* Validation Error Panel (Blocks Publish Until Resolved) */}
-              {validationIssues.length > 0 && (
-                <div className="rounded-2xl bg-rose-50/90 border border-rose-200 p-4 space-y-2.5">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2 text-rose-900 font-semibold text-[13.5px]">
-                      <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
-                      <span>
-                        Publication Blocked — Resolve {validationIssues.length} Issue
-                        {validationIssues.length === 1 ? '' : 's'}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setValidationIssues([])}
-                      className="p-1 rounded-lg hover:bg-white/60 text-rose-700"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                  <ul className="space-y-1.5 text-[12.5px] text-rose-900">
-                    {validationIssues.map((issue, idx) => (
-                      <li key={`${issue.subjectId}-${idx}`} className="flex items-start gap-2">
-                        <span className="font-semibold shrink-0 tabular-nums">
-                          {issue.subjectCode}
-                        </span>
-                        <span className="text-rose-800">
-                          ({issue.subjectName}) — {issue.reason}
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {/* Primary Subject Allocation Table */}
-              <div className="glass-panel rounded-2xl overflow-hidden">
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="border-b border-slate-200/70 bg-white/50 text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-                        <th className="py-3 px-4">Subject Code</th>
-                        <th className="py-3 px-4">Subject Name</th>
-                        <th className="py-3 px-4">Programme / Regulation</th>
-                        <th className="py-3 px-4 whitespace-nowrap">Year / Semester</th>
-                        <th className="py-3 px-4 text-center">Credits</th>
-                        <th className="py-3 px-4 min-w-[290px]">Assigned Primary Faculty</th>
-                        <th className="py-3 px-4 whitespace-nowrap">Allocation Status</th>
-                        <th className="py-3 px-4 text-right">Action</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200/60 text-[13px]">
-                      {workingEntries.map((entry) => {
-                        const isAllocated =
-                          Boolean(entry.facultyProfileId) && !entry.inactiveFacultyFlag;
-                        const rowErrors = validationBySubjectId.get(entry.subjectId) ?? [];
-                        const rowHighlightClass =
-                          rowErrors.length > 0
-                            ? 'bg-rose-50/55'
-                            : !isAllocated
-                            ? 'bg-amber-50/35'
-                            : 'hover:bg-white/60';
-
-                        return (
-                          <tr key={entry.subjectId} className={`transition ${rowHighlightClass}`}>
-                            <td className="py-3.5 px-4 font-semibold text-[#172554] tabular-nums whitespace-nowrap align-top">
-                              {entry.subjectCode}
-                            </td>
-                            <td className="py-3.5 px-4 align-top">
-                              <div className="font-medium text-[#172554] leading-snug">
-                                {entry.subjectName}
-                              </div>
-                              {entry.unmatchedNewSubject && (
-                                <div className="text-[11.5px] font-medium text-[#3975E8] mt-1">
-                                  New / unmatched subject — assign a primary faculty member
-                                </div>
-                              )}
-                              {entry.inactiveFacultyFlag && (
-                                <div className="text-[11.5px] font-medium text-amber-800 mt-1 flex items-center gap-1">
-                                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-600" />
-                                  <span>
-                                    Prior faculty ({entry.inactiveFacultyLabel || 'Inactive'}) is
-                                    inactive and was not carried forward
-                                  </span>
-                                </div>
-                              )}
-                              {rowErrors.length > 0 && (
-                                <div className="text-[11.5px] font-medium text-rose-700 mt-1">
-                                  {rowErrors.join(' · ')}
-                                </div>
-                              )}
-                            </td>
-                            <td className="py-3.5 px-4 align-top whitespace-nowrap">
-                              <div className="text-[#172554] font-medium">
-                                {resolvedContext.programme}
-                              </div>
-                              <div className="text-[11.5px] text-[#64748B]">
-                                {resolvedContext.regulation}
-                              </div>
-                            </td>
-                            <td className="py-3.5 px-4 align-top whitespace-nowrap tabular-nums text-[#172554]">
-                              Year {entry.year} · Sem {entry.semester}
-                            </td>
-                            <td className="py-3.5 px-4 align-top text-center tabular-nums font-semibold text-[#172554]">
-                              {entry.credits}
-                            </td>
-                            <td className="py-3.5 px-4 align-top">
-                              <SearchableFacultySelect
-                                facultyProfiles={facultyProfiles}
-                                value={
-                                  entry.inactiveFacultyFlag ? '' : entry.facultyProfileId || ''
-                                }
-                                onChange={(nextProfileId) =>
-                                  handleAssignFaculty(entry.subjectId, nextProfileId)
-                                }
-                                placeholder="— Select Primary Faculty —"
-                                clearLabel="— Select Primary Faculty —"
-                                allowClear
-                                disabled={activeFacultyProfiles.length === 0}
-                                ariaLabel={`Assign primary faculty for ${entry.subjectCode}`}
-                                triggerClassName={
-                                  !isAllocated
-                                    ? 'border-amber-300/90 bg-white/90'
-                                    : 'border-emerald-200/80'
-                                }
-                              />
-                              {isAllocated && entry.facultyEmail && (
-                                <div className="text-[11px] text-[#64748B] mt-1 truncate">
-                                  {entry.facultyEmail}
-                                </div>
-                              )}
-                              {entry.source === 'carried_forward' && isAllocated && (
-                                <div className="text-[11px] text-[#5A67E8] font-medium mt-0.5">
-                                  Carried forward from AY {entry.carriedFromAcademicYear} (editable)
-                                </div>
-                              )}
-                            </td>
-                            <td className="py-3.5 px-4 align-top whitespace-nowrap">
-                              <span
-                                className={`inline-flex items-center gap-1.5 text-[12px] font-semibold ${
-                                  isAllocated ? 'text-emerald-700' : 'text-amber-700'
-                                }`}
-                              >
-                                <span
-                                  className={`w-2 h-2 rounded-full ${
-                                    isAllocated ? 'bg-emerald-500' : 'bg-amber-500'
-                                  }`}
-                                />
-                                {isAllocated ? 'Allocated' : 'Not Allocated'}
+                      <td className="py-3.5 px-4">
+                        <p className="font-semibold text-slate-900">
+                          {row.facultyName}
+                          {row.facultyCode && (
+                            <span className="ml-1.5 font-mono text-[11px] font-medium text-[#1e3a8a]">
+                              {row.facultyCode}
+                            </span>
+                          )}
+                        </p>
+                        {row.designation && (
+                          <p className="text-[11px] text-slate-500">{row.designation}</p>
+                        )}
+                      </td>
+                      <td className="py-3.5 px-4 text-slate-700">{row.department}</td>
+                      <td className="py-3.5 px-3 text-center font-bold text-[#172554] tabular-nums">
+                        {row.totalCount}
+                      </td>
+                      <td className="py-3.5 px-4 max-w-md">
+                        <div className="space-y-0.5">
+                          {row.assignedSubjects.slice(0, 3).map((sub, i) => (
+                            <p key={`${sub.subjectId}-${i}`} className="truncate text-slate-700">
+                              <span className="font-mono font-bold text-[#1e3a8a] mr-1.5">
+                                {sub.subjectCode}
                               </span>
-                            </td>
-                            <td className="py-3.5 px-4 align-top text-right whitespace-nowrap">
-                              <div className="inline-flex items-center gap-1.5">
-                                {(() => {
-                                  const pubRow = publishedForContext.find(
-                                    (p) => p.subjectId === entry.subjectId
-                                  );
-                                  return pubRow ? (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setQuickReassignAlloc(pubRow);
-                                        setQuickReassignFacultyId(pubRow.facultyProfileId || '');
-                                        setQuickReassignReason('');
-                                        setBanner(null);
-                                      }}
-                                      className="glass-btn px-2.5 py-1.5 rounded-lg text-[12px] font-semibold text-[#172554] inline-flex items-center gap-1 cursor-pointer"
-                                      title="Reassign published subject directly with confirmation"
-                                    >
-                                      <UserCog className="w-3 h-3 text-[#3975E8]" />
-                                      <span>Change Faculty</span>
-                                    </button>
-                                  ) : null;
-                                })()}
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleSaveDraft(workingEntries, entry.subjectCode)
-                                  }
-                                  disabled={savingDraft}
-                                  className="glass-btn px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-[#172554] cursor-pointer"
-                                  title="Save current assignment to draft"
-                                >
-                                  Save
-                                </button>
-                                {(entry.facultyProfileId || entry.inactiveFacultyFlag) && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleAssignFaculty(entry.subjectId, '')}
-                                    className="glass-btn px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-rose-700 cursor-pointer"
-                                    title="Clear assigned faculty for this subject"
-                                  >
-                                    Clear
-                                  </button>
-                                )}
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </>
-          )}
-        </>
-      ) : (
-        /* ALLOCATION HISTORY VIEW (STRICTLY READ-ONLY) */
-        <div className="space-y-4">
-          <div className="glass-panel rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <select
-                value={historyFilterProg}
-                onChange={(e) => setHistoryFilterProg(e.target.value)}
-                className="glass-input px-3 py-1.5 rounded-xl text-[12.5px]"
-              >
-                <option value="">All Programmes</option>
-                {historyFilterOptions.progs.map((p) => (
-                  <option key={p} value={p}>
-                    {p}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={historyFilterAY}
-                onChange={(e) => setHistoryFilterAY(e.target.value)}
-                className="glass-input px-3 py-1.5 rounded-xl text-[12.5px]"
-              >
-                <option value="">All Academic Years</option>
-                {historyFilterOptions.ays.map((ay) => (
-                  <option key={ay} value={ay}>
-                    AY {ay}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={historyFilterSem}
-                onChange={(e) => setHistoryFilterSem(e.target.value)}
-                className="glass-input px-3 py-1.5 rounded-xl text-[12.5px]"
-              >
-                <option value="">All Semesters</option>
-                {historyFilterOptions.sems.map((s) => (
-                  <option key={s} value={String(s)}>
-                    Semester {s}
-                  </option>
-                ))}
-              </select>
-              {(historyFilterProg || historyFilterAY || historyFilterSem) && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setHistoryFilterProg('');
-                    setHistoryFilterAY('');
-                    setHistoryFilterSem('');
-                  }}
-                  className="text-[12px] font-medium text-[#3975E8] hover:underline"
-                >
-                  Clear filters
-                </button>
-              )}
+                              <span>{sub.subjectName}</span>
+                              <span className="text-slate-400 ml-1.5 tabular-nums">
+                                ({sub.programme} · {sub.regulation} · Sem {sub.semester})
+                              </span>
+                            </p>
+                          ))}
+                          {row.assignedSubjects.length > 3 && (
+                            <p className="text-[11px] font-semibold text-sky-700">
+                              +{row.assignedSubjects.length - 3} more subject(s)
+                            </p>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-3.5 px-4 whitespace-nowrap tabular-nums">
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] font-semibold">
+                          {row.publishedCount > 0 && (
+                            <span className="text-emerald-700">
+                              {row.publishedCount} Published
+                            </span>
+                          )}
+                          {row.allocatedCount > 0 && (
+                            <span className="text-sky-700">{row.allocatedCount} Allocated</span>
+                          )}
+                          {row.draftCount > 0 && (
+                            <span className="text-amber-700">{row.draftCount} Draft</span>
+                          )}
+                          {row.inactiveSubjectCount > 0 && (
+                            <span className="text-slate-500">
+                              {row.inactiveSubjectCount} Inactive Subject
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td
+                        className="py-3.5 px-4 text-right whitespace-nowrap"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setInspectingFaculty(row)}
+                          className="glass-btn px-3 py-1.5 rounded-xl text-[11px] font-semibold text-[#172554] inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5 text-sky-600" />
+                          <span>View Subjects</span>
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
-            <span className="text-[12px] text-[#64748B] font-medium">
-              Immutable read-only audit records of all published allocations
-            </span>
+          )}
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* TAB 3 (PRIMARY): FACULTY MASTER                                       */}
+      {/* ===================================================================== */}
+      {activeTab === 'faculty-master' &&
+        onSaveFacultyProfile &&
+        onImportFacultyProfiles &&
+        onSyncRegisteredFaculty && (
+          <AdminFacultyMasterView
+            user={user}
+            facultyProfiles={facultyProfiles}
+            allocations={allocations}
+            cloudSyncEnabled={cloudSyncEnabled}
+            onSaveFacultyProfile={onSaveFacultyProfile}
+            onImportFacultyProfiles={onImportFacultyProfiles}
+            onSyncRegisteredFaculty={onSyncRegisteredFaculty}
+            onOpenFacultyAllocation={() => handleSelectPrimaryTab('subjects')}
+            onOpenAccountProvisioning={onOpenAccountProvisioning}
+            embedded
+            onOpenFacultyExcelImport={() => handleOpenAdvancedTool('faculty-import')}
+          />
+        )}
+
+      {/* ===================================================================== */}
+      {/* ADVANCED ADMINISTRATION (COLLAPSIBLE, VISUALLY SECONDARY)             */}
+      {/* ===================================================================== */}
+      <section
+        ref={advancedSectionRef}
+        aria-label="Advanced Administration"
+        className="rounded-3xl border border-slate-200/80 bg-white/45 backdrop-blur-md overflow-hidden transition-colors"
+      >
+        <button
+          type="button"
+          onClick={() => setAdvancedOpen((prev) => !prev)}
+          aria-expanded={advancedOpen}
+          className="w-full px-5 py-3.5 flex items-center justify-between gap-4 text-left hover:bg-white/55 transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-8 h-8 rounded-xl bg-slate-100/90 border border-slate-200/80 flex items-center justify-center shrink-0">
+              <SlidersHorizontal className="w-4 h-4 text-slate-600" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-xs sm:text-sm font-semibold text-slate-700">
+                Advanced Administration
+              </h2>
+              <p className="text-[11px] text-slate-500 truncate">
+                Faculty Excel Import · Allocation Excel Import · Imported Allotments · Firestore
+                Diagnostics · Allocation History
+              </p>
+            </div>
           </div>
 
-          {filteredHistory.length === 0 ? (
-            <div className="glass-panel rounded-2xl p-10 text-center">
-              <div className="w-12 h-12 rounded-2xl icon-glass-blue flex items-center justify-center mx-auto mb-3">
-                <History className="w-6 h-6 text-[#3975E8]" />
-              </div>
-              <h3 className="text-[15.5px] font-semibold text-[#172554]">
-                No Published Allocation History Yet
-              </h3>
-              <p className="text-[13px] text-[#64748B] max-w-md mx-auto mt-1">
-                Every published allocation version is recorded here permanently with its full
-                subject-to-faculty assignments and timestamps.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {filteredHistory.map((record) => {
-                const isExpanded = expandedHistoryId === record.id;
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 shrink-0 whitespace-nowrap">
+            <span>{advancedOpen ? 'Collapse' : 'Expand'}</span>
+            {advancedOpen ? (
+              <ChevronUp className="w-4 h-4 text-slate-500" />
+            ) : (
+              <ChevronDown className="w-4 h-4 text-slate-500" />
+            )}
+          </span>
+        </button>
+
+        {advancedOpen && (
+          <div className="border-t border-slate-200/75 p-4 sm:p-5 space-y-4 bg-slate-50/35">
+            {/* Compact 5-Tool Selector */}
+            <div
+              role="tablist"
+              aria-label="Advanced Administration Tools"
+              className="flex flex-wrap items-center gap-1.5 border-b border-slate-200/75 pb-3"
+            >
+              {(
+                [
+                  {
+                    id: 'faculty-import',
+                    label: 'Faculty Excel Import',
+                    icon: FileSpreadsheet,
+                  },
+                  {
+                    id: 'allocation-import',
+                    label: 'Allocation Excel Import',
+                    icon: Database,
+                  },
+                  {
+                    id: 'imported-allotments',
+                    label: `Imported Allotments (${allocations.length})`,
+                    icon: UserCheck,
+                  },
+                  {
+                    id: 'diagnostics',
+                    label: 'Firestore Diagnostics',
+                    icon: ShieldCheck,
+                  },
+                  {
+                    id: 'history',
+                    label: `Allocation History (${sortedHistory.length})`,
+                    icon: History,
+                  },
+                ] as const
+              ).map((tool) => {
+                const Icon = tool.icon;
+                const isSelected = activeAdvancedTool === tool.id;
                 return (
-                  <div
-                    key={record.id}
-                    className="glass-panel rounded-2xl overflow-hidden transition"
+                  <button
+                    key={tool.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelected}
+                    onClick={() => setActiveAdvancedTool(tool.id)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-all cursor-pointer tabular-nums whitespace-nowrap ${
+                      isSelected
+                        ? 'bg-slate-800 text-white shadow-xs'
+                        : 'text-slate-600 hover:bg-white/80 hover:text-slate-900'
+                    }`}
                   >
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setExpandedHistoryId(isExpanded ? null : record.id)
-                      }
-                      className="w-full px-5 py-4 text-left flex flex-col lg:flex-row lg:items-center justify-between gap-3 hover:bg-white/45 transition"
-                    >
-                      <div className="space-y-1 min-w-0">
-                        <div className="flex flex-wrap items-center gap-2.5">
-                          <span className="text-[14px] font-semibold text-[#172554]">
-                            {formatContextLabel({
-                              programme: record.programme,
-                              regulation: record.regulation,
-                              academicYear: record.academicYear,
-                              batch: record.batch,
-                              semester: record.semester,
-                            })}
-                          </span>
-                          <span
-                            className={`text-[12px] font-semibold ${
-                              record.contextKey.startsWith('audit_unpub_')
-                                ? 'text-amber-700'
-                                : record.contextKey.startsWith('audit_reassign_')
-                                ? 'text-[#3975E8]'
-                                : 'text-emerald-700'
-                            }`}
-                          >
-                            {record.contextKey.startsWith('audit_unpub_')
-                              ? `Unpublish Audit · v${record.publishedVersion}`
-                              : record.contextKey.startsWith('audit_reassign_')
-                              ? `Reassignment Audit · v${record.publishedVersion}`
-                              : `Published · Version v${record.publishedVersion}`}
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[#64748B] tabular-nums">
-                          <span>{record.entries.length} subjects</span>
-                          <span>Recorded by {record.publishedBy}</span>
-                          <span>{formatTimestamp(record.publishedAt)}</span>
-                          <span>Created by {record.createdBy}</span>
-                          <span>Modified by {record.modifiedBy}</span>
-                        </div>
-                        {record.notes && (
-                          <p className="text-[12px] text-[#475569] italic pt-0.5">
-                            {record.notes}
-                          </p>
-                        )}
-                      </div>
-
-                      <div className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#3975E8] shrink-0">
-                        <span>{isExpanded ? 'Hide Assignments' : 'View Assignments'}</span>
-                        {isExpanded ? (
-                          <ChevronUp className="w-4 h-4" />
-                        ) : (
-                          <ChevronDown className="w-4 h-4" />
-                        )}
-                      </div>
-                    </button>
-
-                    {isExpanded && (
-                      <div className="border-t border-slate-200/70 bg-white/40">
-                        <div className="px-5 py-2.5 border-b border-slate-200/60 flex flex-wrap items-center gap-x-6 gap-y-1 text-[11.5px] text-[#64748B] tabular-nums">
-                          <span>Created: {formatTimestamp(record.createdAt)}</span>
-                          <span>Updated: {formatTimestamp(record.updatedAt)}</span>
-                          <span>Published: {formatTimestamp(record.publishedAt)}</span>
-                          <span>Status: Published (Read-Only Snapshot)</span>
-                        </div>
-                        <div className="overflow-x-auto">
-                          <table className="w-full text-left border-collapse text-[12.5px]">
-                            <thead>
-                              <tr className="border-b border-slate-200/70 bg-white/55 text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-                                <th className="py-2.5 px-5">Subject Code</th>
-                                <th className="py-2.5 px-4">Subject Name</th>
-                                <th className="py-2.5 px-4">Year / Sem</th>
-                                <th className="py-2.5 px-4 text-center">Credits</th>
-                                <th className="py-2.5 px-4">Primary Faculty</th>
-                                <th className="py-2.5 px-5">Faculty ID & Email</th>
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-200/55">
-                              {record.entries.map((item) => (
-                                <tr key={`${record.id}-${item.subjectId}`}>
-                                  <td className="py-2.5 px-5 font-semibold text-[#172554] tabular-nums whitespace-nowrap">
-                                    {item.subjectCode}
-                                  </td>
-                                  <td className="py-2.5 px-4 text-[#172554]">{item.subjectName}</td>
-                                  <td className="py-2.5 px-4 text-[#475569] tabular-nums whitespace-nowrap">
-                                    Year {item.year} · Sem {item.semester}
-                                  </td>
-                                  <td className="py-2.5 px-4 text-center font-semibold text-[#172554] tabular-nums">
-                                    {item.credits}
-                                  </td>
-                                  <td className="py-2.5 px-4 font-medium text-[#172554]">
-                                    {item.facultyDisplayName}
-                                  </td>
-                                  <td className="py-2.5 px-5 text-[#475569]">
-                                    {item.facultyCode} · {item.facultyEmail}
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      </div>
-                    )}
-                  </div>
+                    <Icon className="w-3.5 h-3.5" />
+                    <span>{tool.label}</span>
+                  </button>
                 );
               })}
             </div>
-          )}
-        </div>
-      )}
 
-      {/* Confirm Publish Allocation Modal */}
-      {publishModalOpen && resolvedContext && (
-        <div className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="glass-panel-strong rounded-3xl w-full max-w-lg overflow-hidden">
-            <div className="px-6 py-4 border-b border-white/80 flex items-center justify-between">
-              <div>
-                <h3 className="text-[16px] font-semibold text-[#172554]">
-                  Publish Faculty Allocation (Version v{lifecycle.latestPublishedVersion + 1})
-                </h3>
-                <p className="text-[12px] text-[#64748B] mt-0.5">
-                  {formatContextLabel(resolvedContext)}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setPublishModalOpen(false)}
-                className="p-1.5 rounded-xl hover:bg-white/70 text-[#64748B]"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+            {/* Tool 1: Faculty Excel Import */}
+            {activeAdvancedTool === 'faculty-import' && onImportFacultyProfiles && (
+              <AdminDataImportView
+                user={user}
+                academicYears={academicYears}
+                batches={batches}
+                subjects={subjects}
+                subjectActivations={subjectActivations}
+                facultyProfiles={facultyProfiles}
+                allocations={allocations}
+                allocationDrafts={allocationDrafts}
+                allocationHistory={allocationHistory}
+                subjectMappings={subjectMappings}
+                mode="faculty-import"
+                onSaveSubjectMapping={onSaveSubjectMapping}
+                onCleanupAllocations={onCleanupAllocations}
+                onImportFacultyProfiles={onImportFacultyProfiles}
+                onPersistImportedAllocations={onPersistImportedAllocations}
+                onReloadAllocations={onReloadAllocations}
+                onSaveAllocationDraft={onSaveAllocationDraft}
+                onOpenFacultyMaster={() => handleSelectPrimaryTab('faculty-master')}
+                onOpenFacultyAllocation={() => handleSelectPrimaryTab('subjects')}
+                onOpenCurriculum={onOpenCurriculum}
+              />
+            )}
 
-            <div className="p-6 space-y-4">
-              <div className="glass-subsurface rounded-2xl p-4 space-y-1.5 text-[12.5px]">
-                <div className="flex items-center justify-between">
-                  <span className="text-[#64748B]">Subjects Validated</span>
-                  <span className="font-semibold text-[#172554] tabular-nums">
-                    {contextSubjects.length} / {contextSubjects.length} Allocated
-                  </span>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-[#64748B]">Publication Version</span>
-                  <span className="font-semibold text-emerald-700 tabular-nums">
-                    Version v{lifecycle.latestPublishedVersion + 1}
-                  </span>
-                </div>
-                <p className="text-[12px] text-[#475569] pt-1 leading-relaxed">
-                  Publishing immediately activates Faculty Portal access for each assigned primary
-                  faculty member and permanently archives this version in Allocation History.
-                </p>
-              </div>
+            {/* Tool 2: Allocation Excel Import */}
+            {activeAdvancedTool === 'allocation-import' && onImportFacultyProfiles && (
+              <AdminDataImportView
+                user={user}
+                academicYears={academicYears}
+                batches={batches}
+                subjects={subjects}
+                subjectActivations={subjectActivations}
+                facultyProfiles={facultyProfiles}
+                allocations={allocations}
+                allocationDrafts={allocationDrafts}
+                allocationHistory={allocationHistory}
+                subjectMappings={subjectMappings}
+                mode="allocation-import"
+                onSaveSubjectMapping={onSaveSubjectMapping}
+                onCleanupAllocations={onCleanupAllocations}
+                onImportFacultyProfiles={onImportFacultyProfiles}
+                onPersistImportedAllocations={onPersistImportedAllocations}
+                onReloadAllocations={onReloadAllocations}
+                onSaveAllocationDraft={onSaveAllocationDraft}
+                onOpenFacultyMaster={() => handleSelectPrimaryTab('faculty-master')}
+                onOpenFacultyAllocation={() => handleSelectPrimaryTab('subjects')}
+                onOpenCurriculum={onOpenCurriculum}
+              />
+            )}
 
-              {pendingReassignments.length > 0 && (
-                <div className="rounded-2xl bg-amber-50/90 border border-amber-200 p-3.5 space-y-1.5">
-                  <p className="text-[12.5px] font-semibold text-amber-950">
-                    Reassignment Notice ({pendingReassignments.length} subject
-                    {pendingReassignments.length === 1 ? '' : 's'})
+            {/* Tool 3: Imported Allotments */}
+            {activeAdvancedTool === 'imported-allotments' && (
+              <ImportedAllotmentsPanel
+                user={user}
+                academicYears={academicYears}
+                batches={batches}
+                allocations={allocations}
+                allocationDrafts={allocationDrafts}
+                subjects={subjects}
+                facultyProfiles={facultyProfiles}
+                subjectMappings={subjectMappings}
+                onSaveAllocation={onSaveAllocation}
+                onSaveSubjectMapping={onSaveSubjectMapping}
+                onCleanupAllocations={onCleanupAllocations}
+                onPersistImportedAllocations={onPersistImportedAllocations}
+                onReloadAllocations={onReloadAllocations}
+                onPublishImportedAllocations={onPublishImportedAllocations}
+                onReassignFacultyAllocation={onReassignFacultyAllocation}
+                onUnpublishAllocations={onUnpublishAllocations}
+                onOpenFacultyMaster={() => handleSelectPrimaryTab('faculty-master')}
+                onOpenCurriculum={onOpenCurriculum}
+              />
+            )}
+
+            {/* Tool 4: Firestore Diagnostics */}
+            {activeAdvancedTool === 'diagnostics' && <FirestoreDiagnosticsTool user={user} />}
+
+            {/* Tool 5: Allocation History */}
+            {activeAdvancedTool === 'history' && (
+              <div className="glass-panel rounded-3xl overflow-hidden">
+                <div className="p-5 border-b border-white/60 bg-white/45">
+                  <h3 className="text-sm font-bold text-[#172554]">
+                    Allocation Publication &amp; Reassignment History
+                  </h3>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Immutable audit snapshots recorded whenever faculty allocations are published,
+                    reassigned, or unpublished.
                   </p>
-                  <p className="text-[12px] text-amber-900">
-                    Previously assigned faculty will immediately lose access to create or submit new
-                    papers for these subjects, while historical questions and submissions remain
-                    preserved under original authorship:
-                  </p>
-                  <ul className="space-y-1 text-[12px] text-amber-950 pt-1">
-                    {pendingReassignments.map((ch) => (
-                      <li key={ch.subjectCode}>
-                        <span className="font-semibold">{ch.subjectCode}</span>: {ch.previousFaculty}{' '}
-                        → <span className="font-semibold">{ch.newFaculty}</span>
-                      </li>
-                    ))}
-                  </ul>
                 </div>
-              )}
-
-              <div>
-                <label className="block text-[12px] font-semibold text-[#172554] mb-1">
-                  Publication Note (Optional)
-                </label>
-                <textarea
-                  value={publishNote}
-                  onChange={(e) => setPublishNote(e.target.value)}
-                  rows={2}
-                  placeholder="Optional committee reference or revision note…"
-                  className="glass-input w-full rounded-xl px-3 py-2 text-[12.5px]"
-                />
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setPublishModalOpen(false)}
-                  className="glass-btn px-4 py-2 rounded-xl text-[12.5px] font-medium"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={handleConfirmPublish}
-                  disabled={publishing}
-                  className="glass-btn-primary px-5 py-2 rounded-xl text-[12.5px] font-semibold inline-flex items-center gap-1.5"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  <span>{publishing ? 'Publishing…' : 'Confirm & Publish Allocation'}</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Modal: Quick Single-Subject Published Reassignment (Manage by Context) */}
-      {quickReassignAlloc && (() => {
-        const currentLabel = formatFacultyDisplayWithId(
-          quickReassignAlloc.facultyDisplayName,
-          quickReassignAlloc.facultyCode,
-          quickReassignAlloc.facultyUsername
-        );
-        const targetProfile = quickReassignFacultyId
-          ? facultyById.get(quickReassignFacultyId) ?? null
-          : null;
-        const targetLabel = targetProfile
-          ? formatFacultyDisplayWithId(
-              targetProfile.fullName,
-              targetProfile.facultyCode,
-              targetProfile.username
-            )
-          : '—';
-        const isInvalid =
-          !targetProfile ||
-          !targetProfile.active ||
-          targetProfile.id === quickReassignAlloc.facultyProfileId;
-
-        return (
-          <div className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-sm flex items-center justify-center p-4">
-            <div className="glass-panel-strong rounded-3xl w-full max-w-lg overflow-hidden">
-              <div className="px-6 py-4 border-b border-white/80 flex items-center justify-between">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-9 h-9 rounded-xl icon-glass-blue flex items-center justify-center shrink-0">
-                    <UserCog className="w-4 h-4 text-[#3975E8]" />
+                {sortedHistory.length === 0 ? (
+                  <div className="p-12 text-center text-xs text-slate-500">
+                    No allocation history snapshots have been recorded yet.
                   </div>
-                  <div>
-                    <h3 className="text-[15.5px] font-semibold text-[#172554]">
-                      Change Assigned Faculty
-                    </h3>
-                    <p className="text-[12px] text-[#64748B]">
-                      {quickReassignAlloc.subjectCode} —{' '}
-                      {quickReassignAlloc.subjectName || quickReassignAlloc.subjectCode}
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setQuickReassignAlloc(null)}
-                  disabled={savingQuickReassign}
-                  className="p-1.5 rounded-xl hover:bg-white/70 text-[#64748B]"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
+                ) : (
+                  <div className="divide-y divide-slate-200/60">
+                    {sortedHistory.map((h) => {
+                      const isExpanded = expandedHistoryId === h.id;
+                      return (
+                        <div key={h.id} className="p-4 sm:px-6 space-y-3">
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                            <div>
+                              <p className="text-xs font-bold text-[#172554]">
+                                {h.programme} · {h.regulation} · AY {h.academicYear} · {h.batch} ·
+                                Sem {h.semester} — Version {h.publishedVersion}
+                              </p>
+                              <p className="text-[11px] text-slate-500 mt-0.5">
+                                By {h.publishedBy} on {formatTimestamp(h.publishedAt)} ·{' '}
+                                <span className="tabular-nums">{h.entries.length}</span> subject(s)
+                                {h.notes ? ` · "${h.notes}"` : ''}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setExpandedHistoryId(isExpanded ? null : h.id)}
+                              className="glass-btn px-3 py-1.5 rounded-xl text-xs font-semibold text-slate-700 inline-flex items-center gap-1 self-start sm:self-auto cursor-pointer"
+                            >
+                              {isExpanded ? (
+                                <ChevronUp className="w-3.5 h-3.5" />
+                              ) : (
+                                <ChevronDown className="w-3.5 h-3.5" />
+                              )}
+                              <span>{isExpanded ? 'Hide Entries' : 'View Entries'}</span>
+                            </button>
+                          </div>
 
-              <div className="p-6 space-y-4">
-                <div className="glass-subsurface rounded-2xl p-3.5 text-[12.5px] space-y-1">
-                  <div className="flex justify-between gap-2">
-                    <span className="text-[#64748B]">Currently Assigned</span>
-                    <span className="font-semibold text-[#172554]">{currentLabel}</span>
-                  </div>
-                  <div className="flex justify-between gap-2">
-                    <span className="text-[#64748B]">Status</span>
-                    <span className="font-semibold text-emerald-700">Published</span>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-[12px] font-semibold text-[#172554] mb-1.5">
-                    Select New Eligible Active Faculty
-                  </label>
-                  <SearchableFacultySelect
-                    facultyProfiles={facultyProfiles}
-                    value={quickReassignFacultyId}
-                    onChange={setQuickReassignFacultyId}
-                    placeholder="— Search & Select Faculty —"
-                    allowClear={false}
-                    ariaLabel={`Reassign faculty for ${quickReassignAlloc.subjectCode}`}
-                  />
-                  {targetProfile && (
-                    <p className="text-[11.5px] text-[#64748B] mt-1">
-                      Official Email:{' '}
-                      <span className="font-medium text-[#172554]">{targetProfile.email}</span>
-                    </p>
-                  )}
-                </div>
-
-                {!isInvalid && (
-                  <div className="rounded-2xl bg-amber-50/90 border border-amber-200 p-3.5 text-[12px] text-amber-950 space-y-1">
-                    <p className="font-semibold">
-                      Reassignment: {currentLabel} → {targetLabel}
-                    </p>
-                    <p className="leading-relaxed">
-                      Updates this existing published allocation immediately. The previous faculty
-                      loses access for new work while historical records remain intact, and the
-                      change is logged in Allocation History.
-                    </p>
+                          {isExpanded && (
+                            <div className="rounded-2xl border border-slate-200/70 bg-white/75 overflow-x-auto">
+                              <table className="w-full text-left text-xs">
+                                <thead>
+                                  <tr className="border-b border-slate-200/70 bg-slate-50/75 text-slate-500 uppercase tracking-wider">
+                                    <th className="py-2 px-3 font-semibold">Subject Code</th>
+                                    <th className="py-2 px-3 font-semibold">Subject Name</th>
+                                    <th className="py-2 px-3 font-semibold">Assigned Faculty</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-200/50">
+                                  {h.entries.map((entry, idx) => (
+                                    <tr key={`${entry.subjectId}-${idx}`}>
+                                      <td className="py-2 px-3 font-mono font-bold text-[#1e3a8a] whitespace-nowrap">
+                                        {entry.subjectCode}
+                                      </td>
+                                      <td className="py-2 px-3 text-slate-800">
+                                        {entry.subjectName}
+                                      </td>
+                                      <td className="py-2 px-3 text-slate-800">
+                                        <span className="font-semibold">
+                                          {entry.facultyDisplayName}
+                                        </span>
+                                        {entry.facultyCode && (
+                                          <span className="ml-1.5 font-mono text-[11px] text-slate-500">
+                                            ({entry.facultyCode})
+                                          </span>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
-
-                <div>
-                  <label className="block text-[12px] font-semibold text-[#172554] mb-1">
-                    Reassignment Note (Optional)
-                  </label>
-                  <input
-                    type="text"
-                    value={quickReassignReason}
-                    onChange={(e) => setQuickReassignReason(e.target.value)}
-                    placeholder="Optional note for this reassignment…"
-                    className="glass-input w-full rounded-xl px-3 py-2 text-[12.5px]"
-                  />
-                </div>
-
-                <div className="flex items-center justify-end gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => setQuickReassignAlloc(null)}
-                    disabled={savingQuickReassign}
-                    className="glass-btn px-4 py-2 rounded-xl text-[12.5px] font-medium cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="button"
-                    disabled={savingQuickReassign || isInvalid}
-                    onClick={async () => {
-                      if (!targetProfile) return;
-                      setSavingQuickReassign(true);
-                      setBanner(null);
-                      try {
-                        const res = await onReassignFacultyAllocation({
-                          allocation: quickReassignAlloc,
-                          newFaculty: targetProfile,
-                          reason: quickReassignReason,
-                        });
-                        setQuickReassignAlloc(null);
-                        setBanner({
-                          type: 'success',
-                          message: `Reassigned ${quickReassignAlloc.subjectCode} from ${res.previousFacultyLabel} to ${res.newFacultyLabel}. Faculty Portal access updated immediately and logged in Allocation History.`,
-                        });
-                      } catch (err) {
-                        setBanner({
-                          type: 'error',
-                          message:
-                            err instanceof Error ? err.message : 'Failed to reassign faculty.',
-                        });
-                      } finally {
-                        setSavingQuickReassign(false);
-                      }
-                    }}
-                    className="glass-btn-primary px-5 py-2 rounded-xl text-[12.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                  >
-                    <ShieldCheck className="w-3.5 h-3.5" />
-                    <span>
-                      {savingQuickReassign ? 'Saving Reassignment…' : 'Confirm Reassignment'}
-                    </span>
-                  </button>
-                </div>
               </div>
-            </div>
+            )}
           </div>
-        );
-      })()}
+        )}
+      </section>
 
-      {/* Modal: Confirm Unpublish Context Allocations */}
-      {unpublishContextModalOpen && resolvedContext && (
-        <div className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="glass-panel-strong rounded-3xl w-full max-w-lg overflow-hidden">
-            <div className="px-6 py-4 border-b border-white/80 flex items-center justify-between">
-              <div>
-                <h3 className="text-[15.5px] font-semibold text-[#172554]">
-                  Unpublish Context Allocations
-                </h3>
-                <p className="text-[12px] text-[#64748B] mt-0.5">
-                  {formatContextLabel(resolvedContext)}
-                </p>
-              </div>
+      {/* ===================================================================== */}
+      {/* MODALS                                                                */}
+      {/* ===================================================================== */}
+      {assigningRow && resolvedContext && (
+        <SubjectAssignmentModal
+          context={resolvedContext}
+          row={assigningRow}
+          facultyProfiles={facultyProfiles}
+          onSaveDraftAssignment={handleSaveSingleSubjectAssignment}
+          onReplacePublishedDirectly={handleReplacePublishedDirectly}
+          onInspectCurriculum={(sub) => setInspectingCurriculumSubject(sub)}
+          onClose={() => setAssigningSubjectId(null)}
+        />
+      )}
+
+      {showReviewPublishModal && resolvedContext && (
+        <AllocationReviewPublishModal
+          context={resolvedContext}
+          boardState={boardState}
+          validation={publishValidation}
+          onConfirmPublish={handleConfirmPublish}
+          onSelectSubjectForFix={(subjectId) => setAssigningSubjectId(subjectId)}
+          onClose={() => setShowReviewPublishModal(false)}
+        />
+      )}
+
+      {inspectingFaculty && (
+        <FacultyAssignedSubjectsModal
+          faculty={inspectingFaculty}
+          onClose={() => setInspectingFaculty(null)}
+        />
+      )}
+
+      {inspectingCurriculumSubject && (
+        <SubjectDetailInspectorModal
+          subject={inspectingCurriculumSubject}
+          onClose={() => setInspectingCurriculumSubject(null)}
+        />
+      )}
+
+      {showUnpublishConfirm && resolvedContext && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm Unpublish Allocations"
+        >
+          <div className="glass-panel-strong rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-white/80">
+            <h2 className="text-base font-bold text-[#172554]">
+              Unpublish {publishedForContext.length} Subject Allocation(s)?
+            </h2>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Unpublishing removes active Faculty Portal access for{' '}
+              <strong>{formatContextLabel(resolvedContext)}</strong> without deleting historical
+              submissions or Allocation History. You can re-publish at any time.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200/70">
               <button
                 type="button"
-                onClick={() => setUnpublishContextModalOpen(false)}
-                disabled={unpublishingContext}
-                className="p-1.5 rounded-xl hover:bg-white/70 text-[#64748B]"
+                disabled={unpublishing}
+                onClick={() => setShowUnpublishConfirm(false)}
+                className="glass-btn px-4 py-2 rounded-xl text-xs font-semibold text-slate-700 cursor-pointer disabled:opacity-50"
               >
-                <X className="w-4 h-4" />
+                Cancel
               </button>
-            </div>
-            <div className="p-6 space-y-4">
-              <div className="rounded-2xl bg-amber-50/90 border border-amber-200 p-3.5 text-[12.5px] text-amber-950 leading-relaxed">
-                Unpublishing reverts <strong>{publishedForContext.length}</strong> published
-                allocation(s) in this context to Draft and immediately revokes Faculty Portal
-                access until re-published. Historical Question Bank items and submissions remain
-                preserved, and this action is recorded in Allocation History.
-              </div>
-              <div>
-                <label className="block text-[12px] font-semibold text-[#172554] mb-1">
-                  Audit Note (Optional)
-                </label>
-                <input
-                  type="text"
-                  value={unpublishContextNote}
-                  onChange={(e) => setUnpublishContextNote(e.target.value)}
-                  placeholder="Optional reason for unpublishing…"
-                  className="glass-input w-full rounded-xl px-3 py-2 text-[12.5px]"
-                />
-              </div>
-              <div className="flex items-center justify-end gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setUnpublishContextModalOpen(false)}
-                  disabled={unpublishingContext}
-                  className="glass-btn px-4 py-2 rounded-xl text-[12.5px] font-medium cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  disabled={unpublishingContext}
-                  onClick={async () => {
-                    setUnpublishingContext(true);
-                    setBanner(null);
-                    try {
-                      const res = await onUnpublishAllocations({
-                        targetAllocations: publishedForContext,
-                        notes: unpublishContextNote.trim() || undefined,
-                      });
-                      setUnpublishContextModalOpen(false);
-                      setBanner({
-                        type: 'success',
-                        message: `Unpublished ${res.unpublishedCount} allocation(s) for ${formatContextLabel(
-                          resolvedContext
-                        )}. Faculty Portal access revoked until re-published.`,
-                      });
-                    } catch (err) {
-                      setBanner({
-                        type: 'error',
-                        message:
-                          err instanceof Error ? err.message : 'Unable to unpublish allocations.',
-                      });
-                    } finally {
-                      setUnpublishingContext(false);
-                    }
-                  }}
-                  className="px-5 py-2 rounded-xl text-[12.5px] font-semibold bg-amber-600 hover:bg-amber-700 text-white inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                >
-                  <EyeOff className="w-3.5 h-3.5" />
-                  <span>
-                    {unpublishingContext
-                      ? 'Unpublishing…'
-                      : `Confirm & Unpublish (${publishedForContext.length})`}
-                  </span>
-                </button>
-              </div>
+              <button
+                type="button"
+                disabled={unpublishing}
+                onClick={() => void handleConfirmUnpublishContext()}
+                className="px-4 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-900 text-white inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {unpublishing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{unpublishing ? 'Unpublishing…' : 'Confirm Unpublish'}</span>
+              </button>
             </div>
           </div>
         </div>

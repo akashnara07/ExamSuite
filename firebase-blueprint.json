@@ -65,13 +65,43 @@
         "code": { "type": "string" },
         "name": { "type": "string" },
         "credits": { "type": "number" },
+        "category": { "type": "string" },
         "classification": { "type": "string" },
+        "courseInfo": { "type": "object" },
+        "scope": { "type": "string", "maxLength": 12000 },
+        "objectives": { "type": "array" },
+        "recommendedBooks": { "type": "array" },
+        "sourcePdfName": { "type": "string", "maxLength": 260 },
+        "assessmentDistribution": { "type": "object" },
+        "curriculumBatchId": { "type": "string" },
+        "incompleteFields": { "type": "array" },
         "published": { "type": "boolean" },
         "units": { "type": "array" },
         "clos": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "programme", "regulation", "code", "name", "credits", "classification", "published", "updatedAt"]
+    },
+    "SubjectActivation": {
+      "title": "SubjectActivation",
+      "description": "Context-scoped examination activation status stored separately from the authoritative Academic Curriculum subject record so availability in one regulation or academic year/semester never alters another.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "subjectId": { "type": "string", "maxLength": 128 },
+        "subjectCode": { "type": "string", "maxLength": 40 },
+        "programme": { "type": "string", "maxLength": 120 },
+        "regulation": { "type": "string", "maxLength": 120 },
+        "academicYear": { "type": "string", "maxLength": 40 },
+        "year": { "type": "number" },
+        "semester": { "type": "number" },
+        "active": { "type": "boolean" },
+        "updatedBy": { "type": "string", "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "notes": { "type": "string", "maxLength": 500 }
+      },
+      "required": ["id", "subjectId", "subjectCode", "programme", "regulation", "academicYear", "year", "semester", "active", "updatedBy", "updatedAt"]
     },
     "FacultyProfile": {
       "title": "FacultyProfile",
@@ -420,6 +450,27 @@
         "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 }
       },
       "required": ["id", "action", "facultyProfileId", "facultyCode", "facultyEmail", "actorUid", "actorEmail", "actorName", "actorRole", "createdAt"]
+    },
+    "AcademicYear": {
+      "title": "AcademicYear",
+      "description": "Authoritative centrally managed institutional Academic Year record (independent of Programme and Regulation).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 64, "pattern": "^ay_[0-9]{4}_[0-9]{4}$" },
+        "name": { "type": "string", "maxLength": 32 },
+        "canonicalKey": { "type": "string", "maxLength": 32, "pattern": "^[0-9]{4}-[0-9]{4}$" },
+        "startYear": { "type": "integer" },
+        "endYear": { "type": "integer" },
+        "startDate": { "type": "string", "maxLength": 32 },
+        "endDate": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "isCurrent": { "type": "boolean" },
+        "createdBy": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "updatedBy": { "type": "string", "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["id", "name", "canonicalKey", "startYear", "endYear", "status", "isCurrent", "createdBy", "createdAt", "updatedBy", "updatedAt"]
     }
   },
   "firestore": {
@@ -431,6 +482,10 @@
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Private authenticated user profiles."
     },
+    "/academicYears/{academicYearId}": {
+      "schema": { "$ref": "#/entities/AcademicYear" },
+      "description": "Central authoritative registry of institutional Academic Years shared across all ExamSuite modules."
+    },
     "/curriculumBatches/{batchId}": {
       "schema": { "$ref": "#/entities/CurriculumBatch" },
       "description": "Admin-uploaded LOCF curriculum batches."
@@ -438,6 +493,10 @@
     "/subjects/{subjectId}": {
       "schema": { "$ref": "#/entities/Subject" },
       "description": "Official LOCF subjects and syllabus units."
+    },
+    "/subjectActivations/{activationId}": {
+      "schema": { "$ref": "#/entities/SubjectActivation" },
+      "description": "Context-scoped examination activation status per programme, regulation, academic year, and semester."
     },
     "/facultyProfiles/{facultyId}": {
       "schema": { "$ref": "#/entities/FacultyProfile" },

@@ -1,4 +1,5 @@
 import type {
+  AcademicYearRecord,
   AllocationDraft,
   AllocationDraftEntry,
   AllocationHistoryRecord,
@@ -7,8 +8,14 @@ import type {
   CurriculumBatch,
   FacultyProfile,
   Subject,
+  SubjectActivation,
   SubjectAllocation,
 } from '../types/exam';
+import {
+  academicYearMatches,
+  resolveAcademicYearValueList,
+} from './academicYearRegistry';
+import { isSubjectActiveForExamContext } from './subjectRegistry';
 
 export interface AllocationContextSelection {
   programme: string;
@@ -467,6 +474,7 @@ export function formatFacultyDisplayWithId(
  */
 export function resolveAllocationFilterOptions(
   dataset: {
+    academicYears?: AcademicYearRecord[];
     batches: CurriculumBatch[];
     subjects: Subject[];
     allocations: SubjectAllocation[];
@@ -512,17 +520,17 @@ export function resolveAllocationFilterOptions(
   const regulations = Array.from(regSet).sort((a, b) => a.localeCompare(b));
   const effReg = selected.regulation && regulations.includes(selected.regulation) ? selected.regulation : '';
 
-  // 3. Academic Years (dependent on Programme & Regulation)
-  const aySet = new Set<string>();
+  // 3. Academic Years (central Academic Year Registry merged compatibly with records — independent of Regulation)
+  const extraAyValues: Array<string | undefined | null> = [];
   if (effProg && effReg) {
     for (const s of publishedTheory) {
       if (s.programme === effProg && s.regulation === effReg && s.academicYear?.trim()) {
-        aySet.add(s.academicYear.trim());
+        extraAyValues.push(s.academicYear.trim());
       }
     }
     for (const b of dataset.batches) {
       if (b.programme === effProg && b.regulation === effReg && b.academicYear?.trim()) {
-        aySet.add(b.academicYear.trim());
+        extraAyValues.push(b.academicYear.trim());
       }
     }
     for (const a of dataset.allocations) {
@@ -530,21 +538,29 @@ export function resolveAllocationFilterOptions(
       const p = a.programme || sub?.programme;
       const r = a.regulation || sub?.regulation;
       if (p === effProg && r === effReg && a.academicYear?.trim()) {
-        aySet.add(a.academicYear.trim());
+        extraAyValues.push(a.academicYear.trim());
       }
     }
     for (const d of dataset.allocationDrafts) {
       if (d.programme === effProg && d.regulation === effReg && d.academicYear?.trim()) {
-        aySet.add(d.academicYear.trim());
+        extraAyValues.push(d.academicYear.trim());
       }
     }
     for (const h of dataset.allocationHistory) {
       if (!h.contextKey.startsWith('audit_') && h.programme === effProg && h.regulation === effReg && h.academicYear?.trim()) {
-        aySet.add(h.academicYear.trim());
+        extraAyValues.push(h.academicYear.trim());
       }
     }
   }
-  const academicYears = Array.from(aySet).sort((a, b) => b.localeCompare(a));
+  const academicYears =
+    effProg && effReg
+      ? resolveAcademicYearValueList({
+          registry: dataset.academicYears,
+          extraValues: extraAyValues,
+          includeInactive: true,
+          preserveValue: selected.academicYear || null,
+        })
+      : [];
   const effAY =
     selected.academicYear && academicYears.includes(selected.academicYear)
       ? selected.academicYear
@@ -657,16 +673,20 @@ export function resolveAllocationFilterOptions(
 }
 
 /**
- * Returns published Theory subjects belonging strictly to the selected academic context.
+ * Returns Active published Theory subjects belonging strictly to the selected academic context.
+ * Subjects marked Inactive in Subject Management for `context.academicYear` are excluded from
+ * new faculty allocations while their curriculum records and existing historical allocations remain intact.
  */
 export function getSubjectsForAllocationContext(
   subjects: Subject[],
-  context: ResolvedAllocationContext
+  context: ResolvedAllocationContext,
+  subjectActivations: SubjectActivation[] = []
 ): Subject[] {
   const exactYear = subjects.filter(
     (s) =>
       s.published &&
       isEligibleTheorySubject(s) &&
+      isSubjectActiveForExamContext(s, subjectActivations, context.academicYear) &&
       s.programme === context.programme &&
       s.regulation === context.regulation &&
       s.academicYear === context.academicYear &&
@@ -681,6 +701,7 @@ export function getSubjectsForAllocationContext(
     (s) =>
       s.published &&
       isEligibleTheorySubject(s) &&
+      isSubjectActiveForExamContext(s, subjectActivations, context.academicYear) &&
       s.programme === context.programme &&
       s.regulation === context.regulation &&
       s.semester === context.semester
@@ -971,7 +992,8 @@ export function validateAllocationForPublish(
   contextSubjects: Subject[],
   entries: AllocationDraftEntry[],
   facultyProfiles: FacultyProfile[],
-  existingAllocations: SubjectAllocation[] = []
+  existingAllocations: SubjectAllocation[] = [],
+  subjectActivations: SubjectActivation[] = []
 ): AllocationPublishValidationResult {
   const issues: AllocationValidationIssue[] = [];
   const contextSubjectIds = new Set(contextSubjects.map((s) => s.id));
@@ -982,7 +1004,8 @@ export function validateAllocationForPublish(
       subjectId: '',
       subjectCode: '—',
       subjectName: 'Selected Academic Context',
-      reason: 'No published Theory subjects are available for the selected academic context.',
+      reason:
+        'No Active published Theory subjects are available for the selected academic context. Activate subjects in Subject Management if needed.',
     });
     return { valid: false, issues };
   }
@@ -1004,7 +1027,7 @@ export function validateAllocationForPublish(
     }
   }
 
-  // Reject any non-Theory / Practical / Research Project subjects in context or entries
+  // Reject any non-Theory / Practical / Research Project or Inactive subjects in context
   for (const sub of contextSubjects) {
     const elig = classifyAllocationSubjectEligibility({ subject: sub });
     if (!elig.eligible) {
@@ -1013,6 +1036,13 @@ export function validateAllocationForPublish(
         subjectCode: sub.code,
         subjectName: sub.name,
         reason: elig.reason || 'Only eligible Theory subjects are permitted in Faculty Allocation.',
+      });
+    } else if (!isSubjectActiveForExamContext(sub, subjectActivations, context.academicYear)) {
+      issues.push({
+        subjectId: sub.id,
+        subjectCode: sub.code,
+        subjectName: sub.name,
+        reason: `Subject is currently marked Inactive in Subject Management for AY ${context.academicYear}. Activate it before creating new allocations.`,
       });
     }
   }
@@ -1436,7 +1466,8 @@ export function computeCarryForwardSuggestions(
 export function resolveFacultyAllocatedSubjects(
   user: AuthUser,
   subjects: Subject[],
-  allocations: SubjectAllocation[]
+  allocations: SubjectAllocation[],
+  subjectActivations: SubjectActivation[] = []
 ): FacultyPortalAccessResult {
   const publishedTheory = subjects.filter((s) => s.published && isEligibleTheorySubject(s));
   const subjectById = new Map(subjects.map((s) => [s.id, s]));
@@ -1460,6 +1491,10 @@ export function resolveFacultyAllocatedSubjects(
 
   const matchesUserAllocation = (a: SubjectAllocation): boolean => {
     if (!isPublishedActiveAllocation(a)) return false;
+    const sub = subjectById.get(a.subjectId);
+    if (!sub || !isSubjectActiveForExamContext(sub, subjectActivations, a.academicYear)) {
+      return false;
+    }
     if (userProfileId && a.facultyProfileId && a.facultyProfileId === userProfileId) return true;
     if (a.facultyUid && a.facultyUid === user.id) return true;
     if (userFacultyKey) {
@@ -1638,3 +1673,973 @@ export function parseFacultyCsv(
 
   return rows;
 }
+
+// =============================================================================
+// Phase 3 — Subject-First Allocation & Faculty-Wise Read-Only Projection Helpers
+// =============================================================================
+
+export type SubjectRowAllocationStatus = 'not_allocated' | 'draft' | 'allocated' | 'published';
+
+export interface SubjectFirstFilterSelection {
+  programme: string;
+  regulation: string;
+  academicYear: string;
+  semester: string;
+  batch?: string;
+}
+
+export interface SubjectFirstContextOptions {
+  programmes: string[];
+  regulations: string[];
+  academicYears: string[];
+  semesters: number[];
+  batches: string[];
+  effectiveBatch: string;
+  isComplete: boolean;
+  resolved: ResolvedAllocationContext | null;
+}
+
+export interface SubjectAllocationRowView {
+  subject: Subject;
+  entry: AllocationDraftEntry;
+  assignedFaculty: FacultyProfile | null;
+  assignedDisplayName: string;
+  assignedFacultyCode: string;
+  assignedDepartment: string;
+  status: SubjectRowAllocationStatus;
+  publishedAllocation: SubjectAllocation | null;
+  existingImportedAllocation: SubjectAllocation | null;
+  hasUnsavedChange: boolean;
+  hasInactiveFacultyWarning: boolean;
+  inactiveFacultyLabel: string | null;
+}
+
+export interface PreservedInactiveAllocationRow {
+  allocation: SubjectAllocation;
+  subject: Subject | null;
+  subjectCode: string;
+  subjectName: string;
+  year: number | null;
+  semester: number | null;
+  credits: number | null;
+  facultyDisplayName: string;
+  facultyCode: string;
+  facultyDepartment: string;
+  allocationStatus: 'published' | 'allocated';
+}
+
+export interface SubjectAllocationBoardSummary {
+  totalEligible: number;
+  publishedCount: number;
+  allocatedCount: number;
+  draftCount: number;
+  unallocatedCount: number;
+  assignedCount: number;
+  preservedInactiveCount: number;
+}
+
+export interface SubjectAllocationBoardState {
+  eligibleRows: SubjectAllocationRowView[];
+  preservedInactiveRows: PreservedInactiveAllocationRow[];
+  summary: SubjectAllocationBoardSummary;
+}
+
+export interface FacultyWiseAssignedSubject {
+  subjectId: string;
+  subjectCode: string;
+  subjectName: string;
+  programme: string;
+  regulation: string;
+  academicYear: string;
+  semester: number;
+  batch: string;
+  credits: number | null;
+  allocationStatus: 'published' | 'allocated' | 'draft';
+  subjectActive: boolean;
+  allocationId?: string;
+}
+
+export interface FacultyWiseSummaryRow {
+  facultyKey: string;
+  facultyProfile: FacultyProfile | null;
+  facultyName: string;
+  facultyCode: string;
+  department: string;
+  designation: string;
+  email: string;
+  activeFaculty: boolean;
+  assignedSubjects: FacultyWiseAssignedSubject[];
+  publishedCount: number;
+  allocatedCount: number;
+  draftCount: number;
+  inactiveSubjectCount: number;
+  totalCount: number;
+}
+
+function compareRegulationsNewestFirst(a: string, b: string): number {
+  const yearA = Number((a.match(/(19|20)\d{2}/) || [])[0] || 0);
+  const yearB = Number((b.match(/(19|20)\d{2}/) || [])[0] || 0);
+  if (yearA !== yearB) return yearB - yearA;
+  return a.localeCompare(b);
+}
+
+function normalizeSubjectCodeKey(raw: string | null | undefined): string {
+  return (raw || '').trim().replace(/\s+/g, '').toUpperCase();
+}
+
+function allocationMatchesAcademicContext(
+  a: SubjectAllocation,
+  sub: Subject | undefined,
+  context: ResolvedAllocationContext
+): boolean {
+  if (a.contextKey && a.contextKey === context.contextKey) return true;
+  const prog = (a.programme || sub?.programme || '').trim();
+  const reg = (a.regulation || sub?.regulation || '').trim();
+  const sem = a.semester ?? sub?.semester;
+  const ay = (a.academicYear || '').trim();
+  if (prog && prog !== context.programme) return false;
+  if (reg && reg !== context.regulation) return false;
+  if (ay && ay !== context.academicYear) return false;
+  if (sem !== undefined && sem !== context.semester) return false;
+  const aBatch = (a.batch || 'Regular').trim().toLowerCase();
+  const cBatch = (context.batch || 'Regular').trim().toLowerCase();
+  return aBatch === cBatch;
+}
+
+/**
+ * Resolves dynamic 4-filter options (Programme -> Regulation -> Academic Year -> Semester)
+ * strictly from real Firestore curriculum, activation, and allocation records.
+ * Smoothly auto-resolves Batch (preferring existing batch records or 'Regular') so Admin
+ * never hits an unnecessary blocking step while preserving full multi-batch compatibility.
+ */
+export function resolveSubjectFirstContextOptions(
+  dataset: {
+    academicYears?: AcademicYearRecord[];
+    batches: CurriculumBatch[];
+    subjects: Subject[];
+    subjectActivations?: SubjectActivation[];
+    allocations: SubjectAllocation[];
+    allocationDrafts: AllocationDraft[];
+    allocationHistory: AllocationHistoryRecord[];
+  },
+  selected: SubjectFirstFilterSelection
+): SubjectFirstContextOptions {
+  const publishedTheory = dataset.subjects.filter(
+    (s) => s.published && isEligibleTheorySubject(s)
+  );
+  const subjectById = new Map(dataset.subjects.map((s) => [s.id, s]));
+
+  // 1. Programmes
+  const progSet = new Set<string>();
+  for (const s of publishedTheory) if (s.programme?.trim()) progSet.add(s.programme.trim());
+  for (const b of dataset.batches) if (b.programme?.trim()) progSet.add(b.programme.trim());
+  for (const a of dataset.allocations) {
+    const sub = subjectById.get(a.subjectId);
+    const p = (a.programme || sub?.programme || '').trim();
+    if (p && classifyAllocationRecordEligibility(a, sub).eligible) progSet.add(p);
+  }
+  for (const d of dataset.allocationDrafts) if (d.programme?.trim()) progSet.add(d.programme.trim());
+  for (const h of dataset.allocationHistory) {
+    if (!h.contextKey.startsWith('audit_') && h.programme?.trim()) progSet.add(h.programme.trim());
+  }
+  const programmes = Array.from(progSet).sort((a, b) => a.localeCompare(b));
+  const effProg = selected.programme && programmes.includes(selected.programme) ? selected.programme : '';
+
+  // 2. Regulations (newest first, e.g. PCI 2026 before older PCI regulations)
+  const regSet = new Set<string>();
+  if (effProg) {
+    for (const s of publishedTheory) {
+      if (s.programme === effProg && s.regulation?.trim()) regSet.add(s.regulation.trim());
+    }
+    for (const b of dataset.batches) {
+      if (b.programme === effProg && b.regulation?.trim()) regSet.add(b.regulation.trim());
+    }
+    for (const a of dataset.allocations) {
+      const sub = subjectById.get(a.subjectId);
+      const p = (a.programme || sub?.programme || '').trim();
+      const r = (a.regulation || sub?.regulation || '').trim();
+      if (p === effProg && r && classifyAllocationRecordEligibility(a, sub).eligible) {
+        regSet.add(r);
+      }
+    }
+    for (const d of dataset.allocationDrafts) {
+      if (d.programme === effProg && d.regulation?.trim()) regSet.add(d.regulation.trim());
+    }
+    for (const h of dataset.allocationHistory) {
+      if (!h.contextKey.startsWith('audit_') && h.programme === effProg && h.regulation?.trim()) {
+        regSet.add(h.regulation.trim());
+      }
+    }
+  }
+  const regulations = Array.from(regSet).sort(compareRegulationsNewestFirst);
+  const effReg = selected.regulation && regulations.includes(selected.regulation) ? selected.regulation : '';
+
+  // 3. Academic Years (central Academic Year Registry merged compatibly with records — independent of Regulation)
+  const extraSubjectFirstAYs: Array<string | undefined | null> = [];
+  if (effProg && effReg) {
+    for (const s of publishedTheory) {
+      if (s.programme === effProg && s.regulation === effReg && s.academicYear?.trim()) {
+        extraSubjectFirstAYs.push(s.academicYear.trim());
+      }
+    }
+    for (const act of dataset.subjectActivations ?? []) {
+      if (act.programme === effProg && act.regulation === effReg && act.academicYear?.trim()) {
+        extraSubjectFirstAYs.push(act.academicYear.trim());
+      }
+    }
+    for (const b of dataset.batches) {
+      if (b.programme === effProg && b.regulation === effReg && b.academicYear?.trim()) {
+        extraSubjectFirstAYs.push(b.academicYear.trim());
+      }
+    }
+    for (const a of dataset.allocations) {
+      const sub = subjectById.get(a.subjectId);
+      const p = (a.programme || sub?.programme || '').trim();
+      const r = (a.regulation || sub?.regulation || '').trim();
+      if (p === effProg && r === effReg && a.academicYear?.trim()) {
+        extraSubjectFirstAYs.push(a.academicYear.trim());
+      }
+    }
+    for (const d of dataset.allocationDrafts) {
+      if (d.programme === effProg && d.regulation === effReg && d.academicYear?.trim()) {
+        extraSubjectFirstAYs.push(d.academicYear.trim());
+      }
+    }
+    for (const h of dataset.allocationHistory) {
+      if (
+        !h.contextKey.startsWith('audit_') &&
+        h.programme === effProg &&
+        h.regulation === effReg &&
+        h.academicYear?.trim()
+      ) {
+        extraSubjectFirstAYs.push(h.academicYear.trim());
+      }
+    }
+  }
+  const academicYears =
+    effProg && effReg
+      ? resolveAcademicYearValueList({
+          registry: dataset.academicYears,
+          extraValues: extraSubjectFirstAYs,
+          includeInactive: true,
+          preserveValue: selected.academicYear || null,
+        })
+      : [];
+  const effAY =
+    selected.academicYear && academicYears.includes(selected.academicYear)
+      ? selected.academicYear
+      : '';
+
+  // 4. Semesters
+  const semSet = new Set<number>();
+  if (effProg && effReg && effAY) {
+    for (const s of publishedTheory) {
+      if (s.programme === effProg && s.regulation === effReg && s.academicYear === effAY) {
+        semSet.add(s.semester);
+      }
+    }
+    if (semSet.size === 0) {
+      for (const s of publishedTheory) {
+        if (s.programme === effProg && s.regulation === effReg) {
+          semSet.add(s.semester);
+        }
+      }
+    }
+    for (const d of dataset.allocationDrafts) {
+      if (d.programme === effProg && d.regulation === effReg && d.academicYear === effAY) {
+        semSet.add(d.semester);
+      }
+    }
+    for (const h of dataset.allocationHistory) {
+      if (
+        !h.contextKey.startsWith('audit_') &&
+        h.programme === effProg &&
+        h.regulation === effReg &&
+        h.academicYear === effAY
+      ) {
+        semSet.add(h.semester);
+      }
+    }
+  }
+  const semesters = Array.from(semSet).sort((a, b) => a - b);
+  const parsedSem = Number(selected.semester);
+  const effSemester =
+    selected.semester && Number.isInteger(parsedSem) && semesters.includes(parsedSem)
+      ? parsedSem
+      : null;
+
+  // 5. Batches (auto-resolved to existing batch or 'Regular' so 4-filter selection works immediately)
+  const batchSet = new Set<string>();
+  if (effProg && effReg && effAY) {
+    for (const a of dataset.allocations) {
+      const sub = subjectById.get(a.subjectId);
+      const p = (a.programme || sub?.programme || '').trim();
+      const r = (a.regulation || sub?.regulation || '').trim();
+      if (p === effProg && r === effReg && a.academicYear === effAY && a.batch?.trim()) {
+        batchSet.add(a.batch.trim());
+      }
+    }
+    for (const d of dataset.allocationDrafts) {
+      if (
+        d.programme === effProg &&
+        d.regulation === effReg &&
+        d.academicYear === effAY &&
+        d.batch?.trim()
+      ) {
+        batchSet.add(d.batch.trim());
+      }
+    }
+    for (const h of dataset.allocationHistory) {
+      if (
+        !h.contextKey.startsWith('audit_') &&
+        h.programme === effProg &&
+        h.regulation === effReg &&
+        h.academicYear === effAY &&
+        h.batch?.trim()
+      ) {
+        batchSet.add(h.batch.trim());
+      }
+    }
+    if (selected.batch?.trim()) {
+      batchSet.add(selected.batch.trim());
+    }
+    if (batchSet.size === 0) {
+      batchSet.add('Regular');
+    }
+  }
+  const batches = Array.from(batchSet).sort((a, b) => a.localeCompare(b));
+  const preferredBatch =
+    selected.batch?.trim() && batches.includes(selected.batch.trim())
+      ? selected.batch.trim()
+      : batches.includes('Regular')
+      ? 'Regular'
+      : batches[0] || 'Regular';
+
+  const isComplete = Boolean(effProg && effReg && effAY && effSemester !== null);
+  const resolved: ResolvedAllocationContext | null = isComplete
+    ? {
+        contextKey: buildAllocationContextKey({
+          programme: effProg,
+          regulation: effReg,
+          academicYear: effAY,
+          batch: preferredBatch,
+          semester: effSemester!,
+        }),
+        programme: effProg,
+        regulation: effReg,
+        academicYear: effAY,
+        batch: preferredBatch,
+        semester: effSemester!,
+        year: Math.ceil(effSemester! / 2),
+      }
+    : null;
+
+  return {
+    programmes,
+    regulations,
+    academicYears,
+    semesters,
+    batches,
+    effectiveBatch: preferredBatch,
+    isComplete,
+    resolved,
+  };
+}
+
+/**
+ * Hydrates working allocation entries for the selected context from:
+ * 1) Saved AllocationDraft (if present)
+ * 2) Published active allocations in this context
+ * 3) Existing verified/imported allocations in this context (with assigned faculty)
+ * 4) Unallocated blank row
+ */
+export function buildWorkingAllocationEntriesWithExisting(
+  contextSubjects: Subject[],
+  draft: AllocationDraft | null,
+  contextAllocations: SubjectAllocation[],
+  facultyProfiles: FacultyProfile[]
+): AllocationDraftEntry[] {
+  const publishedForContext = contextAllocations.filter(isPublishedActiveAllocation);
+  const baseEntries = buildWorkingAllocationEntries(
+    contextSubjects,
+    draft,
+    publishedForContext,
+    facultyProfiles
+  );
+
+  // If no draft and no published allocation for a subject, hydrate from verified imported allocation if one exists
+  const draftSubjectIds = new Set((draft?.entries ?? []).map((e) => e.subjectId));
+  const publishedSubjectIds = new Set(publishedForContext.map((a) => a.subjectId));
+
+  const importedBySubId = new Map<string, SubjectAllocation>();
+  const importedByCode = new Map<string, SubjectAllocation>();
+  for (const alloc of contextAllocations) {
+    if (isPublishedActiveAllocation(alloc)) continue;
+    if (alloc.allocationStatus === 'revoked' || alloc.allocationStatus === 'not_allocated') {
+      continue;
+    }
+    const hasAssignedFaculty = Boolean(
+      alloc.facultyProfileId || alloc.facultyCode || alloc.facultyEmail || alloc.facultyUsername
+    );
+    if (!hasAssignedFaculty) continue;
+    if (alloc.subjectId && !importedBySubId.has(alloc.subjectId)) {
+      importedBySubId.set(alloc.subjectId, alloc);
+    }
+    const codeKey = normalizeSubjectCodeKey(alloc.subjectCode);
+    if (codeKey && !importedByCode.has(codeKey)) {
+      importedByCode.set(codeKey, alloc);
+    }
+  }
+
+  return baseEntries.map((entry) => {
+    if (
+      draftSubjectIds.has(entry.subjectId) ||
+      publishedSubjectIds.has(entry.subjectId) ||
+      entry.facultyProfileId
+    ) {
+      return entry;
+    }
+
+    const imp =
+      importedBySubId.get(entry.subjectId) ??
+      importedByCode.get(normalizeSubjectCodeKey(entry.subjectCode)) ??
+      null;
+    if (!imp) return entry;
+
+    const matchedFaculty = findFacultyProfileMatch(facultyProfiles, {
+      facultyProfileId: imp.facultyProfileId,
+      facultyUid: imp.facultyUid,
+      facultyCode: imp.facultyCode,
+      facultyEmail: imp.facultyEmail,
+      facultyUsername: imp.facultyUsername,
+    });
+    if (!matchedFaculty) return entry;
+
+    const canonicalCode = normalizeFacultyId(matchedFaculty.facultyCode || imp.facultyCode);
+    const isInactive = !matchedFaculty.active;
+
+    return {
+      ...entry,
+      facultyProfileId: isInactive ? null : matchedFaculty.id,
+      facultyCode: isInactive ? '' : canonicalCode,
+      facultyUid: isInactive
+        ? ''
+        : buildDeterministicFacultyUid(canonicalCode || matchedFaculty.username, matchedFaculty.authUid),
+      facultyEmail: isInactive ? '' : matchedFaculty.email,
+      facultyUsername: isInactive ? '' : canonicalCode || matchedFaculty.username,
+      facultyDisplayName: isInactive ? '' : matchedFaculty.fullName,
+      source: 'manual',
+      inactiveFacultyFlag: isInactive,
+      inactiveFacultyLabel: isInactive
+        ? formatFacultyDisplayWithId(matchedFaculty.fullName, canonicalCode, matchedFaculty.username)
+        : null,
+    };
+  });
+}
+
+/**
+ * Builds the Subject-First Allocation Board state:
+ * - `eligibleRows`: strictly Active published Theory subjects in context with deterministic status
+ *   ('not_allocated' | 'draft' | 'allocated' | 'published').
+ * - `preservedInactiveRows`: existing allocations in this context whose subject is currently
+ *   marked Inactive in Subject Management (preserved read-only, excluded from new allocations).
+ */
+export function resolveSubjectAllocationBoardState(params: {
+  context: ResolvedAllocationContext;
+  subjects: Subject[];
+  subjectActivations: SubjectActivation[];
+  allocations: SubjectAllocation[];
+  allocationDraft: AllocationDraft | null;
+  workingEntries: AllocationDraftEntry[];
+  facultyProfiles: FacultyProfile[];
+}): SubjectAllocationBoardState {
+  const {
+    context,
+    subjects,
+    subjectActivations,
+    allocations,
+    allocationDraft,
+    workingEntries,
+    facultyProfiles,
+  } = params;
+
+  const subjectById = new Map(subjects.map((s) => [s.id, s]));
+  const facultyById = new Map(facultyProfiles.map((f) => [f.id, f]));
+
+  const eligibleSubjects = getSubjectsForAllocationContext(
+    subjects,
+    context,
+    subjectActivations
+  );
+  const eligibleSubjectIdSet = new Set(eligibleSubjects.map((s) => s.id));
+
+  // All non-revoked eligible Theory allocations matching this context
+  const contextAllocs = allocations.filter((a) => {
+    if (a.allocationStatus === 'revoked') return false;
+    const sub = subjectById.get(a.subjectId);
+    if (!classifyAllocationRecordEligibility(a, sub).eligible) return false;
+    return allocationMatchesAcademicContext(a, sub, context);
+  });
+
+  const publishedBySubId = new Map<string, SubjectAllocation>();
+  const importedBySubId = new Map<string, SubjectAllocation>();
+  const importedByCode = new Map<string, SubjectAllocation>();
+  for (const a of contextAllocs) {
+    if (isPublishedActiveAllocation(a)) {
+      publishedBySubId.set(a.subjectId, a);
+    } else if (a.allocationStatus !== 'not_allocated') {
+      if (a.subjectId) importedBySubId.set(a.subjectId, a);
+      const ck = normalizeSubjectCodeKey(a.subjectCode);
+      if (ck) importedByCode.set(ck, a);
+    }
+  }
+
+  const draftEntryBySubId = new Map((allocationDraft?.entries ?? []).map((e) => [e.subjectId, e]));
+  const workingBySubId = new Map(workingEntries.map((e) => [e.subjectId, e]));
+
+  const eligibleRows: SubjectAllocationRowView[] = eligibleSubjects.map((sub) => {
+    const pub = publishedBySubId.get(sub.id) ?? null;
+    const imp =
+      importedBySubId.get(sub.id) ??
+      importedByCode.get(normalizeSubjectCodeKey(sub.code)) ??
+      null;
+    const savedDraftEntry = draftEntryBySubId.get(sub.id) ?? null;
+    const entry: AllocationDraftEntry =
+      workingBySubId.get(sub.id) ?? {
+        subjectId: sub.id,
+        subjectCode: sub.code,
+        subjectName: sub.name,
+        year: sub.year,
+        semester: sub.semester,
+        credits: sub.credits,
+        facultyProfileId: null,
+        facultyCode: '',
+        facultyUid: '',
+        facultyEmail: '',
+        facultyUsername: '',
+        facultyDisplayName: '',
+        source: 'manual',
+        inactiveFacultyFlag: false,
+        inactiveFacultyLabel: null,
+      };
+
+    const assignedFaculty = entry.facultyProfileId
+      ? facultyById.get(entry.facultyProfileId) ??
+        findFacultyProfileMatch(facultyProfiles, {
+          facultyProfileId: entry.facultyProfileId,
+          facultyCode: entry.facultyCode,
+          facultyEmail: entry.facultyEmail,
+          facultyUsername: entry.facultyUsername,
+        })
+      : null;
+
+    const hasAssignment = Boolean(entry.facultyProfileId || entry.facultyCode);
+
+    // Compare against saved persisted baseline (saved draft if present, else published, else imported)
+    const baselineFacultyId = savedDraftEntry
+      ? savedDraftEntry.facultyProfileId ?? null
+      : pub
+      ? findFacultyProfileMatch(facultyProfiles, {
+          facultyProfileId: pub.facultyProfileId,
+          facultyCode: pub.facultyCode,
+          facultyEmail: pub.facultyEmail,
+          facultyUsername: pub.facultyUsername,
+        })?.id ?? pub.facultyProfileId ?? null
+      : imp
+      ? findFacultyProfileMatch(facultyProfiles, {
+          facultyProfileId: imp.facultyProfileId,
+          facultyCode: imp.facultyCode,
+          facultyEmail: imp.facultyEmail,
+          facultyUsername: imp.facultyUsername,
+        })?.id ?? imp.facultyProfileId ?? null
+      : null;
+    const hasUnsavedChange = (entry.facultyProfileId ?? null) !== baselineFacultyId;
+
+    const pubFacultyId = pub
+      ? findFacultyProfileMatch(facultyProfiles, {
+          facultyProfileId: pub.facultyProfileId,
+          facultyCode: pub.facultyCode,
+          facultyEmail: pub.facultyEmail,
+          facultyUsername: pub.facultyUsername,
+        })?.id ?? pub.facultyProfileId ?? null
+      : null;
+
+    const impFacultyId = imp
+      ? findFacultyProfileMatch(facultyProfiles, {
+          facultyProfileId: imp.facultyProfileId,
+          facultyCode: imp.facultyCode,
+          facultyEmail: imp.facultyEmail,
+          facultyUsername: imp.facultyUsername,
+        })?.id ?? imp.facultyProfileId ?? null
+      : null;
+
+    let status: SubjectRowAllocationStatus;
+    if (!hasAssignment) {
+      status = 'not_allocated';
+    } else if (
+      pub &&
+      !savedDraftEntry &&
+      !hasUnsavedChange &&
+      (entry.facultyProfileId ?? null) === pubFacultyId
+    ) {
+      status = 'published';
+    } else if (savedDraftEntry || hasUnsavedChange) {
+      status = 'draft';
+    } else if (imp && (entry.facultyProfileId ?? null) === impFacultyId) {
+      status = 'allocated';
+    } else {
+      status = 'draft';
+    }
+
+    return {
+      subject: sub,
+      entry,
+      assignedFaculty,
+      assignedDisplayName: assignedFaculty?.fullName || entry.facultyDisplayName || '',
+      assignedFacultyCode: normalizeFacultyId(assignedFaculty?.facultyCode || entry.facultyCode),
+      assignedDepartment: assignedFaculty?.department || '',
+      status,
+      publishedAllocation: pub,
+      existingImportedAllocation: imp,
+      hasUnsavedChange,
+      hasInactiveFacultyWarning: Boolean(
+        entry.inactiveFacultyFlag || (assignedFaculty && !assignedFaculty.active)
+      ),
+      inactiveFacultyLabel:
+        entry.inactiveFacultyLabel ||
+        (assignedFaculty && !assignedFaculty.active
+          ? formatFacultyDisplayWithId(
+              assignedFaculty.fullName,
+              assignedFaculty.facultyCode,
+              assignedFaculty.username
+            )
+          : null),
+    };
+  });
+
+  // Detect preserved existing allocations in this context whose subject is currently Inactive
+  const preservedInactiveRows: PreservedInactiveAllocationRow[] = [];
+  const seenPreservedSubIds = new Set<string>();
+  for (const a of contextAllocs) {
+    if (eligibleSubjectIdSet.has(a.subjectId)) continue;
+    const sub = subjectById.get(a.subjectId) ?? null;
+    if (!sub) continue;
+    if (isSubjectActiveForExamContext(sub, subjectActivations, context.academicYear)) continue;
+    if (seenPreservedSubIds.has(sub.id)) continue;
+    seenPreservedSubIds.add(sub.id);
+
+    const fac = findFacultyProfileMatch(facultyProfiles, {
+      facultyProfileId: a.facultyProfileId,
+      facultyUid: a.facultyUid,
+      facultyCode: a.facultyCode,
+      facultyEmail: a.facultyEmail,
+      facultyUsername: a.facultyUsername,
+    });
+    preservedInactiveRows.push({
+      allocation: a,
+      subject: sub,
+      subjectCode: sub.code || a.subjectCode || '—',
+      subjectName: sub.name || a.subjectName || 'Subject',
+      year: sub.year ?? a.year ?? null,
+      semester: sub.semester ?? a.semester ?? null,
+      credits: sub.credits ?? a.credits ?? null,
+      facultyDisplayName: fac?.fullName || a.facultyDisplayName || a.sourceFacultyName || 'Assigned Faculty',
+      facultyCode: normalizeFacultyId(fac?.facultyCode || a.facultyCode || a.facultyUsername),
+      facultyDepartment: fac?.department || a.department || '',
+      allocationStatus: isPublishedActiveAllocation(a) ? 'published' : 'allocated',
+    });
+  }
+  preservedInactiveRows.sort((a, b) => a.subjectCode.localeCompare(b.subjectCode));
+
+  const publishedCount = eligibleRows.filter((r) => r.status === 'published').length;
+  const allocatedCount = eligibleRows.filter((r) => r.status === 'allocated').length;
+  const draftCount = eligibleRows.filter((r) => r.status === 'draft').length;
+  const unallocatedCount = eligibleRows.filter((r) => r.status === 'not_allocated').length;
+
+  return {
+    eligibleRows,
+    preservedInactiveRows,
+    summary: {
+      totalEligible: eligibleRows.length,
+      publishedCount,
+      allocatedCount,
+      draftCount,
+      unallocatedCount,
+      assignedCount: eligibleRows.length - unallocatedCount,
+      preservedInactiveCount: preservedInactiveRows.length,
+    },
+  };
+}
+
+/**
+ * Searches Faculty Master profiles by Faculty Name, Faculty ID, Department, Designation, or Email
+ * for the dedicated Subject Allocation modal.
+ */
+export function searchFacultyMasterForAssignment(
+  facultyProfiles: FacultyProfile[],
+  query: string,
+  includeProfileId?: string | null
+): FacultyProfile[] {
+  const q = query.trim().toLowerCase();
+  const eligible = facultyProfiles.filter(
+    (f) => f.active || (includeProfileId && f.id === includeProfileId)
+  );
+  const filtered = q
+    ? eligible.filter((f) => {
+        const hay = [f.fullName, f.facultyCode, f.username, f.department, f.designation, f.email]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        return hay.includes(q);
+      })
+    : eligible;
+
+  return filtered.sort((a, b) => {
+    if (a.active !== b.active) return a.active ? -1 : 1;
+    if (q) {
+      const aCode = normalizeFacultyId(a.facultyCode).toLowerCase();
+      const bCode = normalizeFacultyId(b.facultyCode).toLowerCase();
+      const aExact = aCode === q || a.fullName.toLowerCase().startsWith(q) ? 0 : 1;
+      const bExact = bCode === q || b.fullName.toLowerCase().startsWith(q) ? 0 : 1;
+      if (aExact !== bExact) return aExact - bExact;
+    }
+    return a.fullName.localeCompare(b.fullName);
+  });
+}
+
+/**
+ * Builds a read-oriented Faculty-wise secondary view derived directly from existing
+ * `/allocations` and `/allocationDrafts` records without creating duplicate records.
+ */
+export function buildFacultyWiseAllocationSummaries(params: {
+  facultyProfiles: FacultyProfile[];
+  allocations: SubjectAllocation[];
+  allocationDrafts: AllocationDraft[];
+  subjects: Subject[];
+  subjectActivations: SubjectActivation[];
+  filters?: {
+    programme?: string;
+    regulation?: string;
+    academicYear?: string;
+    semester?: string;
+    department?: string;
+    searchQuery?: string;
+  };
+}): FacultyWiseSummaryRow[] {
+  const {
+    facultyProfiles,
+    allocations,
+    allocationDrafts,
+    subjects,
+    subjectActivations,
+    filters = {},
+  } = params;
+
+  const subjectById = new Map(subjects.map((s) => [s.id, s]));
+  const buckets = new Map<string, FacultyWiseSummaryRow>();
+
+  const ensureBucket = (
+    profile: FacultyProfile | null,
+    fallback: { name?: string | null; code?: string | null; email?: string | null; dept?: string | null }
+  ): FacultyWiseSummaryRow => {
+    const code = normalizeFacultyId(profile?.facultyCode || fallback.code || '');
+    const key = profile?.id || (code ? `code:${facultyIdKey(code)}` : `name:${(fallback.name || 'unknown').toLowerCase()}`);
+    const existing = buckets.get(key);
+    if (existing) return existing;
+    const created: FacultyWiseSummaryRow = {
+      facultyKey: key,
+      facultyProfile: profile,
+      facultyName: profile?.fullName || (fallback.name || '').trim() || code || 'Unresolved Faculty',
+      facultyCode: code,
+      department: profile?.department || (fallback.dept || '').trim() || '—',
+      designation: profile?.designation || '',
+      email: profile?.email || (fallback.email || '').trim() || '',
+      activeFaculty: profile ? profile.active : true,
+      assignedSubjects: [],
+      publishedCount: 0,
+      allocatedCount: 0,
+      draftCount: 0,
+      inactiveSubjectCount: 0,
+      totalCount: 0,
+    };
+    buckets.set(key, created);
+    return created;
+  };
+
+  // Deduplicate subject assignments per (facultyKey, contextKey/subjectId) preferring Draft override -> Published -> Allocated
+  const seenAssignmentKeys = new Set<string>();
+
+  const passesContextFilters = (item: {
+    programme: string;
+    regulation: string;
+    academicYear: string;
+    semester: number;
+  }): boolean => {
+    if (filters.programme && filters.programme !== 'ALL' && item.programme !== filters.programme) {
+      return false;
+    }
+    if (filters.regulation && filters.regulation !== 'ALL' && item.regulation !== filters.regulation) {
+      return false;
+    }
+    if (
+      filters.academicYear &&
+      filters.academicYear !== 'ALL' &&
+      !academicYearMatches(item.academicYear, filters.academicYear)
+    ) {
+      return false;
+    }
+    if (
+      filters.semester &&
+      filters.semester !== 'ALL' &&
+      String(item.semester) !== filters.semester
+    ) {
+      return false;
+    }
+    return true;
+  };
+
+  // 1. Existing /allocations records (published & verified imported — exclude revoked/not_allocated)
+  for (const a of allocations) {
+    if (a.allocationStatus === 'revoked' || a.allocationStatus === 'not_allocated') continue;
+    const sub = subjectById.get(a.subjectId);
+    if (!classifyAllocationRecordEligibility(a, sub).eligible) continue;
+
+    const hasAssignedFaculty = Boolean(
+      a.facultyProfileId || a.facultyCode || a.facultyEmail || a.facultyUsername || a.facultyDisplayName
+    );
+    if (!hasAssignedFaculty) continue;
+
+    const programme = (a.programme || sub?.programme || '').trim() || '—';
+    const regulation = (a.regulation || sub?.regulation || '').trim() || '—';
+    const academicYear = (a.academicYear || sub?.academicYear || '').trim() || '—';
+    const semester = a.semester ?? sub?.semester ?? 0;
+    const batch = (a.batch || 'Regular').trim();
+
+    if (!passesContextFilters({ programme, regulation, academicYear, semester })) continue;
+
+    const profile = findFacultyProfileMatch(facultyProfiles, {
+      facultyProfileId: a.facultyProfileId,
+      facultyUid: a.facultyUid,
+      facultyCode: a.facultyCode,
+      facultyEmail: a.facultyEmail,
+      facultyUsername: a.facultyUsername,
+    });
+    const bucket = ensureBucket(profile, {
+      name: a.facultyDisplayName || a.sourceFacultyName,
+      code: a.facultyCode || a.facultyUsername,
+      email: a.facultyEmail || a.sourceFacultyEmail,
+      dept: a.department,
+    });
+
+    const dedupeKey = `${bucket.facultyKey}::${programme}::${regulation}::${academicYear}::${batch}::${semester}::${a.subjectId || normalizeSubjectCodeKey(a.subjectCode)}`;
+    if (seenAssignmentKeys.has(dedupeKey)) continue;
+    seenAssignmentKeys.add(dedupeKey);
+
+    const subjectActive = sub
+      ? isSubjectActiveForExamContext(sub, subjectActivations, academicYear)
+      : true;
+    const status: 'published' | 'allocated' = isPublishedActiveAllocation(a)
+      ? 'published'
+      : 'allocated';
+
+    bucket.assignedSubjects.push({
+      subjectId: a.subjectId,
+      subjectCode: sub?.code || a.subjectCode || '—',
+      subjectName: sub?.name || a.subjectName || 'Subject',
+      programme,
+      regulation,
+      academicYear,
+      semester,
+      batch,
+      credits: sub?.credits ?? a.credits ?? null,
+      allocationStatus: status,
+      subjectActive,
+      allocationId: a.id,
+    });
+  }
+
+  // 2. Saved AllocationDraft entries (unpublished drafts — tagged clearly as 'draft')
+  for (const draft of allocationDrafts) {
+    const programme = draft.programme;
+    const regulation = draft.regulation;
+    const academicYear = draft.academicYear;
+    const semester = draft.semester;
+    const batch = draft.batch || 'Regular';
+    if (!passesContextFilters({ programme, regulation, academicYear, semester })) continue;
+
+    for (const entry of draft.entries) {
+      if (!entry.facultyProfileId && !entry.facultyCode) continue;
+      const sub = subjectById.get(entry.subjectId);
+      if (sub && !isEligibleTheorySubject(sub)) continue;
+
+      const profile = findFacultyProfileMatch(facultyProfiles, {
+        facultyProfileId: entry.facultyProfileId,
+        facultyUid: entry.facultyUid,
+        facultyCode: entry.facultyCode,
+        facultyEmail: entry.facultyEmail,
+        facultyUsername: entry.facultyUsername,
+      });
+      const bucket = ensureBucket(profile, {
+        name: entry.facultyDisplayName,
+        code: entry.facultyCode || entry.facultyUsername,
+        email: entry.facultyEmail,
+      });
+
+      const dedupeKey = `${bucket.facultyKey}::${programme}::${regulation}::${academicYear}::${batch}::${semester}::${entry.subjectId}`;
+      if (seenAssignmentKeys.has(dedupeKey)) continue;
+      seenAssignmentKeys.add(dedupeKey);
+
+      const subjectActive = sub
+        ? isSubjectActiveForExamContext(sub, subjectActivations, academicYear)
+        : true;
+
+      bucket.assignedSubjects.push({
+        subjectId: entry.subjectId,
+        subjectCode: sub?.code || entry.subjectCode,
+        subjectName: sub?.name || entry.subjectName,
+        programme,
+        regulation,
+        academicYear,
+        semester,
+        batch,
+        credits: sub?.credits ?? entry.credits ?? null,
+        allocationStatus: 'draft',
+        subjectActive,
+      });
+    }
+  }
+
+  const deptFilter = (filters.department || '').trim();
+  const q = (filters.searchQuery || '').trim().toLowerCase();
+
+  const rows: FacultyWiseSummaryRow[] = [];
+  for (const row of buckets.values()) {
+    if (row.assignedSubjects.length === 0) continue;
+    if (deptFilter && deptFilter !== 'ALL' && row.department !== deptFilter) continue;
+    if (q) {
+      const subjectText = row.assignedSubjects
+        .map((s) => `${s.subjectCode} ${s.subjectName}`)
+        .join(' ');
+      const hay = `${row.facultyName} ${row.facultyCode} ${row.department} ${row.email} ${subjectText}`.toLowerCase();
+      if (!hay.includes(q)) continue;
+    }
+
+    row.assignedSubjects.sort(
+      (a, b) =>
+        b.academicYear.localeCompare(a.academicYear) ||
+        a.semester - b.semester ||
+        a.subjectCode.localeCompare(b.subjectCode)
+    );
+    row.publishedCount = row.assignedSubjects.filter((s) => s.allocationStatus === 'published').length;
+    row.allocatedCount = row.assignedSubjects.filter((s) => s.allocationStatus === 'allocated').length;
+    row.draftCount = row.assignedSubjects.filter((s) => s.allocationStatus === 'draft').length;
+    row.inactiveSubjectCount = row.assignedSubjects.filter((s) => !s.subjectActive).length;
+    row.totalCount = row.assignedSubjects.length;
+    rows.push(row);
+  }
+
+  return rows.sort(
+    (a, b) => b.totalCount - a.totalCount || a.facultyName.localeCompare(b.facultyName)
+  );
+}
+

@@ -1,5 +1,6 @@
 import { DEFAULT_SETTINGS } from '../rules/pci2026';
 import type {
+  AcademicYearRecord,
   AllocationDraft,
   AllocationHistoryRecord,
   CurriculumBatch,
@@ -11,6 +12,7 @@ import type {
   PendingSyncMutation,
   QuestionRecord,
   Subject,
+  SubjectActivation,
   SubjectAllocation,
   SubmittedPaper,
 } from '../types/exam';
@@ -24,11 +26,13 @@ import type {
  */
 
 const DB_NAME = 'SRMCOP_ExamSuite_DB';
-const DB_VERSION = 5;
+const DB_VERSION = 7;
 
 const STORES = {
+  academicYears: 'academicYears',
   curriculumBatches: 'curriculumBatches',
   subjects: 'subjects',
+  subjectActivations: 'subjectActivations',
   facultyProfiles: 'facultyProfiles',
   allocations: 'allocations',
   allocationDrafts: 'allocationDrafts',
@@ -50,8 +54,10 @@ export interface ExamSuiteBackup {
   application: 'SRMCOP ExamSuite';
   programmes?: string[];
   regulations?: string[];
+  academicYears?: AcademicYearRecord[];
   curriculumBatches: CurriculumBatch[];
   subjects: Subject[];
+  subjectActivations?: SubjectActivation[];
   facultyProfiles?: FacultyProfile[];
   allocations?: SubjectAllocation[];
   allocationDrafts?: AllocationDraft[];
@@ -71,8 +77,10 @@ function openDatabase(): Promise<IDBDatabase> {
     request.onupgradeneeded = () => {
       const db = request.result;
       const names: StoreName[] = [
+        STORES.academicYears,
         STORES.curriculumBatches,
         STORES.subjects,
+        STORES.subjectActivations,
         STORES.facultyProfiles,
         STORES.allocations,
         STORES.allocationDrafts,
@@ -176,6 +184,16 @@ export function generateId(prefix: string): string {
 }
 
 export const examRepository = {
+  // Central Academic Year Registry
+  listAcademicYears: () =>
+    getAllFromStore<AcademicYearRecord>(STORES.academicYears).then((list) =>
+      list.sort((a, b) => b.startYear - a.startYear || b.canonicalKey.localeCompare(a.canonicalKey))
+    ),
+  saveAcademicYear: (record: AcademicYearRecord) => putInStore(STORES.academicYears, record),
+  saveAcademicYearsBulk: (records: AcademicYearRecord[]) =>
+    putManyInStore(STORES.academicYears, records),
+  deleteAcademicYear: (id: string) => deleteFromStore(STORES.academicYears, id),
+
   // Curriculum Batches
   listBatches: () =>
     getAllFromStore<CurriculumBatch>(STORES.curriculumBatches).then((list) =>
@@ -196,6 +214,17 @@ export const examRepository = {
   saveSubject: (subject: Subject) => putInStore(STORES.subjects, subject),
   saveSubjectsBulk: (subjects: Subject[]) => putManyInStore(STORES.subjects, subjects),
   deleteSubject: (id: string) => deleteFromStore(STORES.subjects, id),
+
+  // Context-scoped Subject Examination Activations
+  listSubjectActivations: () =>
+    getAllFromStore<SubjectActivation>(STORES.subjectActivations).then((list) =>
+      list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    ),
+  saveSubjectActivation: (record: SubjectActivation) =>
+    putInStore(STORES.subjectActivations, record),
+  saveSubjectActivationsBulk: (records: SubjectActivation[]) =>
+    putManyInStore(STORES.subjectActivations, records),
+  deleteSubjectActivation: (id: string) => deleteFromStore(STORES.subjectActivations, id),
 
   // Faculty Master Profiles
   listFacultyProfiles: () =>
@@ -313,8 +342,10 @@ export const examRepository = {
   // Full backup & maintenance
   exportBackup: async (): Promise<ExamSuiteBackup> => {
     const [
+      academicYears,
       curriculumBatches,
       subjects,
+      subjectActivations,
       facultyProfiles,
       allocations,
       allocationDrafts,
@@ -324,8 +355,10 @@ export const examRepository = {
       submissions,
       settings,
     ] = await Promise.all([
+      examRepository.listAcademicYears(),
       examRepository.listBatches(),
       examRepository.listSubjects(),
+      examRepository.listSubjectActivations(),
       examRepository.listFacultyProfiles(),
       examRepository.listAllocations(),
       examRepository.listAllocationDrafts(),
@@ -342,8 +375,10 @@ export const examRepository = {
       application: 'SRMCOP ExamSuite',
       programmes: Array.from(new Set(subjects.map((s) => s.programme).filter(Boolean))),
       regulations: Array.from(new Set(subjects.map((s) => s.regulation).filter(Boolean))),
+      academicYears,
       curriculumBatches,
       subjects,
+      subjectActivations,
       facultyProfiles,
       allocations,
       allocationDrafts,
@@ -358,6 +393,7 @@ export const examRepository = {
   importBackup: async (backup: ExamSuiteBackup, replaceExisting: boolean): Promise<void> => {
     if (replaceExisting) {
       await Promise.all([
+        clearStore(STORES.academicYears),
         clearStore(STORES.curriculumBatches),
         clearStore(STORES.subjects),
         clearStore(STORES.facultyProfiles),
@@ -369,11 +405,17 @@ export const examRepository = {
         clearStore(STORES.submissions),
       ]);
     }
+    if (Array.isArray(backup.academicYears)) {
+      await putManyInStore(STORES.academicYears, backup.academicYears);
+    }
     if (Array.isArray(backup.curriculumBatches)) {
       await putManyInStore(STORES.curriculumBatches, backup.curriculumBatches);
     }
     if (Array.isArray(backup.subjects)) {
       await putManyInStore(STORES.subjects, backup.subjects);
+    }
+    if (Array.isArray(backup.subjectActivations)) {
+      await putManyInStore(STORES.subjectActivations, backup.subjectActivations);
     }
     if (Array.isArray(backup.facultyProfiles)) {
       await putManyInStore(STORES.facultyProfiles, backup.facultyProfiles);
@@ -405,6 +447,7 @@ export const examRepository = {
     await Promise.all([
       clearStore(STORES.curriculumBatches),
       clearStore(STORES.subjects),
+      clearStore(STORES.subjectActivations),
       clearStore(STORES.facultyProfiles),
       clearStore(STORES.allocations),
       clearStore(STORES.allocationDrafts),
