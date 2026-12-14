@@ -2,6 +2,13 @@ import ExcelJS from 'exceljs';
 import { computeIncompleteSubjectFields } from '../rules/pci2026';
 import type { Subject, SubjectActivation } from '../types/exam';
 import {
+  academicYearMatches,
+  batchMatches,
+  getSemesterPeriodInfo,
+  normalizeAcademicYearKey,
+  normalizeBatchKey,
+} from './academicYearRegistry';
+import {
   detectPracticalOrNonTheorySubject,
   normalizeCodeKey,
   normalizeContextText,
@@ -26,18 +33,55 @@ function shortHash(input: string): string {
   return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
+function activationAcademicYearMatches(
+  a: string | undefined | null,
+  b: string | undefined | null
+): boolean {
+  if (academicYearMatches(a, b)) return true;
+  const normA = normalizeContextText(a || '');
+  const normB = normalizeContextText(b || '');
+  return Boolean(normA && normB && normA === normB);
+}
+
 /**
  * Deterministic Firestore document ID for a SubjectActivation record scoped strictly to
- * (subjectId + programme + regulation + academicYear + semester).
- * Guarantees repeated status toggles update the exact same document without duplicates.
+ * (subjectId + programme + regulation + academicYear + batch + semester).
+ *
+ * - When `batch` is provided (standard batch-scoped activation), the ID includes the
+ *   canonical batch segment and hash so toggling Batch A never overwrites Batch B or
+ *   any legacy batch-less document.
+ * - When `batch` is omitted/empty, the legacy ID format is preserved for backward compatibility.
  */
 export function buildSubjectActivationDocId(params: {
   subjectId: string;
   programme: string;
   regulation: string;
   academicYear: string;
+  batch?: string;
   semester: number;
 }): string {
+  const cleanBatch = (params.batch || '').trim();
+  const normAy =
+    normalizeAcademicYearKey(params.academicYear) || normalizeContextText(params.academicYear);
+
+  if (cleanBatch) {
+    const normBatch = normalizeBatchKey(cleanBatch);
+    const canonical = [
+      params.subjectId.trim(),
+      normalizeContextText(params.programme),
+      normalizeContextText(params.regulation),
+      normAy,
+      `batch_${normBatch}`,
+      `sem_${params.semester}`,
+    ].join('|');
+
+    const subSeg = sanitizeIdSegment(params.subjectId, 24);
+    const aySeg = sanitizeIdSegment(normAy, 14);
+    const batchSeg = sanitizeIdSegment(normBatch, 18);
+    const hash = shortHash(canonical);
+    return `act_${subSeg}_${aySeg}_b_${batchSeg}_s${params.semester}_${hash}`.slice(0, 120);
+  }
+
   const canonical = [
     params.subjectId.trim(),
     normalizeContextText(params.programme),
@@ -64,6 +108,7 @@ export function sanitizeSubjectActivationForFirestore(
     8,
     Math.max(1, Math.round(Number(record.semester) || 1))
   ) as SubjectActivation['semester'];
+  const cleanBatch = record.batch ? record.batch.trim().slice(0, 80) : '';
 
   const sanitized: SubjectActivation = {
     id: record.id.trim().slice(0, 128),
@@ -72,6 +117,7 @@ export function sanitizeSubjectActivationForFirestore(
     programme: record.programme.trim().slice(0, 120),
     regulation: record.regulation.trim().slice(0, 120),
     academicYear: record.academicYear.trim().slice(0, 40),
+    ...(cleanBatch ? { batch: cleanBatch } : {}),
     year: cleanYear,
     semester: cleanSemester,
     active: Boolean(record.active),
@@ -92,11 +138,12 @@ export function sanitizeSubjectActivationForFirestore(
 export function buildSubjectActivationRecord(params: {
   subject: Subject;
   academicYear: string;
+  batch?: string;
   active: boolean;
   updatedBy: string;
   notes?: string;
 }): SubjectActivation {
-  const { subject, academicYear, active, updatedBy, notes } = params;
+  const { subject, academicYear, batch, active, updatedBy, notes } = params;
   const nonTheoryCheck = detectPracticalOrNonTheorySubject(subject);
   if (nonTheoryCheck.isPractical || nonTheoryCheck.isNonTheory) {
     throw new Error(
@@ -105,11 +152,13 @@ export function buildSubjectActivationRecord(params: {
   }
 
   const effectiveAcademicYear = academicYear.trim() || subject.academicYear.trim() || '2026-2027';
+  const effectiveBatch = (batch || '').trim();
   const id = buildSubjectActivationDocId({
     subjectId: subject.id,
     programme: subject.programme,
     regulation: subject.regulation,
     academicYear: effectiveAcademicYear,
+    batch: effectiveBatch || undefined,
     semester: subject.semester,
   });
 
@@ -120,6 +169,7 @@ export function buildSubjectActivationRecord(params: {
     programme: subject.programme,
     regulation: subject.regulation,
     academicYear: effectiveAcademicYear,
+    ...(effectiveBatch ? { batch: effectiveBatch } : {}),
     year: subject.year,
     semester: subject.semester,
     active,
@@ -133,66 +183,138 @@ export interface ResolvedSubjectActivation {
   active: boolean;
   isExplicit: boolean;
   record: SubjectActivation | null;
+  /**
+   * Identifies which activation scope produced this status:
+   * - 'batch': matched an explicit batch-scoped SubjectActivation document
+   * - 'legacy_unscoped': matched a pre-batch legacy document (only when caller did not specify a batch)
+   * - 'default': no explicit record for this context; published Theory subjects default to Active
+   */
+  scope: 'batch' | 'legacy_unscoped' | 'default';
+  /**
+   * Preserved legacy batch-independent activation record (if one exists for the same
+   * subject + programme + regulation + academicYear + semester without a `batch` field).
+   * Surfaced strictly for informational visibility; NEVER silently applied across batches.
+   */
+  legacyUnscopedRecord: SubjectActivation | null;
 }
 
 /**
  * Resolves a Theory subject's examination activation status for a specific Academic Year
- * (and its programme + regulation + semester) without ever bleeding status across
- * different regulations or academic contexts.
+ * and Batch (along with its programme + regulation + semester) without ever bleeding
+ * status across different regulations, academic years, or admission batches.
  *
- * Backward-compatible default: published Theory subjects from Academic Curriculum remain
- * Active (`isExplicit: false`) until Admin explicitly sets Active/Inactive for that context.
+ * Backward-compatibility rule:
+ * - Legacy SubjectActivation documents stored without `batch` are preserved intact.
+ * - When a specific `targetBatch` is provided, ONLY batch-scoped records matching that
+ *   batch govern the status; legacy batch-independent records are NEVER silently applied
+ *   as if they governed every batch. Instead, `legacyUnscopedRecord` is exposed explicitly
+ *   so Admin can review and create a batch-specific activation when desired.
+ * - When `targetBatch` is omitted, ONLY legacy unscoped records are matched so batch-scoped
+ *   activations never bleed into unscoped lookups.
  */
 export function resolveSubjectActivationStatus(
   subject: Subject,
   activations: SubjectActivation[],
-  targetAcademicYear?: string
+  targetAcademicYear?: string,
+  targetBatch?: string
 ): ResolvedSubjectActivation {
-  const effectiveAY = normalizeContextText(targetAcademicYear || subject.academicYear);
+  const effectiveAY = (targetAcademicYear || subject.academicYear || '').trim();
+  const cleanBatch = (targetBatch || '').trim();
   const normProg = normalizeContextText(subject.programme);
   const normReg = normalizeContextText(subject.regulation);
   const normCode = normalizeCodeKey(subject.code);
 
-  // 1. Primary lookup by authoritative subjectId + academicYear + semester
-  const exactById = activations.find(
-    (a) =>
-      a.subjectId === subject.id &&
-      normalizeContextText(a.academicYear) === effectiveAY &&
-      a.semester === subject.semester
-  );
-  if (exactById) {
-    return { active: exactById.active, isExplicit: true, record: exactById };
-  }
-
-  // 2. Canonical fallback lookup by (code + programme + regulation + academicYear + semester)
-  const exactByCanonical = activations.find(
-    (a) =>
+  const matchesSubjectAndCycle = (a: SubjectActivation, byId: boolean): boolean => {
+    if (a.semester !== subject.semester) return false;
+    if (!activationAcademicYearMatches(a.academicYear, effectiveAY)) return false;
+    if (byId) {
+      return a.subjectId === subject.id;
+    }
+    return (
       normalizeCodeKey(a.subjectCode) === normCode &&
       normalizeContextText(a.programme) === normProg &&
-      normalizeContextText(a.regulation) === normReg &&
-      normalizeContextText(a.academicYear) === effectiveAY &&
-      a.semester === subject.semester
-  );
-  if (exactByCanonical) {
-    return { active: exactByCanonical.active, isExplicit: true, record: exactByCanonical };
+      normalizeContextText(a.regulation) === normReg
+    );
+  };
+
+  const legacyUnscopedRecord =
+    activations.find((a) => !a.batch?.trim() && matchesSubjectAndCycle(a, true)) ||
+    activations.find((a) => !a.batch?.trim() && matchesSubjectAndCycle(a, false)) ||
+    null;
+
+  if (cleanBatch) {
+    // 1. Strict batch-scoped lookup by subjectId + academicYear + batch + semester
+    const exactBatchById = activations.find(
+      (a) => Boolean(a.batch?.trim()) && batchMatches(a.batch, cleanBatch) && matchesSubjectAndCycle(a, true)
+    );
+    if (exactBatchById) {
+      return {
+        active: exactBatchById.active,
+        isExplicit: true,
+        record: exactBatchById,
+        scope: 'batch',
+        legacyUnscopedRecord,
+      };
+    }
+
+    // 2. Canonical fallback lookup by (code + programme + regulation + academicYear + batch + semester)
+    const exactBatchByCanonical = activations.find(
+      (a) => Boolean(a.batch?.trim()) && batchMatches(a.batch, cleanBatch) && matchesSubjectAndCycle(a, false)
+    );
+    if (exactBatchByCanonical) {
+      return {
+        active: exactBatchByCanonical.active,
+        isExplicit: true,
+        record: exactBatchByCanonical,
+        scope: 'batch',
+        legacyUnscopedRecord,
+      };
+    }
+
+    // Never silently reinterpret a legacy unscoped activation as applying to every batch
+    return {
+      active: true,
+      isExplicit: false,
+      record: null,
+      scope: 'default',
+      legacyUnscopedRecord,
+    };
   }
 
-  return { active: true, isExplicit: false, record: null };
+  // Unscoped caller (no batch specified): match legacy unscoped records only
+  if (legacyUnscopedRecord) {
+    return {
+      active: legacyUnscopedRecord.active,
+      isExplicit: true,
+      record: legacyUnscopedRecord,
+      scope: 'legacy_unscoped',
+      legacyUnscopedRecord,
+    };
+  }
+
+  return {
+    active: true,
+    isExplicit: false,
+    record: null,
+    scope: 'default',
+    legacyUnscopedRecord: null,
+  };
 }
 
 /**
  * Authoritative predicate checking whether a subject is Active for new examination workflows
- * (Faculty Subject Allotment, new paper planning) in the specified academic context.
+ * (Faculty Subject Allotment, new paper planning) in the specified academic context and batch.
  */
 export function isSubjectActiveForExamContext(
   subject: Subject | null | undefined,
   activations: SubjectActivation[],
-  targetAcademicYear?: string
+  targetAcademicYear?: string,
+  targetBatch?: string
 ): boolean {
   if (!subject || !subject.published) return false;
   const check = detectPracticalOrNonTheorySubject(subject);
   if (check.isPractical || check.isNonTheory) return false;
-  return resolveSubjectActivationStatus(subject, activations, targetAcademicYear).active;
+  return resolveSubjectActivationStatus(subject, activations, targetAcademicYear, targetBatch).active;
 }
 
 /**
@@ -234,6 +356,7 @@ export interface SubjectRegistryExportRow {
   programme: string;
   regulation: string;
   academicYear: string;
+  batch?: string;
   code: string;
   name: string;
   year: number;
@@ -262,10 +385,12 @@ export async function buildSubjectRegistryExcelBuffer(
     { header: 'Programme', key: 'programme', width: 16 },
     { header: 'Regulation', key: 'regulation', width: 16 },
     { header: 'Academic Year', key: 'academicYear', width: 15 },
+    { header: 'Batch', key: 'batch', width: 15 },
     { header: 'Subject Code', key: 'code', width: 16 },
     { header: 'Subject Name', key: 'name', width: 46 },
     { header: 'Year', key: 'year', width: 9 },
     { header: 'Semester', key: 'semester', width: 11 },
+    { header: 'Semester Period', key: 'semesterPeriod', width: 20 },
     { header: 'Credits', key: 'credits', width: 10 },
     { header: 'Curriculum Mapping Status', key: 'curriculumStatus', width: 24 },
     { header: 'Examination Status', key: 'status', width: 18 },
@@ -282,14 +407,17 @@ export async function buildSubjectRegistryExcelBuffer(
   headerRow.height = 24;
 
   for (const row of rows) {
+    const periodInfo = getSemesterPeriodInfo(row.semester);
     const added = sheet.addRow({
       programme: row.programme,
       regulation: row.regulation,
       academicYear: row.academicYear,
+      batch: row.batch || '—',
       code: row.code,
       name: row.name,
       year: row.year,
       semester: row.semester,
+      semesterPeriod: periodInfo.periodLabel,
       credits: row.credits,
       curriculumStatus: row.curriculumStatus,
       status: row.active ? 'Active' : 'Inactive',

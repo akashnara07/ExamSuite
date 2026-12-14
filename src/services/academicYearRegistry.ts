@@ -491,3 +491,259 @@ export function countAcademicYearDependencies(
       submissions,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Institutional Semester Calendar Metadata (Contextual Guidance Only)
+// ---------------------------------------------------------------------------
+// Odd semesters (I, III, V, VII, ...): June to December
+// Even semesters (II, IV, VI, VIII, ...): January to May
+//
+// IMPORTANT: Semester period month metadata is strictly informational context.
+// It MUST NEVER be used to automatically activate or deactivate subjects or
+// alter examination eligibility based on the current calendar month.
+
+export type SemesterParity = 'odd' | 'even';
+
+export interface SemesterCalendarCycle {
+  parity: SemesterParity;
+  parityLabel: 'Odd Semester' | 'Even Semester';
+  startMonth: 'June' | 'January';
+  endMonth: 'December' | 'May';
+  periodLabel: 'June to December' | 'January to May';
+  shortPeriodLabel: 'Jun–Dec' | 'Jan–May';
+}
+
+export interface SemesterPeriodInfo extends SemesterCalendarCycle {
+  semester: number;
+  roman: string;
+}
+
+export const INSTITUTIONAL_SEMESTER_CALENDAR: Readonly<
+  Record<SemesterParity, Readonly<SemesterCalendarCycle>>
+> = Object.freeze({
+  odd: Object.freeze({
+    parity: 'odd' as const,
+    parityLabel: 'Odd Semester' as const,
+    startMonth: 'June' as const,
+    endMonth: 'December' as const,
+    periodLabel: 'June to December' as const,
+    shortPeriodLabel: 'Jun–Dec' as const,
+  }),
+  even: Object.freeze({
+    parity: 'even' as const,
+    parityLabel: 'Even Semester' as const,
+    startMonth: 'January' as const,
+    endMonth: 'May' as const,
+    periodLabel: 'January to May' as const,
+    shortPeriodLabel: 'Jan–May' as const,
+  }),
+});
+
+const SEMESTER_ROMAN_MAP: Record<number, string> = {
+  1: 'I',
+  2: 'II',
+  3: 'III',
+  4: 'IV',
+  5: 'V',
+  6: 'VI',
+  7: 'VII',
+  8: 'VIII',
+  9: 'IX',
+  10: 'X',
+  11: 'XI',
+  12: 'XII',
+};
+
+export function semesterNumberToRoman(semester: number): string {
+  const rounded = Math.max(1, Math.round(Number(semester) || 1));
+  return SEMESTER_ROMAN_MAP[rounded] || String(rounded);
+}
+
+/**
+ * Returns institutional semester calendar period metadata for a given semester number.
+ * Odd semesters (1, 3, 5, 7, ...) -> June to December.
+ * Even semesters (2, 4, 6, 8, ...) -> January to May.
+ * Pure deterministic lookup — never inspects system clock or auto-toggles eligibility.
+ */
+export function getSemesterPeriodInfo(semester: number): SemesterPeriodInfo {
+  const safeSem = Math.max(1, Math.round(Number(semester) || 1));
+  const parity: SemesterParity = safeSem % 2 === 1 ? 'odd' : 'even';
+  const cycle = INSTITUTIONAL_SEMESTER_CALENDAR[parity];
+  return {
+    semester: safeSem,
+    roman: semesterNumberToRoman(safeSem),
+    ...cycle,
+  };
+}
+
+/**
+ * Formats a semester label with its institutional month period for UI display.
+ * Example (full):    "Semester I — June to December"
+ * Example (compact): "Sem I · Jun–Dec"
+ */
+export function formatSemesterWithPeriod(
+  semester: number,
+  style: 'full' | 'compact' = 'full'
+): string {
+  const info = getSemesterPeriodInfo(semester);
+  if (style === 'compact') {
+    return `Sem ${info.roman} · ${info.shortPeriodLabel}`;
+  }
+  return `Semester ${info.roman} — ${info.periodLabel}`;
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic Admission Cohort / Batch Normalization & Resolution Helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Normalizes a student admission Batch string for canonical deduplication & matching
+ * (e.g., "2026–2030", "2026-2030", and "2026 - 2030" normalize to "2026-2030")
+ * without mutating Admin's stored display label.
+ */
+export function normalizeBatchKey(raw: string | undefined | null): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  return trimmed
+    .replace(/[–—]/g, '-')
+    .replace(/\s*-\s*/g, '-')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+/**
+ * Compatible equality check between two Batch strings.
+ */
+export function batchMatches(
+  a: string | undefined | null,
+  b: string | undefined | null
+): boolean {
+  const keyA = normalizeBatchKey(a);
+  const keyB = normalizeBatchKey(b);
+  if (!keyA || !keyB) return false;
+  return keyA === keyB;
+}
+
+/**
+ * Extracts a leading 4-digit admission year if present in a batch label (e.g. "2026–2030" -> 2026)
+ * strictly for newest-cohort-first sorting. Returns 0 for non-numeric cohort labels.
+ */
+function extractBatchStartYear(label: string): number {
+  const match = /\b(20\d{2}|19\d{2})\b/.exec(label);
+  return match ? Number(match[1]) : 0;
+}
+
+/**
+ * Dynamically collects unique Batch options from live institutional records
+ * (subjectActivations, allocations, allocationDrafts, allocationHistory, submissions, drafts,
+ * plus any caller-provided extra values such as a newly entered batch).
+ * Never injects hard-coded admission batches.
+ */
+export function resolveInstitutionalBatchOptions(params: {
+  subjectActivations?: SubjectActivation[];
+  allocations?: SubjectAllocation[];
+  allocationDrafts?: AllocationDraft[];
+  allocationHistory?: Array<{ batch?: string; programme?: string; regulation?: string; academicYear?: string; contextKey?: string }>;
+  submissions?: SubmittedPaper[];
+  drafts?: DraftPaper[];
+  extraValues?: Array<string | undefined | null>;
+  programme?: string;
+  regulation?: string;
+  academicYear?: string;
+}): string[] {
+  const {
+    subjectActivations = [],
+    allocations = [],
+    allocationDrafts = [],
+    allocationHistory = [],
+    submissions = [],
+    drafts = [],
+    extraValues = [],
+    programme,
+    regulation,
+    academicYear,
+  } = params;
+
+  const normProg = (programme || '').trim().toLowerCase();
+  const normReg = (regulation || '').trim().toLowerCase();
+  const hasAy = Boolean(academicYear && academicYear.trim());
+
+  const matchesScope = (rec: {
+    programme?: string;
+    regulation?: string;
+    academicYear?: string;
+  }): boolean => {
+    if (normProg && rec.programme && rec.programme.trim().toLowerCase() !== normProg) {
+      return false;
+    }
+    if (normReg && rec.regulation && rec.regulation.trim().toLowerCase() !== normReg) {
+      return false;
+    }
+    if (hasAy && rec.academicYear && !academicYearMatches(rec.academicYear, academicYear)) {
+      return false;
+    }
+    return true;
+  };
+
+  const byKey = new Map<string, string>();
+  const addBatch = (raw: string | undefined | null) => {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return;
+    const key = normalizeBatchKey(trimmed);
+    if (!key) return;
+    if (!byKey.has(key)) {
+      byKey.set(key, trimmed);
+    }
+  };
+
+  // Context-scoped institutional records first
+  for (const act of subjectActivations) {
+    if (act.batch?.trim() && matchesScope(act)) addBatch(act.batch);
+  }
+  for (const alloc of allocations) {
+    if (alloc.batch?.trim() && matchesScope(alloc)) addBatch(alloc.batch);
+  }
+  for (const draft of allocationDrafts) {
+    if (draft.batch?.trim() && matchesScope(draft)) addBatch(draft.batch);
+  }
+  for (const hist of allocationHistory) {
+    if (hist.contextKey?.startsWith('audit_')) continue;
+    if (hist.batch?.trim() && matchesScope(hist)) addBatch(hist.batch);
+  }
+
+  // Also include institution-wide existing batches across records so newly created cohorts
+  // or prior-semester cohorts remain immediately selectable when switching Academic Year/Semester
+  for (const act of subjectActivations) {
+    if (act.batch?.trim()) addBatch(act.batch);
+  }
+  for (const alloc of allocations) {
+    if (alloc.batch?.trim()) addBatch(alloc.batch);
+  }
+  for (const draft of allocationDrafts) {
+    if (draft.batch?.trim()) addBatch(draft.batch);
+  }
+  for (const hist of allocationHistory) {
+    if (hist.contextKey?.startsWith('audit_')) continue;
+    if (hist.batch?.trim()) addBatch(hist.batch);
+  }
+  for (const sub of submissions) {
+    if (sub.batch?.trim()) addBatch(sub.batch);
+  }
+  for (const d of drafts) {
+    if (d.batch?.trim()) addBatch(d.batch);
+  }
+  for (const extra of extraValues) {
+    addBatch(extra);
+  }
+
+  return Array.from(byKey.values()).sort((a, b) => {
+    const yA = extractBatchStartYear(a);
+    const yB = extractBatchStartYear(b);
+    if (yA !== yB) {
+      // Numeric admission cohorts newest-first; non-numeric labels (e.g. "Regular") after cohorts
+      return yB - yA;
+    }
+    return a.localeCompare(b, 'en', { sensitivity: 'base', numeric: true });
+  });
+}
+

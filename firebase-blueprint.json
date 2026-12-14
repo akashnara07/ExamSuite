@@ -85,7 +85,7 @@
     },
     "SubjectActivation": {
       "title": "SubjectActivation",
-      "description": "Context-scoped examination activation status stored separately from the authoritative Academic Curriculum subject record so availability in one regulation or academic year/semester never alters another.",
+      "description": "Context-scoped examination activation status stored separately from the authoritative Academic Curriculum subject record so availability in one regulation, academic year, batch, or semester never alters another.",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
@@ -94,6 +94,7 @@
         "programme": { "type": "string", "maxLength": 120 },
         "regulation": { "type": "string", "maxLength": 120 },
         "academicYear": { "type": "string", "maxLength": 40 },
+        "batch": { "type": "string", "maxLength": 80 },
         "year": { "type": "number" },
         "semester": { "type": "number" },
         "active": { "type": "boolean" },

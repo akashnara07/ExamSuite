@@ -2808,9 +2808,10 @@ export function prepareAllInstitutionalAllocationsForPersistence(params: {
         existingImported?.academicYear ||
         matchedSubject.academicYear ||
         undefined;
+      const activationBatch = existingImported?.batch || undefined;
       const isActiveForExam =
         subjectActivations.length === 0 ||
-        isSubjectActiveForExamContext(matchedSubject, subjectActivations, activationYear);
+        isSubjectActiveForExamContext(matchedSubject, subjectActivations, activationYear, activationBatch);
       if (!isActiveForExam && !existingImported) {
         eligibleTheoryRowsCount = Math.max(0, eligibleTheoryRowsCount - 1);
         excludedRows.push(row);

@@ -2687,10 +2687,10 @@ export const syncEngine = {
         });
         continue;
       }
-      if (!isSubjectActiveForExamContext(sub, subjectActivations, academicYear)) {
+      if (!isSubjectActiveForExamContext(sub, subjectActivations, academicYear, batch)) {
         skippedReasons.push({
           courseCode: raw.subjectCode,
-          reason: `Subject is currently marked Inactive in Subject Management for AY ${academicYear}. Activate it before publishing new allocations.`,
+          reason: `Subject is currently marked Inactive in Subject Management for AY ${academicYear} (Batch ${batch}). Activate it for this batch before publishing new allocations.`,
         });
         continue;
       }

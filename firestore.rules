@@ -278,10 +278,11 @@ service cloud.firestore {
     }
 
     function isValidSubjectActivation(data, activationId) {
+      let batch = data.get('batch', null);
       let notes = data.get('notes', null);
       return data.keys().hasOnly([
           'id', 'subjectId', 'subjectCode', 'programme', 'regulation',
-          'academicYear', 'year', 'semester', 'active', 'updatedBy',
+          'academicYear', 'batch', 'year', 'semester', 'active', 'updatedBy',
           'updatedAt', 'notes'
         ])
         && data.keys().hasAll([
@@ -294,6 +295,7 @@ service cloud.firestore {
         && isNonEmptyString(data.programme, 120)
         && isNonEmptyString(data.regulation, 120)
         && isNonEmptyString(data.academicYear, 40)
+        && (batch == null || (batch is string && batch.size() <= 80))
         && data.year is int && data.year >= 1 && data.year <= 8
         && data.semester is int && data.semester >= 1 && data.semester <= 16
         && data.active is bool

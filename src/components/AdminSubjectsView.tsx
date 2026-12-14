@@ -45,12 +45,17 @@ import {
   type PracticalCurriculumCleanupResult,
 } from '../services/syncEngine';
 import {
+  formatSemesterWithPeriod,
+  getSemesterPeriodInfo,
+  normalizeBatchKey,
   resolveAcademicYearOptions,
   resolveCurrentAcademicYear,
+  resolveInstitutionalBatchOptions,
 } from '../services/academicYearRegistry';
 import type {
   AcademicYearRecord,
   AllocationDraft,
+  AllocationHistoryRecord,
   AuthUser,
   CurriculumBatch,
   CurriculumSubjectMapping,
@@ -75,6 +80,7 @@ interface AdminSubjectsViewProps {
   subjectActivations: SubjectActivation[];
   allocations?: SubjectAllocation[];
   allocationDrafts?: AllocationDraft[];
+  allocationHistory?: AllocationHistoryRecord[];
   questions?: QuestionRecord[];
   drafts?: DraftPaper[];
   submissions?: SubmittedPaper[];
@@ -121,6 +127,7 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
   subjectActivations,
   allocations = [],
   allocationDrafts = [],
+  allocationHistory = [],
   questions = [],
   drafts = [],
   submissions = [],
@@ -135,10 +142,14 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
   const [loadPhase, setLoadPhase] = useState<'idle' | 'initial_loading' | 'refreshing'>('idle');
   const [syncError, setSyncError] = useState<string | null>(null);
 
-  // Target Examination Academic Year (scoped context for Active/Inactive status)
+  // Target Examination Academic Year & Admission Batch (independent dimensions for Active/Inactive status)
   const [selectedAcademicYear, setSelectedAcademicYear] = useState<string>(
     () => resolveCurrentAcademicYear(academicYears, settings.defaultAcademicYear) || '2026-2027'
   );
+  const [selectedBatch, setSelectedBatch] = useState<string>('');
+  const [customBatches, setCustomBatches] = useState<string[]>([]);
+  const [addingCustomBatch, setAddingCustomBatch] = useState(false);
+  const [customBatchInput, setCustomBatchInput] = useState('');
   const [ayManagerOpen, setAyManagerOpen] = useState(false);
 
   // Read-only registry filters (changing filters NEVER mutates subject status or deletes records)
@@ -349,6 +360,57 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
     [theorySubjects, yearFilter]
   );
 
+  // Dynamic Admission Batch options populated strictly from live institutional records + Admin-added batches
+  const availableBatches = useMemo(
+    () =>
+      resolveInstitutionalBatchOptions({
+        subjectActivations,
+        allocations,
+        allocationDrafts,
+        allocationHistory,
+        submissions,
+        drafts,
+        extraValues: [selectedBatch, ...customBatches],
+        programme: programmeFilter !== 'ALL' ? programmeFilter : undefined,
+        regulation: regulationFilter !== 'ALL' ? regulationFilter : undefined,
+        academicYear: selectedAcademicYear,
+      }),
+    [
+      subjectActivations,
+      allocations,
+      allocationDrafts,
+      allocationHistory,
+      submissions,
+      drafts,
+      selectedBatch,
+      customBatches,
+      programmeFilter,
+      regulationFilter,
+      selectedAcademicYear,
+    ]
+  );
+
+  // Automatically adopt the first existing institutional batch once loaded if none selected yet
+  useEffect(() => {
+    if (!selectedBatch && availableBatches.length > 0) {
+      setSelectedBatch(availableBatches[0]);
+    }
+  }, [selectedBatch, availableBatches]);
+
+  const handleApplyCustomBatch = () => {
+    const trimmed = customBatchInput.trim().slice(0, 80);
+    if (!trimmed) return;
+    const key = normalizeBatchKey(trimmed);
+    const existingMatch = availableBatches.find((b) => normalizeBatchKey(b) === key);
+    const chosen = existingMatch || trimmed;
+    if (!existingMatch) {
+      setCustomBatches((prev) => [...prev, chosen]);
+    }
+    setSelectedBatch(chosen);
+    setCustomBatchInput('');
+    setAddingCustomBatch(false);
+  };
+
   // Allocation counts per subjectId (for informational display in Subject Detail modal)
   const allocationCountsBySubject = useMemo(() => {
     const map = new Map<string, number>();
@@ -358,15 +420,27 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
     return map;
   }, [allocations]);
 
-  // Build resolved registry rows for the selected Academic Year
+  // Build resolved registry rows for the selected Academic Year + Batch
   const allRegistryRows: RegistryRow[] = useMemo(() => {
+    const batchArg = selectedBatch.trim() || undefined;
     return theorySubjects.map((sub) => ({
       subject: sub,
-      activation: resolveSubjectActivationStatus(sub, subjectActivations, selectedAcademicYear),
+      activation: resolveSubjectActivationStatus(
+        sub,
+        subjectActivations,
+        selectedAcademicYear,
+        batchArg
+      ),
       curriculum: getCurriculumMappingSummary(sub),
       allocationCount: allocationCountsBySubject.get(sub.id) || 0,
     }));
-  }, [theorySubjects, subjectActivations, selectedAcademicYear, allocationCountsBySubject]);
+  }, [
+    theorySubjects,
+    subjectActivations,
+    selectedAcademicYear,
+    selectedBatch,
+    allocationCountsBySubject,
+  ]);
 
   // Filtered rows (strictly read-only filtering)
   const filteredRows = useMemo(() => {
@@ -452,8 +526,20 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
     }
   };
 
-  // --- Individual Subject Activate / Deactivate ---
+  // --- Individual Subject Activate / Deactivate (Strictly Batch-Scoped) ---
   const handleToggleSingleActivation = async (row: RegistryRow, targetActive: boolean) => {
+    const effectiveBatch = selectedBatch.trim();
+    if (!effectiveBatch) {
+      setStatusBanner({
+        tone: 'warning',
+        title: 'Batch Selection Required',
+        detail:
+          'Select an existing admission Batch or add a new Batch before activating or deactivating subjects so examination eligibility remains strictly batch-specific.',
+      });
+      setAddingCustomBatch(true);
+      return;
+    }
+
     setTogglingSubjectId(row.subject.id);
     setToggleWriteStage('saving');
     setStatusBanner(null);
@@ -461,6 +547,7 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
       const record = buildSubjectActivationRecord({
         subject: row.subject,
         academicYear: selectedAcademicYear,
+        batch: effectiveBatch,
         active: targetActive,
         updatedBy: user.email || user.displayName || user.username,
       });
@@ -477,18 +564,27 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
       if (viewingSubjectRow?.subject.id === row.subject.id) {
         setViewingSubjectRow({
           ...row,
-          activation: { active: res.activation.active, isExplicit: true, record: res.activation },
+          activation: {
+            active: res.activation.active,
+            isExplicit: true,
+            record: res.activation,
+            scope: 'batch',
+            legacyUnscopedRecord: row.activation.legacyUnscopedRecord,
+          },
         });
       }
 
+      const periodInfo = getSemesterPeriodInfo(row.subject.semester);
       setStatusBanner({
         tone: 'success',
         title: targetActive ? 'Subject Activated for Examinations' : 'Subject Deactivated',
         detail: `${row.subject.code} — ${row.subject.name} is now ${
           targetActive ? 'Active' : 'Inactive'
-        } for AY ${selectedAcademicYear} (Sem ${row.subject.semester})${
+        } for AY ${selectedAcademicYear} · Batch ${effectiveBatch} (Semester ${periodInfo.roman}, ${
+          periodInfo.periodLabel
+        })${
           res.serverConfirmed ? ' and confirmed on server.' : ' locally.'
-        } Academic Curriculum and historical records remain preserved.`,
+        } Other batches, Academic Curriculum, and historical records remain untouched.`,
       });
     } catch (err) {
       if (!mountedRef.current) return;
@@ -508,6 +604,18 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
   // --- Bulk Activation / Deactivation (Executed ONLY after Confirmation Modal) ---
   const handleConfirmBulkActivation = async () => {
     if (!bulkConfirm || bulkConfirm.rows.length === 0) return;
+    const effectiveBatch = selectedBatch.trim();
+    if (!effectiveBatch) {
+      setBulkConfirm(null);
+      setStatusBanner({
+        tone: 'warning',
+        title: 'Batch Selection Required',
+        detail: 'Select or enter an admission Batch before applying bulk activation changes.',
+      });
+      setAddingCustomBatch(true);
+      return;
+    }
+
     const { targetActive, rows } = bulkConfirm;
     setBulkWriteStage('saving');
     setBulkProgress({ completed: 0, total: rows.length, code: rows[0]?.subject.code || '' });
@@ -517,6 +625,7 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
         buildSubjectActivationRecord({
           subject: row.subject,
           academicYear: selectedAcademicYear,
+          batch: effectiveBatch,
           active: targetActive,
           updatedBy: user.email || user.displayName || user.username,
         })
@@ -542,9 +651,9 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
         setStatusBanner({
           tone: 'success',
           title: targetActive
-            ? `Activated ${result.savedCount} Subject(s) for AY ${selectedAcademicYear}`
-            : `Deactivated ${result.savedCount} Subject(s) for AY ${selectedAcademicYear}`,
-          detail: `All ${result.serverReadbackConfirmedCount} activation record(s) confirmed via server readback. Academic Curriculum, existing allocations, and historical exam data remain untouched.`,
+            ? `Activated ${result.savedCount} Subject(s) for AY ${selectedAcademicYear} · Batch ${effectiveBatch}`
+            : `Deactivated ${result.savedCount} Subject(s) for AY ${selectedAcademicYear} · Batch ${effectiveBatch}`,
+          detail: `All ${result.serverReadbackConfirmedCount} batch-scoped activation record(s) confirmed via server readback. Other batches, Academic Curriculum, existing allocations, and historical exam data remain untouched.`,
         });
       } else {
         setStatusBanner({
@@ -633,6 +742,7 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
         programmeFilter !== 'ALL' ? programmeFilter : null,
         regulationFilter !== 'ALL' ? regulationFilter : null,
         selectedAcademicYear,
+        selectedBatch.trim() ? `Batch_${selectedBatch.trim()}` : null,
         semesterFilter !== 'ALL' ? `Sem${semesterFilter}` : null,
       ].filter(Boolean);
       const fileName = await downloadSubjectRegistryExcel(
@@ -640,6 +750,7 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
           programme: row.subject.programme,
           regulation: row.subject.regulation,
           academicYear: selectedAcademicYear,
+          batch: selectedBatch.trim() || undefined,
           code: row.subject.code,
           name: row.subject.name,
           year: row.subject.year,
@@ -653,7 +764,9 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
       setStatusBanner({
         tone: 'success',
         title: 'Subject Registry Excel Exported',
-        detail: `Downloaded ${fileName} with ${filteredRows.length} Theory subject(s) for AY ${selectedAcademicYear}.`,
+        detail: `Downloaded ${fileName} with ${filteredRows.length} Theory subject(s) for AY ${selectedAcademicYear}${
+          selectedBatch.trim() ? ` · Batch ${selectedBatch.trim()}` : ''
+        }.`,
       });
     } catch (err) {
       setStatusBanner({
@@ -729,20 +842,11 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
   return (
     <div className="space-y-5 pb-10">
       {/* Top Header */}
-      <div className="glass-panel rounded-3xl p-6 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+      <div className="glass-panel rounded-3xl p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div className="min-w-0">
-          <div className="flex items-center gap-2 text-xs font-semibold text-sky-700 uppercase tracking-wider">
-            <Library className="w-4 h-4" />
-            <span>Examination Subject Registry</span>
-          </div>
-          <h1 className="mt-1 font-display text-2xl sm:text-3xl font-bold text-[#172554] tracking-tight">
+          <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#172554] tracking-tight">
             Subject Management
           </h1>
-          <p className="mt-1 text-sm text-slate-600 max-w-2xl">
-            Authoritative Theory subject registry linked directly to Academic Curriculum. Control
-            semester-wise Active and Inactive examination status per Academic Year without
-            duplicating LOCF syllabus records.
-          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
@@ -978,15 +1082,15 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
         </div>
       )}
 
-      {/* Examination Academic Year Context Bar + KPI Summary */}
+      {/* Examination Academic Year & Batch Context Bar + KPI Summary */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5">
-        <div className="lg:col-span-5 glass-panel rounded-2xl p-4 flex flex-col justify-between gap-2.5">
+        <div className="lg:col-span-5 glass-panel rounded-2xl p-4 flex flex-col justify-between gap-3">
           <div>
             <p className="text-[11px] font-bold uppercase tracking-wider text-sky-700">
               Examination Activation Context
             </p>
             <p className="text-xs text-slate-600 mt-0.5">
-              Active/Inactive status is stored separately per Academic Year and Semester — changing
+              Status is stored independently per Academic Year, Batch, and Semester — changing
               filters never modifies status.
             </p>
           </div>
@@ -1008,11 +1112,77 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
               <button
                 type="button"
                 onClick={() => setAyManagerOpen(true)}
-                className="glass-btn px-3.5 py-2 rounded-xl text-xs font-semibold text-[#3975E8] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                className="glass-btn px-3 py-2 rounded-xl text-xs font-semibold text-[#3975E8] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Calendar className="w-3.5 h-3.5" />
                 <span>Manage Academic Years</span>
               </button>
+            )}
+          </div>
+          <div className="pt-2 border-t border-slate-200/60 flex flex-wrap items-center gap-2 text-xs">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+              Batch
+            </span>
+            <select
+              value={selectedBatch}
+              onChange={(e) => setSelectedBatch(e.target.value)}
+              aria-label="Select Admission Batch for Subject Activation"
+              className="glass-input rounded-xl px-3 py-1.5 text-xs font-semibold text-[#172554] font-mono-num"
+            >
+              {availableBatches.length === 0 ? (
+                <option value="">No Batch Configured — Add Batch</option>
+              ) : (
+                availableBatches.map((b) => (
+                  <option key={b} value={b}>
+                    Batch {b}
+                  </option>
+                ))
+              )}
+            </select>
+            {!addingCustomBatch ? (
+              <button
+                type="button"
+                onClick={() => setAddingCustomBatch(true)}
+                className="glass-btn px-2.5 py-1.5 rounded-xl text-xs font-semibold text-sky-700 hover:text-sky-900 inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add Batch</span>
+              </button>
+            ) : (
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={customBatchInput}
+                  onChange={(e) => setCustomBatchInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleApplyCustomBatch();
+                    }
+                  }}
+                  placeholder="e.g. 2026–2030"
+                  aria-label="Enter new admission Batch"
+                  className="glass-input rounded-xl px-2.5 py-1.5 text-xs w-32 font-mono-num"
+                />
+                <button
+                  type="button"
+                  onClick={handleApplyCustomBatch}
+                  className="glass-btn-primary px-2.5 py-1.5 rounded-xl text-xs font-semibold cursor-pointer"
+                >
+                  Use
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAddingCustomBatch(false);
+                    setCustomBatchInput('');
+                  }}
+                  className="p-1 text-slate-500 hover:text-slate-800 cursor-pointer"
+                  aria-label="Cancel add batch"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
             )}
           </div>
         </div>
@@ -1034,7 +1204,9 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
             <p className="mt-1.5 text-2xl font-bold text-emerald-700 tabular-nums">
               {totalActiveCount}
             </p>
-            <p className="mt-0.5 text-[11px] text-slate-500">Eligible for new allotments</p>
+            <p className="mt-0.5 text-[11px] text-slate-500 truncate">
+              {selectedBatch ? `Batch ${selectedBatch}` : 'Eligible for allotments'}
+            </p>
           </div>
           <div className="glass-panel rounded-2xl p-4">
             <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
@@ -1043,7 +1215,7 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
             <p className="mt-1.5 text-2xl font-bold text-slate-600 tabular-nums">
               {totalInactiveCount}
             </p>
-            <p className="mt-0.5 text-[11px] text-slate-500">Preserved, paused for new exams</p>
+            <p className="mt-0.5 text-[11px] text-slate-500">Preserved, paused for batch</p>
           </div>
           <div className="glass-panel rounded-2xl p-4">
             <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
@@ -1065,12 +1237,21 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
             <div>
               <h2 className="text-base font-bold text-[#172554]">
                 Consolidated Theory Subject Registry — AY {selectedAcademicYear}
+                {selectedBatch ? ` · Batch ${selectedBatch}` : ''}
               </h2>
               <p className="text-xs text-slate-600">
                 Showing <strong className="tabular-nums">{filteredRows.length}</strong> of{' '}
                 <strong className="tabular-nums">{allRegistryRows.length}</strong> eligible Theory
-                subject(s) retrieved from Academic Curriculum. Filter by Programme, Regulation,
-                Year, Semester, or Status — then select rows for semester-based activation.
+                subject(s) ·{' '}
+                {semesterFilter !== 'ALL' ? (
+                  <span className="font-semibold text-[#172554]">
+                    {formatSemesterWithPeriod(Number(semesterFilter))}
+                  </span>
+                ) : (
+                  <span>
+                    Odd Semesters: June to December · Even Semesters: January to May
+                  </span>
+                )}
               </p>
             </div>
             <div className="flex items-center gap-3 shrink-0">
@@ -1101,7 +1282,7 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-2.5">
             <div className="relative lg:col-span-2">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
@@ -1144,6 +1325,23 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
               ))}
             </select>
 
+            <select
+              value={selectedBatch}
+              onChange={(e) => setSelectedBatch(e.target.value)}
+              aria-label="Filter and scope by Admission Batch"
+              className="glass-input rounded-xl px-3 py-2 text-xs font-semibold text-[#172554] font-mono-num"
+            >
+              {availableBatches.length === 0 ? (
+                <option value="">Select / Add Batch</option>
+              ) : (
+                availableBatches.map((b) => (
+                  <option key={b} value={b}>
+                    Batch {b}
+                  </option>
+                ))
+              )}
+            </select>
+
             <div className="grid grid-cols-2 gap-2">
               <select
                 value={yearFilter}
@@ -1169,11 +1367,14 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
                 className="glass-input rounded-xl px-2.5 py-2 text-xs tabular-nums"
               >
                 <option value="ALL">All Sems</option>
-                {availableSemesters.map((sem) => (
-                  <option key={sem} value={String(sem)}>
-                    Sem {toRomanNumeral(sem)} ({sem})
-                  </option>
-                ))}
+                {availableSemesters.map((sem) => {
+                  const info = getSemesterPeriodInfo(sem);
+                  return (
+                    <option key={sem} value={String(sem)}>
+                      Sem {info.roman} ({info.shortPeriodLabel})
+                    </option>
+                  );
+                })}
               </select>
             </div>
 
@@ -1196,8 +1397,16 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
             <div className="text-xs text-sky-950">
               <strong className="tabular-nums">{selectedVisibleRows.length}</strong> Theory
               subject(s) selected for <strong>AY {selectedAcademicYear}</strong>
-              {semesterFilter !== 'ALL' ? ` (Semester ${semesterFilter})` : ''}. Confirmation is
-              required before applying bulk status changes.
+              {selectedBatch ? (
+                <>
+                  {' '}
+                  · <strong>Batch {selectedBatch}</strong>
+                </>
+              ) : null}
+              {semesterFilter !== 'ALL'
+                ? ` (${formatSemesterWithPeriod(Number(semesterFilter))})`
+                : ''}
+              . Confirmation is required before applying bulk status changes.
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
@@ -1374,7 +1583,12 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
                         <span>{sub.regulation}</span>
                       </td>
                       <td className="py-3 px-3 text-center tabular-nums text-slate-700 whitespace-nowrap">
-                        Yr {sub.year} / Sem {sub.semester}
+                        <div>
+                          Yr {sub.year} / Sem {toRomanNumeral(sub.semester)}
+                        </div>
+                        <div className="text-[10px] text-slate-500">
+                          {getSemesterPeriodInfo(sub.semester).shortPeriodLabel}
+                        </div>
                       </td>
                       <td className="py-3 px-3 text-center tabular-nums font-semibold text-slate-900">
                         {sub.credits}
@@ -1446,8 +1660,12 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
                             }`}
                             title={
                               row.activation.active
-                                ? `Deactivate ${sub.code} for AY ${selectedAcademicYear}`
-                                : `Activate ${sub.code} for AY ${selectedAcademicYear}`
+                                ? `Deactivate ${sub.code} for AY ${selectedAcademicYear}${
+                                    selectedBatch ? ` · Batch ${selectedBatch}` : ''
+                                  }`
+                                : `Activate ${sub.code} for AY ${selectedAcademicYear}${
+                                    selectedBatch ? ` · Batch ${selectedBatch}` : ''
+                                  }`
                             }
                           >
                             {isToggling ? (
@@ -1511,7 +1729,11 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
                   Year / Semester
                 </p>
                 <p className="mt-1 font-bold text-slate-900 tabular-nums">
-                  Year {viewingSubjectRow.subject.year} · Sem {viewingSubjectRow.subject.semester}
+                  Year {viewingSubjectRow.subject.year} · Sem{' '}
+                  {toRomanNumeral(viewingSubjectRow.subject.semester)}
+                </p>
+                <p className="text-[10px] text-slate-500 mt-0.5">
+                  {getSemesterPeriodInfo(viewingSubjectRow.subject.semester).periodLabel}
                 </p>
               </div>
               <div className="glass-subsurface rounded-2xl p-3">
@@ -1536,7 +1758,8 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
             <div className="glass-subsurface rounded-2xl p-4 space-y-2 text-xs">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-slate-700">
-                  Examination Status (AY {selectedAcademicYear})
+                  Examination Status (AY {selectedAcademicYear}
+                  {selectedBatch ? ` · Batch ${selectedBatch}` : ''})
                 </span>
                 {viewingSubjectRow.activation.active ? (
                   <span className="font-bold text-emerald-700 inline-flex items-center gap-1">
@@ -1550,11 +1773,29 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
               </div>
               <p className="text-slate-600">
                 {viewingSubjectRow.activation.isExplicit && viewingSubjectRow.activation.record
-                  ? `Explicitly set by ${viewingSubjectRow.activation.record.updatedBy} on ${new Date(
+                  ? `Explicitly set for ${
+                      viewingSubjectRow.activation.record.batch
+                        ? `Batch ${viewingSubjectRow.activation.record.batch}`
+                        : 'legacy unscoped context'
+                    } by ${viewingSubjectRow.activation.record.updatedBy} on ${new Date(
                       viewingSubjectRow.activation.record.updatedAt
                     ).toLocaleString()}.`
-                  : 'Default Active from published Academic Curriculum until explicitly changed for this Academic Year.'}
+                  : `Default Active from published Academic Curriculum until explicitly changed for AY ${selectedAcademicYear}${
+                      selectedBatch ? ` · Batch ${selectedBatch}` : ''
+                    }.`}
               </p>
+              {selectedBatch &&
+                !viewingSubjectRow.activation.isExplicit &&
+                viewingSubjectRow.activation.legacyUnscopedRecord && (
+                  <p className="text-[11px] text-amber-800 bg-amber-50/80 border border-amber-200/70 rounded-xl px-3 py-2">
+                    A preserved legacy (pre-batch) activation record exists (
+                    {viewingSubjectRow.activation.legacyUnscopedRecord.active
+                      ? 'Active'
+                      : 'Inactive'}
+                    ). It is NOT automatically applied across batches — toggle Activate/Deactivate
+                    above to store an explicit record for Batch {selectedBatch}.
+                  </p>
+                )}
               <div className="pt-2 border-t border-slate-200/70 flex items-center justify-between gap-2">
                 <span className="font-semibold text-slate-700">Academic Curriculum Link</span>
                 <span className="font-semibold text-[#172554]">
@@ -1650,32 +1891,49 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
                   <strong className="tabular-nums">{bulkConfirm.rows.length}</strong> Theory
                   subject(s) as{' '}
                   <strong>{bulkConfirm.targetActive ? 'Active' : 'Inactive'}</strong> for{' '}
-                  <strong>Academic Year {selectedAcademicYear}</strong>.
+                  <strong>Academic Year {selectedAcademicYear}</strong>
+                  {selectedBatch ? (
+                    <>
+                      {' '}
+                      · <strong>Batch {selectedBatch}</strong>
+                    </>
+                  ) : null}
+                  .
                 </p>
               </div>
             </div>
 
             <div className="glass-subsurface rounded-2xl p-3 max-h-44 overflow-y-auto space-y-1.5 text-xs">
-              {bulkConfirm.rows.map((row) => (
-                <div
-                  key={row.subject.id}
-                  className="flex items-center justify-between gap-2 bg-white/75 rounded-xl px-3 py-1.5"
-                >
-                  <div className="min-w-0 truncate">
-                    <span className="font-mono font-bold text-[#1e3a8a] mr-1.5">
-                      {row.subject.code}
+              {bulkConfirm.rows.map((row) => {
+                const periodInfo = getSemesterPeriodInfo(row.subject.semester);
+                return (
+                  <div
+                    key={row.subject.id}
+                    className="flex items-center justify-between gap-2 bg-white/75 rounded-xl px-3 py-1.5"
+                  >
+                    <div className="min-w-0 truncate">
+                      <span className="font-mono font-bold text-[#1e3a8a] mr-1.5">
+                        {row.subject.code}
+                      </span>
+                      <span className="text-slate-800">{row.subject.name}</span>
+                    </div>
+                    <span className="text-[11px] text-slate-500 shrink-0 tabular-nums">
+                      {row.subject.regulation} · Sem {periodInfo.roman} ({periodInfo.shortPeriodLabel})
                     </span>
-                    <span className="text-slate-800">{row.subject.name}</span>
                   </div>
-                  <span className="text-[11px] text-slate-500 shrink-0 tabular-nums">
-                    {row.subject.regulation} · Sem {row.subject.semester}
-                  </span>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             <div className="rounded-2xl p-3.5 bg-sky-50/85 border border-sky-200/75 text-xs text-sky-950 space-y-1">
-              <p className="font-semibold">Data Preservation Guarantee</p>
+              <p className="font-semibold">Batch Isolation & Data Preservation Guarantee</p>
+              <p>
+                • This update applies strictly to{' '}
+                <strong>
+                  AY {selectedAcademicYear} · Batch {selectedBatch || 'Selected Batch'}
+                </strong>{' '}
+                and will NEVER modify activation status for any other batch.
+              </p>
               <p>
                 • Academic Curriculum LOCF records, existing faculty allocations, question bank
                 items, and historical examination papers are NEVER deleted or overwritten.
@@ -1683,8 +1941,8 @@ export const AdminSubjectsView: React.FC<AdminSubjectsViewProps> = ({
               <p>
                 •{' '}
                 {bulkConfirm.targetActive
-                  ? `Activated subjects become available for new Faculty Subject Allotments and exam workflows in AY ${selectedAcademicYear}.`
-                  : `Deactivated subjects are excluded from new Faculty Subject Allotments in AY ${selectedAcademicYear} while existing records remain accessible.`}
+                  ? `Activated subjects become available for new Faculty Subject Allotments and exam workflows in AY ${selectedAcademicYear} (Batch ${selectedBatch}).`
+                  : `Deactivated subjects are excluded from new Faculty Subject Allotments in AY ${selectedAcademicYear} (Batch ${selectedBatch}) while existing records remain accessible.`}
               </p>
             </div>
 

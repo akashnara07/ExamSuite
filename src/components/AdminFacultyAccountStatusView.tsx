@@ -3,6 +3,7 @@ import {
   AlertCircle,
   AlertTriangle,
   Ban,
+  Building2,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -17,6 +18,7 @@ import {
   ShieldCheck,
   Users,
   X,
+  XCircle,
 } from 'lucide-react';
 import type {
   AuthUser,
@@ -31,6 +33,7 @@ import {
   recordFacultyAccountAuditEvent,
   type FacultyAccountStatusRow,
 } from '../services/facultyAccountGovernance';
+import { organizeFacultyDirectory } from '../services/facultyDirectory';
 
 interface AdminFacultyAccountStatusViewProps {
   user: AuthUser;
@@ -40,7 +43,7 @@ interface AdminFacultyAccountStatusViewProps {
   onRefreshProfiles: () => Promise<void>;
 }
 
-type StatusFilterTab = 'all' | 'active' | 'not_registered' | 'conflicts' | 'suspended' | 'inactive';
+type StatusFilterTab = 'all' | 'active' | 'pending' | 'conflicts' | 'suspended' | 'inactive';
 
 type GovernanceActionType =
   | 'marked_for_review'
@@ -116,11 +119,21 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
     [facultyProfiles]
   );
 
+  const linkedAccountCount = useMemo(
+    () => rows.filter((r) => r.linkageStatus === 'linked').length,
+    [rows]
+  );
+
+  const rowByProfileId = useMemo(
+    () => new Map(rows.map((row) => [row.profile.id, row])),
+    [rows]
+  );
+
   const filteredRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return rows.filter((row) => {
       if (statusFilter === 'active' && row.activationStatus !== 'active') return false;
-      if (statusFilter === 'not_registered' && row.activationStatus !== 'not_registered') {
+      if (statusFilter === 'pending' && row.activationStatus !== 'not_registered') {
         return false;
       }
       if (
@@ -144,6 +157,12 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
       );
     });
   }, [rows, searchQuery, statusFilter]);
+
+  // Organize filtered faculty accounts using the exact same department & designation hierarchy as Faculty Master
+  const organizedDirectory = useMemo(
+    () => organizeFacultyDirectory(filteredRows.map((r) => r.profile)),
+    [filteredRows]
+  );
 
   const loadAuditHistory = useCallback(async () => {
     if (!cloudSyncEnabled) return;
@@ -245,13 +264,29 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
     }
   };
 
+  const filterTabs: Array<{ id: StatusFilterTab; label: string }> = [
+    { id: 'all', label: `All (${summary.total})` },
+    { id: 'active', label: `Active (${summary.linkedActive})` },
+    { id: 'pending', label: `Pending (${summary.notRegistered})` },
+    { id: 'conflicts', label: `Conflicts (${summary.requiresReviewOrConflict})` },
+    { id: 'suspended', label: `Suspended (${summary.suspended})` },
+    ...(summary.inactive > 0 ? [{ id: 'inactive' as const, label: `Inactive (${summary.inactive})` }] : []),
+  ];
+
   return (
     <div className="space-y-5">
-      {/* Page Header & Actions */}
-      <div className="no-print px-1 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <h1 className="font-display text-2xl sm:text-[28px] font-bold text-[#172554] tracking-tight leading-tight">
-          Faculty Account Status
-        </h1>
+      {/* Header Action Bar (Aligned with Faculty Master) */}
+      <div className="no-print glass-panel rounded-2xl p-4 sm:p-5 flex flex-col md:flex-row md:items-center md:justify-between gap-3.5">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl icon-glass-blue flex items-center justify-center shrink-0">
+              <ShieldCheck className="w-4.5 h-4.5 text-[#3975E8]" />
+            </div>
+            <h1 className="font-display text-xl sm:text-[22px] font-bold text-[#172554] tracking-tight leading-tight">
+              Faculty Account Status
+            </h1>
+          </div>
+        </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
@@ -313,55 +348,50 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
         </div>
       )}
 
-      {/* Summary KPI Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-        <div className="glass-panel rounded-2xl p-3.5">
-          <p className="text-[11px] font-medium text-[#64748B] uppercase tracking-wider">
-            Total Faculty
+      {/* Summary KPI Strip (Aligned with Faculty Master) */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3.5">
+        <div className="glass-panel rounded-2xl p-4">
+          <p className="text-[11.5px] font-medium text-[#64748B] uppercase tracking-wider">
+            Total Accounts
           </p>
           <p className="text-2xl font-bold text-[#172554] tabular-nums mt-1">{summary.total}</p>
-          <p className="text-[11px] text-[#64748B] mt-0.5">Faculty Master records</p>
+          <p className="text-[11.5px] text-[#64748B] mt-0.5">Faculty Master profiles</p>
         </div>
-        <div className="glass-panel rounded-2xl p-3.5">
-          <p className="text-[11px] font-medium text-[#64748B] uppercase tracking-wider">
-            Linked &amp; Active
+        <div className="glass-panel rounded-2xl p-4">
+          <p className="text-[11.5px] font-medium text-[#64748B] uppercase tracking-wider">
+            Linked Accounts
           </p>
           <p className="text-2xl font-bold text-emerald-700 tabular-nums mt-1">
-            {summary.linkedActive}
+            {linkedAccountCount}
           </p>
-          <p className="text-[11px] text-[#64748B] mt-0.5">Verified &amp; portal ready</p>
+          <p className="text-[11.5px] text-[#64748B] mt-0.5">
+            {summary.linkedActive} verified &amp; active
+          </p>
         </div>
-        <div className="glass-panel rounded-2xl p-3.5">
-          <p className="text-[11px] font-medium text-[#64748B] uppercase tracking-wider">
-            Not Registered
+        <div className="glass-panel rounded-2xl p-4">
+          <p className="text-[11.5px] font-medium text-[#64748B] uppercase tracking-wider">
+            Pending Verification
           </p>
           <p className="text-2xl font-bold text-[#3975E8] tabular-nums mt-1">
             {summary.notRegistered}
           </p>
-          <p className="text-[11px] text-[#64748B] mt-0.5">Awaiting self-registration</p>
+          <p className="text-[11.5px] text-[#64748B] mt-0.5">Awaiting self-registration</p>
         </div>
-        <div className="glass-panel rounded-2xl p-3.5">
-          <p className="text-[11px] font-medium text-[#64748B] uppercase tracking-wider">
-            Review / Conflict
+        <div className="glass-panel rounded-2xl p-4">
+          <p className="text-[11.5px] font-medium text-[#64748B] uppercase tracking-wider">
+            Conflicts
           </p>
           <p className="text-2xl font-bold text-amber-700 tabular-nums mt-1">
             {summary.requiresReviewOrConflict}
           </p>
-          <p className="text-[11px] text-[#64748B] mt-0.5">Needs Admin check</p>
+          <p className="text-[11.5px] text-[#64748B] mt-0.5">Flagged for review</p>
         </div>
-        <div className="glass-panel rounded-2xl p-3.5">
-          <p className="text-[11px] font-medium text-[#64748B] uppercase tracking-wider">
-            Suspended
+        <div className="glass-panel rounded-2xl p-4">
+          <p className="text-[11.5px] font-medium text-[#64748B] uppercase tracking-wider">
+            Suspended Accounts
           </p>
           <p className="text-2xl font-bold text-rose-700 tabular-nums mt-1">{summary.suspended}</p>
-          <p className="text-[11px] text-[#64748B] mt-0.5">Blocked by security rules</p>
-        </div>
-        <div className="glass-panel rounded-2xl p-3.5">
-          <p className="text-[11px] font-medium text-[#64748B] uppercase tracking-wider">
-            Inactive
-          </p>
-          <p className="text-2xl font-bold text-[#64748B] tabular-nums mt-1">{summary.inactive}</p>
-          <p className="text-[11px] text-[#64748B] mt-0.5">Deactivated in Master</p>
+          <p className="text-[11.5px] text-[#64748B] mt-0.5">Access blocked</p>
         </div>
       </div>
 
@@ -445,47 +475,57 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
         </section>
       )}
 
-      {/* Search & Status Filter Bar */}
-      <div className="glass-panel rounded-2xl p-4 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-        <div className="relative flex-1 max-w-md">
-          <Search className="w-4 h-4 text-[#64748B] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search by Faculty ID, name, email, department, or UID..."
-            className="glass-input w-full pl-9 pr-3 py-2 rounded-xl text-[13px]"
-          />
+      {/* Search & Status Filter Bar (Aligned with Faculty Master) */}
+      <div className="glass-panel rounded-2xl p-4 flex flex-col gap-3">
+        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+          <div className="relative flex-1 max-w-md">
+            <Search className="w-4 h-4 text-[#64748B] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search by Faculty ID, name, institutional email, department..."
+              className="glass-input w-full pl-9 pr-3 py-2 rounded-xl text-[13px]"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 bg-white/55 p-1 rounded-xl border border-white/80">
+            {filterTabs.map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setStatusFilter(tab.id)}
+                className={`px-3 py-1.5 rounded-lg text-[12px] font-medium transition whitespace-nowrap cursor-pointer ${
+                  statusFilter === tab.id
+                    ? 'bg-gradient-to-r from-[#3975E8] to-[#7657E8] text-white shadow-sm'
+                    : 'text-[#64748B] hover:text-[#172554]'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5 bg-white/55 p-1 rounded-xl border border-white/80">
-          {(
-            [
-              { id: 'all', label: `All (${summary.total})` },
-              { id: 'active', label: `Active (${summary.linkedActive})` },
-              { id: 'not_registered', label: `Not Registered (${summary.notRegistered})` },
-              { id: 'conflicts', label: `Review (${summary.requiresReviewOrConflict})` },
-              { id: 'suspended', label: `Suspended (${summary.suspended})` },
-              { id: 'inactive', label: `Inactive (${summary.inactive})` },
-            ] as const
-          ).map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setStatusFilter(tab.id)}
-              className={`px-3 py-1.5 rounded-lg text-[12px] font-medium transition cursor-pointer ${
-                statusFilter === tab.id
-                  ? 'bg-gradient-to-r from-[#3975E8] to-[#7657E8] text-white shadow-sm'
-                  : 'text-[#64748B] hover:text-[#172554]'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
+        {organizedDirectory.totalFacultyCount > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/60 text-[12px] text-[#64748B]">
+            <span>
+              Showing{' '}
+              <strong className="text-[#172554] tabular-nums">
+                {organizedDirectory.totalFacultyCount}
+              </strong>{' '}
+              account{organizedDirectory.totalFacultyCount === 1 ? '' : 's'} across{' '}
+              <strong className="text-[#172554] tabular-nums">
+                {organizedDirectory.departmentCount}
+              </strong>{' '}
+              department{organizedDirectory.departmentCount === 1 ? '' : 's'}
+            </span>
+            <span>Ordered department-wise · Highest to lowest designation · A–Z by name</span>
+          </div>
+        )}
       </div>
 
-      {/* Main Faculty Account Status Table */}
+      {/* Empty States or Department-wise Grouped Account Tables */}
       {facultyProfiles.length === 0 ? (
         <div className="glass-panel rounded-2xl p-10 text-center">
           <div className="w-12 h-12 rounded-2xl icon-glass-blue flex items-center justify-center mx-auto mb-3">
@@ -497,7 +537,7 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
             members can self-register and verify their institutional email to activate access.
           </p>
         </div>
-      ) : filteredRows.length === 0 ? (
+      ) : organizedDirectory.groups.length === 0 ? (
         <div className="glass-panel rounded-2xl p-8 text-center">
           <p className="text-[13.5px] font-medium text-[#172554]">
             No faculty account records match the current search or status filter.
@@ -514,218 +554,252 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
           </button>
         </div>
       ) : (
-        <section className="glass-panel rounded-2xl overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-slate-200/70 bg-white/45 text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-                  <th className="py-3 px-4">Faculty ID</th>
-                  <th className="py-3 px-4">Faculty Name</th>
-                  <th className="py-3 px-4">Institutional Email</th>
-                  <th className="py-3 px-4">Account Linkage</th>
-                  <th className="py-3 px-4">Email Verification</th>
-                  <th className="py-3 px-4">Activation Status</th>
-                  <th className="py-3 px-4 text-right">Governance Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200/60 text-[13px]">
-                {filteredRows.map((row) => {
-                  const { profile } = row;
-                  const isSuspended = profile.accountStatus === 'suspended';
-                  const isMarkedForReview = profile.accountStatus === 'requires_review';
+        <div className="space-y-4">
+          {organizedDirectory.groups.map((group) => (
+            <section
+              key={group.departmentKey}
+              className="glass-panel rounded-2xl overflow-hidden"
+            >
+              {/* Department Section Header (Aligned with Faculty Master) */}
+              <div className="px-4 sm:px-5 py-3.5 border-b border-white/80 bg-white/55 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-xl icon-glass-blue flex items-center justify-center shrink-0">
+                    <Building2 className="w-4 h-4 text-[#3975E8]" />
+                  </div>
+                  <h3 className="text-[15px] font-semibold text-[#172554] leading-snug truncate">
+                    {group.departmentName}{' '}
+                    <span className="font-normal text-[#64748B]">–</span>{' '}
+                    <span className="text-[#3975E8] tabular-nums">
+                      {group.members.length} Faculty
+                    </span>
+                  </h3>
+                </div>
+              </div>
 
-                  return (
-                    <tr
-                      key={profile.id}
-                      className={`transition hover:bg-white/60 ${
-                        isSuspended
-                          ? 'bg-rose-50/45'
-                          : row.hasConflict || isMarkedForReview
-                          ? 'bg-amber-50/45'
-                          : !profile.active
-                          ? 'bg-slate-50/45 text-[#64748B]'
-                          : ''
-                      }`}
-                    >
-                      <td className="py-3 px-4 whitespace-nowrap">
-                        <div className="font-semibold text-[#172554] tabular-nums">
-                          {row.facultyCode || '—'}
-                        </div>
-                        <div className="text-[11px] text-[#64748B] mt-0.5">
-                          {profile.department || 'No department'}
-                        </div>
-                      </td>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200/70 bg-white/45 text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
+                      <th className="py-3 px-4 whitespace-nowrap">Faculty ID</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Faculty Name</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Institutional Email</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Department</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Account Linkage</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Verification Status</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Access Status</th>
+                      <th className="py-3 px-4 whitespace-nowrap">Updated</th>
+                      <th className="py-3 px-4 text-right whitespace-nowrap">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200/60 text-[13px]">
+                    {group.members.map(({ profile }) => {
+                      const row = rowByProfileId.get(profile.id);
+                      if (!row) return null;
+                      const isSuspended = profile.accountStatus === 'suspended';
+                      const isMarkedForReview = profile.accountStatus === 'requires_review';
 
-                      <td className="py-3 px-4">
-                        <div className="font-semibold text-[#172554]">{profile.fullName}</div>
-                        <div className="text-[11px] text-[#64748B] mt-0.5">
-                          {profile.designation || '—'}
-                        </div>
-                      </td>
+                      return (
+                        <tr
+                          key={profile.id}
+                          className={`transition hover:bg-white/60 ${
+                            isSuspended
+                              ? 'bg-rose-50/45'
+                              : row.hasConflict || isMarkedForReview
+                              ? 'bg-amber-50/45'
+                              : !profile.active
+                              ? 'bg-slate-50/45 text-[#64748B]'
+                              : ''
+                          }`}
+                        >
+                          <td className="py-3 px-4 whitespace-nowrap font-semibold text-[#172554] tabular-nums">
+                            {row.facultyCode || '—'}
+                          </td>
 
-                      <td className="py-3 px-4">
-                        <div className="text-[#172554]">{row.email || '—'}</div>
-                        {row.conflictReasons.length > 0 && (
-                          <div className="text-[11px] font-medium text-amber-800 mt-1 space-y-0.5">
-                            {row.conflictReasons.map((reason, idx) => (
-                              <div key={idx} className="flex items-start gap-1">
-                                <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5 text-amber-600" />
-                                <span>{reason}</span>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </td>
-
-                      <td className="py-3 px-4 whitespace-nowrap">
-                        {row.linkageStatus === 'linked' ? (
-                          <div>
-                            <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-emerald-700">
-                              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                              <span>UID Linked</span>
-                            </span>
-                            <div
-                              className="text-[11px] font-mono-num text-[#64748B] mt-0.5"
-                              title={profile.authUid || undefined}
-                            >
-                              {(profile.authUid || '').slice(0, 14)}…
+                          <td className="py-3 px-4">
+                            <div className="font-semibold text-[#172554]">{profile.fullName}</div>
+                            <div className="text-[11px] text-[#64748B] mt-0.5">
+                              {profile.designation || '—'}
                             </div>
-                          </div>
-                        ) : row.linkageStatus === 'conflict' ? (
-                          <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-amber-800">
-                            <ShieldAlert className="w-3.5 h-3.5 shrink-0 text-amber-600" />
-                            <span>Conflict</span>
-                          </span>
-                        ) : row.linkageStatus === 'missing_email' ? (
-                          <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-rose-700">
-                            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                            <span>Missing Email</span>
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[#64748B]">
-                            <Clock className="w-3.5 h-3.5 shrink-0" />
-                            <span>Not Linked</span>
-                          </span>
-                        )}
-                      </td>
+                          </td>
 
-                      <td className="py-3 px-4 whitespace-nowrap">
-                        {row.verificationStatus === 'verified' ? (
-                          <div>
-                            <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-emerald-700">
-                              <MailCheck className="w-3.5 h-3.5 shrink-0" />
-                              <span>Verified</span>
-                            </span>
-                            {(profile.emailVerifiedAt || profile.accountLinkedAt) && (
-                              <div className="text-[11px] text-[#64748B] mt-0.5 tabular-nums">
-                                {formatDateTime(profile.emailVerifiedAt || profile.accountLinkedAt)}
+                          <td className="py-3 px-4">
+                            <div className="text-[#172554]">{row.email || '—'}</div>
+                            {row.conflictReasons.length > 0 && (
+                              <div className="text-[11px] font-medium text-amber-800 mt-1 space-y-0.5">
+                                {row.conflictReasons.map((reason, idx) => (
+                                  <div key={idx} className="flex items-start gap-1">
+                                    <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5 text-amber-600" />
+                                    <span>{reason}</span>
+                                  </div>
+                                ))}
                               </div>
                             )}
-                          </div>
-                        ) : (
-                          <span className="text-[12px] text-[#64748B]">Pending Self-Registration</span>
-                        )}
-                      </td>
+                          </td>
 
-                      <td className="py-3 px-4 whitespace-nowrap">
-                        {row.activationStatus === 'active' && (
-                          <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-emerald-700">
-                            <span className="w-2 h-2 rounded-full bg-emerald-500" />
-                            Active
-                          </span>
-                        )}
-                        {row.activationStatus === 'not_registered' && (
-                          <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#3975E8]">
-                            <span className="w-2 h-2 rounded-full bg-[#3975E8]" />
-                            Not Registered
-                          </span>
-                        )}
-                        {row.activationStatus === 'requires_review' && (
-                          <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-amber-800">
-                            <span className="w-2 h-2 rounded-full bg-amber-500" />
-                            Requires Review
-                          </span>
-                        )}
-                        {row.activationStatus === 'suspended' && (
-                          <div>
-                            <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-rose-700">
-                              <span className="w-2 h-2 rounded-full bg-rose-500" />
-                              Suspended
-                            </span>
-                            {profile.suspendedAt && (
-                              <div className="text-[11px] text-rose-700/80 mt-0.5 tabular-nums">
-                                {formatDateTime(profile.suspendedAt)}
+                          <td className="py-3 px-4 text-[12.5px] text-[#475569] whitespace-nowrap">
+                            {profile.department || 'Unassigned'}
+                          </td>
+
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            {row.linkageStatus === 'linked' ? (
+                              <div>
+                                <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-emerald-700">
+                                  <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                                  <span>UID Linked</span>
+                                </span>
+                                <div
+                                  className="text-[11px] font-mono-num text-[#64748B] mt-0.5"
+                                  title={profile.authUid || undefined}
+                                >
+                                  {(profile.authUid || '').slice(0, 14)}…
+                                </div>
+                              </div>
+                            ) : row.linkageStatus === 'conflict' ? (
+                              <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-amber-800">
+                                <ShieldAlert className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+                                <span>Conflict</span>
+                              </span>
+                            ) : row.linkageStatus === 'missing_email' ? (
+                              <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-rose-700">
+                                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                                <span>Missing Email</span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[#64748B]">
+                                <Clock className="w-3.5 h-3.5 shrink-0" />
+                                <span>Not Linked</span>
+                              </span>
+                            )}
+                          </td>
+
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            {row.verificationStatus === 'verified' ? (
+                              <div>
+                                <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-emerald-700">
+                                  <MailCheck className="w-3.5 h-3.5 shrink-0" />
+                                  <span>Verified</span>
+                                </span>
+                                {(profile.emailVerifiedAt || profile.accountLinkedAt) && (
+                                  <div className="text-[11px] text-[#64748B] mt-0.5 tabular-nums">
+                                    {formatDateTime(
+                                      profile.emailVerifiedAt || profile.accountLinkedAt
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="inline-flex items-center gap-1.5 text-[12px] text-[#64748B]">
+                                <Clock className="w-3.5 h-3.5 shrink-0" />
+                                <span>Pending</span>
+                              </span>
+                            )}
+                          </td>
+
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            {row.activationStatus === 'active' && (
+                              <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-emerald-700">
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                <span>Active</span>
+                              </span>
+                            )}
+                            {row.activationStatus === 'not_registered' && (
+                              <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#3975E8]">
+                                <Clock className="w-3.5 h-3.5 shrink-0" />
+                                <span>Pending</span>
+                              </span>
+                            )}
+                            {row.activationStatus === 'requires_review' && (
+                              <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-amber-800">
+                                <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+                                <span>Requires Review</span>
+                              </span>
+                            )}
+                            {row.activationStatus === 'suspended' && (
+                              <div>
+                                <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-rose-700">
+                                  <Ban className="w-3.5 h-3.5 shrink-0" />
+                                  <span>Suspended</span>
+                                </span>
+                                {profile.suspendedAt && (
+                                  <div className="text-[11px] text-rose-700/80 mt-0.5 tabular-nums">
+                                    {formatDateTime(profile.suspendedAt)}
+                                  </div>
+                                )}
                               </div>
                             )}
-                          </div>
-                        )}
-                        {row.activationStatus === 'inactive' && (
-                          <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#64748B]">
-                            <span className="w-2 h-2 rounded-full bg-slate-400" />
-                            Inactive
-                          </span>
-                        )}
-                      </td>
+                            {row.activationStatus === 'inactive' && (
+                              <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#64748B]">
+                                <XCircle className="w-3.5 h-3.5 shrink-0" />
+                                <span>Inactive</span>
+                              </span>
+                            )}
+                          </td>
 
-                      <td className="py-3 px-4 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5">
-                          {profile.active && !isSuspended && (
-                            <>
-                              {isMarkedForReview ? (
+                          <td className="py-3 px-4 whitespace-nowrap text-[11.5px] text-[#64748B] tabular-nums">
+                            {formatDateTime(profile.updatedAt)}
+                          </td>
+
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              {profile.active && !isSuspended && (
+                                <>
+                                  {isMarkedForReview ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => openActionModal(row, 'review_cleared')}
+                                      className="glass-btn px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-emerald-800 inline-flex items-center gap-1 cursor-pointer"
+                                    >
+                                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                                      <span>Clear Review</span>
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => openActionModal(row, 'marked_for_review')}
+                                      className="glass-btn px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-amber-800 inline-flex items-center gap-1 cursor-pointer"
+                                    >
+                                      <Flag className="w-3.5 h-3.5 text-amber-600" />
+                                      <span>Flag Review</span>
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => openActionModal(row, 'access_suspended')}
+                                    className="glass-btn px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-rose-700 inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Ban className="w-3.5 h-3.5 text-rose-600" />
+                                    <span>Suspend</span>
+                                  </button>
+                                </>
+                              )}
+
+                              {profile.active && isSuspended && (
                                 <button
                                   type="button"
-                                  onClick={() => openActionModal(row, 'review_cleared')}
+                                  onClick={() => openActionModal(row, 'access_restored')}
                                   className="glass-btn px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-emerald-800 inline-flex items-center gap-1 cursor-pointer"
                                 >
-                                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                                  <span>Clear Review</span>
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => openActionModal(row, 'marked_for_review')}
-                                  className="glass-btn px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-amber-800 inline-flex items-center gap-1 cursor-pointer"
-                                >
-                                  <Flag className="w-3.5 h-3.5 text-amber-600" />
-                                  <span>Flag Review</span>
+                                  <RotateCcw className="w-3.5 h-3.5 text-emerald-600" />
+                                  <span>Restore Access</span>
                                 </button>
                               )}
-                              <button
-                                type="button"
-                                onClick={() => openActionModal(row, 'access_suspended')}
-                                className="glass-btn px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-rose-700 inline-flex items-center gap-1 cursor-pointer"
-                              >
-                                <Ban className="w-3.5 h-3.5 text-rose-600" />
-                                <span>Suspend</span>
-                              </button>
-                            </>
-                          )}
 
-                          {profile.active && isSuspended && (
-                            <button
-                              type="button"
-                              onClick={() => openActionModal(row, 'access_restored')}
-                              className="glass-btn px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-emerald-800 inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5 text-emerald-600" />
-                              <span>Restore Access</span>
-                            </button>
-                          )}
-
-                          {!profile.active && (
-                            <span className="text-[11.5px] text-[#64748B]">
-                              Manage in Faculty Master
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </section>
+                              {!profile.active && (
+                                <span className="text-[11.5px] text-[#64748B]">
+                                  Manage in Faculty Master
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          ))}
+        </div>
       )}
 
       {/* Governance Action Confirmation Modal */}

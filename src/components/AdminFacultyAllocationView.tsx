@@ -45,7 +45,11 @@ import {
   type SubjectFirstFilterSelection,
   type SubjectRowAllocationStatus,
 } from '../services/allocationLogic';
-import { academicYearMatches, resolveAcademicYearValueList } from '../services/academicYearRegistry';
+import {
+  academicYearMatches,
+  getSemesterPeriodInfo,
+  resolveAcademicYearValueList,
+} from '../services/academicYearRegistry';
 import type {
   AcademicYearRecord,
   AllocationDraft,
@@ -1133,7 +1137,7 @@ export const AdminFacultyAllocationView: React.FC<AdminFacultyAllocationViewProp
                   <option value="">Select Semester</option>
                   {contextOptions.semesters.map((sem) => (
                     <option key={sem} value={String(sem)}>
-                      Semester {toRomanNumeral(sem)} ({sem})
+                      Semester {toRomanNumeral(sem)} ({sem}) — {getSemesterPeriodInfo(sem).periodLabel}
                     </option>
                   ))}
                 </select>
@@ -1233,8 +1237,9 @@ export const AdminFacultyAllocationView: React.FC<AdminFacultyAllocationViewProp
                   <div className="space-y-1">
                     <h2 className="text-sm sm:text-base font-bold text-[#172554]">
                       {resolvedContext.programme} · {resolvedContext.regulation} · AY{' '}
-                      {resolvedContext.academicYear} · Semester {toRomanNumeral(resolvedContext.semester)} (
-                      {resolvedContext.semester})
+                      {resolvedContext.academicYear} · Batch {resolvedContext.batch} · Semester{' '}
+                      {toRomanNumeral(resolvedContext.semester)} ({resolvedContext.semester}) —{' '}
+                      {getSemesterPeriodInfo(resolvedContext.semester).periodLabel}
                     </h2>
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 tabular-nums">
                       <span>

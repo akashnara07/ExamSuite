@@ -1158,8 +1158,6 @@ export function App() {
     },
     subjects: {
       title: 'Subject Management',
-      subtitle:
-        'Consolidated Theory Subject Registry linked to Academic Curriculum with semester-wise Active/Inactive control',
     },
     'faculty-master': {
       title: 'Faculty Master',
@@ -1429,6 +1427,7 @@ export function App() {
               subjectActivations={subjectActivations}
               allocations={allocations}
               allocationDrafts={allocationDrafts}
+              allocationHistory={allocationHistory}
               questions={questions}
               drafts={drafts}
               submissions={submissions}

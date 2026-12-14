@@ -477,6 +477,7 @@ export function resolveAllocationFilterOptions(
     academicYears?: AcademicYearRecord[];
     batches: CurriculumBatch[];
     subjects: Subject[];
+    subjectActivations?: SubjectActivation[];
     allocations: SubjectAllocation[];
     allocationDrafts: AllocationDraft[];
     allocationHistory: AllocationHistoryRecord[];
@@ -566,14 +567,24 @@ export function resolveAllocationFilterOptions(
       ? selected.academicYear
       : '';
 
-  // 4. Batches (dependent on Programme, Regulation, Academic Year)
+  // 4. Batches (dependent on Programme, Regulation, Academic Year — merged across activations, allocations, drafts, history)
   const batchSet = new Set<string>();
   if (effProg && effReg && effAY) {
+    for (const act of dataset.subjectActivations ?? []) {
+      if (
+        act.programme === effProg &&
+        act.regulation === effReg &&
+        academicYearMatches(act.academicYear, effAY) &&
+        act.batch?.trim()
+      ) {
+        batchSet.add(act.batch.trim());
+      }
+    }
     for (const a of dataset.allocations) {
       const sub = subjectById.get(a.subjectId);
       const p = a.programme || sub?.programme;
       const r = a.regulation || sub?.regulation;
-      if (p === effProg && r === effReg && a.academicYear === effAY && a.batch?.trim()) {
+      if (p === effProg && r === effReg && academicYearMatches(a.academicYear, effAY) && a.batch?.trim()) {
         batchSet.add(a.batch.trim());
       }
     }
@@ -581,7 +592,7 @@ export function resolveAllocationFilterOptions(
       if (
         d.programme === effProg &&
         d.regulation === effReg &&
-        d.academicYear === effAY &&
+        academicYearMatches(d.academicYear, effAY) &&
         d.batch?.trim()
       ) {
         batchSet.add(d.batch.trim());
@@ -592,7 +603,7 @@ export function resolveAllocationFilterOptions(
         !h.contextKey.startsWith('audit_') &&
         h.programme === effProg &&
         h.regulation === effReg &&
-        h.academicYear === effAY &&
+        academicYearMatches(h.academicYear, effAY) &&
         h.batch?.trim()
       ) {
         batchSet.add(h.batch.trim());
@@ -673,9 +684,11 @@ export function resolveAllocationFilterOptions(
 }
 
 /**
- * Returns Active published Theory subjects belonging strictly to the selected academic context.
- * Subjects marked Inactive in Subject Management for `context.academicYear` are excluded from
- * new faculty allocations while their curriculum records and existing historical allocations remain intact.
+ * Returns Active published Theory subjects belonging strictly to the selected academic context
+ * (Programme + Regulation + Academic Year + Batch + Semester).
+ * Subjects marked Inactive in Subject Management for `(context.academicYear, context.batch)` are
+ * excluded from new faculty allocations while their curriculum records and existing historical
+ * allocations remain intact.
  */
 export function getSubjectsForAllocationContext(
   subjects: Subject[],
@@ -686,7 +699,7 @@ export function getSubjectsForAllocationContext(
     (s) =>
       s.published &&
       isEligibleTheorySubject(s) &&
-      isSubjectActiveForExamContext(s, subjectActivations, context.academicYear) &&
+      isSubjectActiveForExamContext(s, subjectActivations, context.academicYear, context.batch) &&
       s.programme === context.programme &&
       s.regulation === context.regulation &&
       s.academicYear === context.academicYear &&
@@ -701,7 +714,7 @@ export function getSubjectsForAllocationContext(
     (s) =>
       s.published &&
       isEligibleTheorySubject(s) &&
-      isSubjectActiveForExamContext(s, subjectActivations, context.academicYear) &&
+      isSubjectActiveForExamContext(s, subjectActivations, context.academicYear, context.batch) &&
       s.programme === context.programme &&
       s.regulation === context.regulation &&
       s.semester === context.semester
@@ -1037,12 +1050,14 @@ export function validateAllocationForPublish(
         subjectName: sub.name,
         reason: elig.reason || 'Only eligible Theory subjects are permitted in Faculty Allocation.',
       });
-    } else if (!isSubjectActiveForExamContext(sub, subjectActivations, context.academicYear)) {
+    } else if (
+      !isSubjectActiveForExamContext(sub, subjectActivations, context.academicYear, context.batch)
+    ) {
       issues.push({
         subjectId: sub.id,
         subjectCode: sub.code,
         subjectName: sub.name,
-        reason: `Subject is currently marked Inactive in Subject Management for AY ${context.academicYear}. Activate it before creating new allocations.`,
+        reason: `Subject is currently marked Inactive in Subject Management for AY ${context.academicYear} (Batch ${context.batch}). Activate it for this batch before creating new allocations.`,
       });
     }
   }
@@ -1492,7 +1507,7 @@ export function resolveFacultyAllocatedSubjects(
   const matchesUserAllocation = (a: SubjectAllocation): boolean => {
     if (!isPublishedActiveAllocation(a)) return false;
     const sub = subjectById.get(a.subjectId);
-    if (!sub || !isSubjectActiveForExamContext(sub, subjectActivations, a.academicYear)) {
+    if (!sub || !isSubjectActiveForExamContext(sub, subjectActivations, a.academicYear, a.batch)) {
       return false;
     }
     if (userProfileId && a.facultyProfileId && a.facultyProfileId === userProfileId) return true;
@@ -1968,14 +1983,24 @@ export function resolveSubjectFirstContextOptions(
       ? parsedSem
       : null;
 
-  // 5. Batches (auto-resolved to existing batch or 'Regular' so 4-filter selection works immediately)
+  // 5. Batches (discovered dynamically from subjectActivations, allocations, drafts, history; falls back to 'Regular' when no cohort exists yet)
   const batchSet = new Set<string>();
   if (effProg && effReg && effAY) {
+    for (const act of dataset.subjectActivations ?? []) {
+      if (
+        act.programme === effProg &&
+        act.regulation === effReg &&
+        academicYearMatches(act.academicYear, effAY) &&
+        act.batch?.trim()
+      ) {
+        batchSet.add(act.batch.trim());
+      }
+    }
     for (const a of dataset.allocations) {
       const sub = subjectById.get(a.subjectId);
       const p = (a.programme || sub?.programme || '').trim();
       const r = (a.regulation || sub?.regulation || '').trim();
-      if (p === effProg && r === effReg && a.academicYear === effAY && a.batch?.trim()) {
+      if (p === effProg && r === effReg && academicYearMatches(a.academicYear, effAY) && a.batch?.trim()) {
         batchSet.add(a.batch.trim());
       }
     }
@@ -1983,7 +2008,7 @@ export function resolveSubjectFirstContextOptions(
       if (
         d.programme === effProg &&
         d.regulation === effReg &&
-        d.academicYear === effAY &&
+        academicYearMatches(d.academicYear, effAY) &&
         d.batch?.trim()
       ) {
         batchSet.add(d.batch.trim());
@@ -1994,10 +2019,16 @@ export function resolveSubjectFirstContextOptions(
         !h.contextKey.startsWith('audit_') &&
         h.programme === effProg &&
         h.regulation === effReg &&
-        h.academicYear === effAY &&
+        academicYearMatches(h.academicYear, effAY) &&
         h.batch?.trim()
       ) {
         batchSet.add(h.batch.trim());
+      }
+    }
+    // Also surface existing cohort batches configured in subjectActivations across academic years
+    for (const act of dataset.subjectActivations ?? []) {
+      if (act.programme === effProg && act.regulation === effReg && act.batch?.trim()) {
+        batchSet.add(act.batch.trim());
       }
     }
     if (selected.batch?.trim()) {
@@ -2324,7 +2355,7 @@ export function resolveSubjectAllocationBoardState(params: {
     if (eligibleSubjectIdSet.has(a.subjectId)) continue;
     const sub = subjectById.get(a.subjectId) ?? null;
     if (!sub) continue;
-    if (isSubjectActiveForExamContext(sub, subjectActivations, context.academicYear)) continue;
+    if (isSubjectActiveForExamContext(sub, subjectActivations, context.academicYear, context.batch)) continue;
     if (seenPreservedSubIds.has(sub.id)) continue;
     seenPreservedSubIds.add(sub.id);
 
@@ -2536,7 +2567,7 @@ export function buildFacultyWiseAllocationSummaries(params: {
     seenAssignmentKeys.add(dedupeKey);
 
     const subjectActive = sub
-      ? isSubjectActiveForExamContext(sub, subjectActivations, academicYear)
+      ? isSubjectActiveForExamContext(sub, subjectActivations, academicYear, batch)
       : true;
     const status: 'published' | 'allocated' = isPublishedActiveAllocation(a)
       ? 'published'
@@ -2590,7 +2621,7 @@ export function buildFacultyWiseAllocationSummaries(params: {
       seenAssignmentKeys.add(dedupeKey);
 
       const subjectActive = sub
-        ? isSubjectActiveForExamContext(sub, subjectActivations, academicYear)
+        ? isSubjectActiveForExamContext(sub, subjectActivations, academicYear, batch)
         : true;
 
       bucket.assignedSubjects.push({

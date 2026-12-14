@@ -308,8 +308,9 @@ export interface Subject {
 /**
  * Context-scoped examination activation status stored separately from the authoritative
  * Academic Curriculum Subject document (`/subjects/{subjectId}`).
- * Scoped strictly to (subjectId + programme + regulation + academicYear + semester)
- * so toggling status in one regulation or examination cycle never alters another.
+ * Scoped strictly to (subjectId + programme + regulation + academicYear + batch + semester)
+ * so toggling status in one regulation, academic year, or admission batch never alters another.
+ * Legacy documents created prior to batch scoping omit `batch` and remain preserved.
  */
 export interface SubjectActivation {
   id: string;
@@ -318,6 +319,8 @@ export interface SubjectActivation {
   programme: string;
   regulation: string;
   academicYear: string;
+  /** Admission cohort / batch (e.g., "2026–2030", "2025–2029"). Optional for legacy unscoped records. */
+  batch?: string;
   year: 1 | 2 | 3 | 4;
   semester: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
   active: boolean;
