@@ -346,15 +346,16 @@ export function detectFacultyIdIssues(
 
 /**
  * Aligns a FacultyProfile so `username` matches the authoritative `facultyCode` (Faculty ID)
- * without ever overwriting an existing Faculty ID or creating duplicate records.
+ * and `normalizedEmail` holds the trimmed lowercase institutional email for secure Firestore
+ * equality queries, while strictly preserving the original Faculty Master email value and doc ID.
  */
 export function normalizeFacultyProfileRecord(profile: FacultyProfile): FacultyProfile {
   const trimmedCode = normalizeFacultyId(profile.facultyCode);
-  if (!trimmedCode) return profile;
+  const normalizedEmail = (profile.email || '').trim().toLowerCase();
   return {
     ...profile,
-    facultyCode: trimmedCode,
-    username: trimmedCode,
+    ...(trimmedCode ? { facultyCode: trimmedCode, username: trimmedCode } : {}),
+    ...(normalizedEmail ? { normalizedEmail } : {}),
   };
 }
 

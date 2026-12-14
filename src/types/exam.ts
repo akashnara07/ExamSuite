@@ -360,6 +360,7 @@ export interface AcademicYearRecord {
 export type FacultyAccountStatus =
   | 'not_registered'
   | 'pending_verification'
+  | 'verified_awaiting_link'
   | 'active'
   | 'requires_review'
   | 'suspended';
@@ -368,7 +369,8 @@ export interface FacultyProfile {
   id: string;
   facultyCode: string; // Institutional employee / faculty ID (e.g., FAC-102)
   fullName: string;
-  email: string; // Institutional email
+  email: string; // Institutional email (original Faculty Master value preserved)
+  normalizedEmail?: string | null; // Trimmed lowercase institutional email for secure Firestore equality queries
   username: string; // Stable login username
   authUid?: string | null; // Linked Firebase Auth UID (set only after verified email self-linking)
   accountStatus?: FacultyAccountStatus | null; // Governance lifecycle enforced by Firestore rules

@@ -1458,6 +1458,7 @@ export function App() {
               facultyProfiles={facultyProfiles}
               cloudSyncEnabled={isCloudSyncEnabled(user)}
               onSaveFacultyProfile={handleSaveFacultyProfile}
+              onNormalizeLegacyProfiles={handleImportFacultyProfiles}
               onRefreshProfiles={async () => {
                 if (isCloudSyncEnabled(user)) {
                   await syncEngine.pullFromCloud(user);

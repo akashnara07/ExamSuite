@@ -138,21 +138,68 @@ export type AuthOperationResult<T = AuthUser> =
         | 'requires_review'
         | 'uid_conflict'
         | 'not_authorized'
-        | 'provider_disabled';
+        | 'provider_disabled'
+        | 'permission_denied'
+        | 'network_error';
       resolvedEmailForResend?: string;
     };
+
+export type RegistrationErrorCode =
+  | 'account_exists_or_incomplete'
+  | 'weak_password'
+  | 'invalid_email'
+  | 'invalid_faculty_id'
+  | 'too_many_requests'
+  | 'provider_disabled'
+  | 'network_error'
+  | 'unknown';
 
 export type RegistrationResult =
   | {
       ok: true;
       facultyId: string;
+      email: string;
       maskedEmail: string;
+      verificationEmailSent: boolean;
+      verificationEmailError?: string;
+      verificationEmailCode?: string;
       message: string;
     }
   | {
       ok: false;
       error: string;
+      code?: RegistrationErrorCode;
     };
+
+export type ResendVerificationResult =
+  | { ok: true; alreadyVerified: boolean; message: string }
+  | {
+      ok: false;
+      error: string;
+      code?: 'invalid_input' | 'invalid_credentials' | 'too_many_requests' | 'network_error' | 'unknown';
+    };
+
+export type FirestoreLookupErrorCategory =
+  | 'permission_denied'
+  | 'unavailable'
+  | 'network_error'
+  | 'not_found'
+  | 'invalid_argument'
+  | 'unknown';
+
+export interface FirestoreOperationDiagnostic {
+  stage: string;
+  code: string;
+  category: FirestoreLookupErrorCategory;
+  retryable: boolean;
+}
+
+export interface FacultyProfileLookupResult {
+  candidates: FacultyProfile[];
+  errors: FirestoreOperationDiagnostic[];
+  hadPermissionDenied: boolean;
+  hadNetworkOrUnavailable: boolean;
+}
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -315,6 +362,12 @@ export function clearPendingRegistrationHint(): void {
 /**
  * Evaluates candidate Faculty Master profile(s) retrieved for an authenticated,
  * email-verified Firebase user during sign-in or first-time self-registration linking.
+ *
+ * Enforces:
+ * - Case-insensitive trimmed email matching (supporting both legacy `email` and `normalizedEmail`).
+ * - One email cannot link to multiple Faculty Master records (`duplicate_email`).
+ * - One Firebase Auth UID cannot link to multiple Faculty Master records (`uid_conflict`).
+ * - Canonical Faculty ID verification (`faculty_id_mismatch` blocks linking for Admin review).
  */
 export function evaluateFacultyProfileForSignIn(params: {
   candidates: FacultyProfile[];
@@ -325,12 +378,62 @@ export function evaluateFacultyProfileForSignIn(params: {
   const { candidates, enteredFacultyId, firebaseUid, verifiedEmail } = params;
   const normalizedVerifiedEmail = normalizeInstitutionalEmail(verifiedEmail);
 
+  const profileEmailMatches = (p: FacultyProfile): boolean => {
+    const rawNorm = normalizeInstitutionalEmail(p.email || '');
+    const explicitNorm = p.normalizedEmail ? normalizeInstitutionalEmail(p.normalizedEmail) : '';
+    return rawNorm === normalizedVerifiedEmail || (Boolean(explicitNorm) && explicitNorm === normalizedVerifiedEmail);
+  };
+
+  // Deduplicate candidates by document ID while preserving order
+  const uniqueById = new Map<string, FacultyProfile>();
+  for (const c of candidates) {
+    uniqueById.set(c.id, c);
+  }
+  const uniqueCandidates = Array.from(uniqueById.values());
+
+  const uidLinkedMatches = uniqueCandidates.filter(
+    (p) => Boolean((p.authUid || '').trim()) && (p.authUid || '').trim() === firebaseUid
+  );
+  const emailMatches = uniqueCandidates.filter(profileEmailMatches);
+
+  // Prevent a single Firebase UID from ever linking to multiple Faculty Master records
+  if (uidLinkedMatches.length > 1) {
+    return {
+      outcome: 'uid_conflict',
+      profile: uidLinkedMatches[0],
+      error:
+        'This authentication account is linked to multiple Faculty Master records. Access is paused pending Sessional Committee Administrator review.',
+    };
+  }
+
+  // Prevent a verified UID already bound to Profile A from linking to another email-matched Profile B
+  if (uidLinkedMatches.length === 1) {
+    const linkedId = uidLinkedMatches[0].id;
+    const conflictingEmailProfile = emailMatches.find((p) => p.id !== linkedId);
+    if (conflictingEmailProfile) {
+      return {
+        outcome: 'uid_conflict',
+        profile: conflictingEmailProfile,
+        error:
+          'This authentication account is already linked to a different Faculty Master record. Account linking has been blocked pending Sessional Committee Administrator review.',
+      };
+    }
+  }
+
+  // Prevent one institutional email from linking to multiple Faculty Master records
+  if (emailMatches.length > 1) {
+    return {
+      outcome: 'duplicate_email',
+      profile: emailMatches[0],
+      error:
+        'Multiple Faculty Master records match this institutional email. Account linking is paused pending Sessional Committee Administrator review.',
+    };
+  }
+
   // Filter strictly to records whose stored email matches the verified Firebase Auth email
   // or whose authUid is already bound to this Firebase UID.
-  const matching = candidates.filter(
-    (p) =>
-      (p.authUid && p.authUid === firebaseUid) ||
-      normalizeInstitutionalEmail(p.email) === normalizedVerifiedEmail
+  const matching = uniqueCandidates.filter(
+    (p) => (Boolean((p.authUid || '').trim()) && (p.authUid || '').trim() === firebaseUid) || profileEmailMatches(p)
   );
 
   if (matching.length === 0) {
@@ -344,6 +447,7 @@ export function evaluateFacultyProfileForSignIn(params: {
   if (matching.length > 1) {
     return {
       outcome: 'duplicate_email',
+      profile: matching[0],
       error:
         'Multiple Faculty Master records match this institutional email. Access is paused pending Sessional Committee Administrator review.',
     };
@@ -361,13 +465,14 @@ export function evaluateFacultyProfileForSignIn(params: {
     };
   }
 
-  // If the faculty member entered a Faculty ID on the login screen, enforce exact match (case-insensitive)
+  // If the faculty member entered a Faculty ID on the login screen, enforce exact canonical match (case-insensitive)
   if (enteredFacultyId !== undefined && enteredFacultyId.trim().length > 0) {
     if (facultyIdKey(enteredFacultyId) !== facultyIdKey(canonicalCode)) {
       return {
         outcome: 'faculty_id_mismatch',
+        profile,
         error:
-          'Invalid Faculty ID or credentials. Please verify your Faculty ID and institutional email and try again.',
+          'The Faculty ID you entered does not match the institutional email on file in Faculty Master. Account linking has been blocked — please verify your Faculty ID or contact the Sessional Committee Administrator for review.',
       };
     }
   }
@@ -410,8 +515,8 @@ export function evaluateFacultyProfileForSignIn(params: {
   }
 
   if (!storedUid) {
-    // Email MUST exactly match (case-insensitive) to permit one-time self-linking
-    if (normalizeInstitutionalEmail(profile.email) !== normalizedVerifiedEmail) {
+    // Normalized email MUST exactly match to permit one-time self-linking
+    if (!profileEmailMatches(profile)) {
       return {
         outcome: 'not_found',
         error:
@@ -531,6 +636,151 @@ function getFirebaseErrorCode(err: unknown): string {
     return (err as { code: string }).code;
   }
   return 'unknown';
+}
+
+/**
+ * Classifies Firestore / Firebase errors into structured, non-sensitive diagnostics
+ * so permission denials, network interruptions, and schema rejections are never
+ * silently converted into misleading "not found" results.
+ */
+export function classifyFirestoreError(err: unknown, stage: string): FirestoreOperationDiagnostic {
+  const code = getFirebaseErrorCode(err);
+  const rawMessage = err instanceof Error ? err.message.toLowerCase() : String(err || '').toLowerCase();
+
+  if (
+    code === 'permission-denied' ||
+    code === 'firestore/permission-denied' ||
+    rawMessage.includes('missing or insufficient permissions') ||
+    rawMessage.includes('permission-denied')
+  ) {
+    return { stage, code, category: 'permission_denied', retryable: false };
+  }
+
+  if (
+    code === 'unavailable' ||
+    code === 'firestore/unavailable' ||
+    code === 'deadline-exceeded' ||
+    code === 'aborted' ||
+    rawMessage.includes('client is offline') ||
+    rawMessage.includes('could not reach cloud firestore')
+  ) {
+    return { stage, code, category: 'unavailable', retryable: true };
+  }
+
+  if (
+    code === 'auth/network-request-failed' ||
+    rawMessage.includes('network') ||
+    rawMessage.includes('failed to fetch') ||
+    rawMessage.includes('offline')
+  ) {
+    return { stage, code, category: 'network_error', retryable: true };
+  }
+
+  if (code === 'not-found' || code === 'firestore/not-found') {
+    return { stage, code, category: 'not_found', retryable: false };
+  }
+
+  if (
+    code === 'invalid-argument' ||
+    code === 'failed-precondition' ||
+    code === 'firestore/invalid-argument' ||
+    code === 'firestore/failed-precondition'
+  ) {
+    return { stage, code, category: 'invalid_argument', retryable: false };
+  }
+
+  return { stage, code, category: 'unknown', retryable: true };
+}
+
+/**
+ * Maps a Firebase `sendEmailVerification` error code to an accurate, non-sensitive
+ * user-facing message without ever falsely claiming that the email was delivered.
+ */
+export function classifyVerificationSendError(code: string): {
+  error: string;
+  retryable: boolean;
+} {
+  if (code === 'auth/too-many-requests') {
+    return {
+      error:
+        'Your account was created, but Firebase temporarily throttled verification email delivery. Wait a few minutes and use "Retry Verification Email" below (do not create another account).',
+      retryable: true,
+    };
+  }
+  if (code === 'auth/network-request-failed') {
+    return {
+      error:
+        'Your account was created, but a network interruption prevented sending the verification email. Check your connection and use "Retry Verification Email" below (do not create another account).',
+      retryable: true,
+    };
+  }
+  return {
+    error:
+      'Your account was created, but we could not confirm delivery of the verification email right now. Use "Retry Verification Email" below or sign in later to request a fresh link (do not create another account).',
+    retryable: true,
+  };
+}
+
+/**
+ * Maps a Firebase `createUserWithEmailAndPassword` error code to a structured registration failure.
+ * Exported for deterministic automated testing.
+ */
+export function mapRegistrationAuthError(code: string): {
+  ok: false;
+  code: RegistrationErrorCode;
+  error: string;
+} {
+  if (code === 'auth/email-already-in-use') {
+    // Non-enumerating message: never disclose whether the email belongs to another person
+    return {
+      ok: false,
+      code: 'account_exists_or_incomplete',
+      error:
+        'Unable to create a new account with these details. If you have already registered, please sign in with your Faculty ID or use Forgot Password.',
+    };
+  }
+  if (code === 'auth/weak-password') {
+    return {
+      ok: false,
+      code: 'weak_password',
+      error: 'Password is too weak. Use at least 8 characters with both letters and numbers.',
+    };
+  }
+  if (code === 'auth/invalid-email') {
+    return {
+      ok: false,
+      code: 'invalid_email',
+      error: 'Enter a valid institutional email address.',
+    };
+  }
+  if (code === 'auth/too-many-requests') {
+    return {
+      ok: false,
+      code: 'too_many_requests',
+      error: 'Too many registration attempts. Please wait a few minutes and try again.',
+    };
+  }
+  if (code === 'auth/operation-not-allowed') {
+    return {
+      ok: false,
+      code: 'provider_disabled',
+      error:
+        'Email/Password authentication is not enabled in Firebase Console yet. Please ask the Administrator to enable Email/Password sign-in.',
+    };
+  }
+  if (code === 'auth/network-request-failed') {
+    return {
+      ok: false,
+      code: 'network_error',
+      error:
+        'Network error while contacting Firebase Authentication. Please check your connection and try again.',
+    };
+  }
+  return {
+    ok: false,
+    code: 'unknown',
+    error: 'Unable to complete registration right now. Please try again shortly.',
+  };
 }
 
 function logAuthEvent(
@@ -711,9 +961,12 @@ async function ensureBootstrappedAdminRecord(
 // Scoped Firestore Profile Lookup & Zero-Trust Account Linking
 // =============================================================================
 
-async function fetchOwnFacultyProfileCandidates(fbUser: FirebaseUser): Promise<FacultyProfile[]> {
+async function fetchOwnFacultyProfileCandidates(
+  fbUser: FirebaseUser
+): Promise<FacultyProfileLookupResult> {
   const email = normalizeInstitutionalEmail(fbUser.email || '');
   const byId = new Map<string, FacultyProfile>();
+  const errors: FirestoreOperationDiagnostic[] = [];
 
   // 1. Scoped query by own linked authUid
   try {
@@ -724,12 +977,40 @@ async function fetchOwnFacultyProfileCandidates(fbUser: FirebaseUser): Promise<F
       const p = d.data() as FacultyProfile;
       byId.set(p.id, p);
     }
-  } catch {
-    // Rules or offline error; proceed to verified email check
+  } catch (err) {
+    const diagnostic = classifyFirestoreError(err, 'lookup_by_auth_uid');
+    errors.push(diagnostic);
+    logAuthEvent('account_linking', 'lookup_error', {
+      operation: diagnostic.stage,
+      code: diagnostic.code,
+      category: diagnostic.category,
+      retryable: diagnostic.retryable,
+    });
   }
 
-  // 2. Scoped query by own verified institutional email (never reads any other faculty record)
+  // 2. Scoped queries by own verified institutional email (never reads any other faculty record)
+  // Queries both `normalizedEmail` (for legacy mixed-case Faculty Master records) and `email`
+  // (for existing lowercase records) using Firestore rules-enforced equality constraints.
   if (email && fbUser.emailVerified) {
+    try {
+      const normalizedSnap = await getDocs(
+        query(collection(db, 'facultyProfiles'), where('normalizedEmail', '==', email), limit(5))
+      );
+      for (const d of normalizedSnap.docs) {
+        const p = d.data() as FacultyProfile;
+        byId.set(p.id, p);
+      }
+    } catch (err) {
+      const diagnostic = classifyFirestoreError(err, 'lookup_by_normalized_email');
+      errors.push(diagnostic);
+      logAuthEvent('account_linking', 'lookup_error', {
+        operation: diagnostic.stage,
+        code: diagnostic.code,
+        category: diagnostic.category,
+        retryable: diagnostic.retryable,
+      });
+    }
+
     try {
       const emailSnap = await getDocs(
         query(collection(db, 'facultyProfiles'), where('email', '==', email), limit(5))
@@ -738,12 +1019,26 @@ async function fetchOwnFacultyProfileCandidates(fbUser: FirebaseUser): Promise<F
         const p = d.data() as FacultyProfile;
         byId.set(p.id, p);
       }
-    } catch {
-      // Rules or offline error
+    } catch (err) {
+      const diagnostic = classifyFirestoreError(err, 'lookup_by_email');
+      errors.push(diagnostic);
+      logAuthEvent('account_linking', 'lookup_error', {
+        operation: diagnostic.stage,
+        code: diagnostic.code,
+        category: diagnostic.category,
+        retryable: diagnostic.retryable,
+      });
     }
   }
 
-  return Array.from(byId.values());
+  return {
+    candidates: Array.from(byId.values()),
+    errors,
+    hadPermissionDenied: errors.some((e) => e.category === 'permission_denied'),
+    hadNetworkOrUnavailable: errors.some(
+      (e) => e.category === 'unavailable' || e.category === 'network_error'
+    ),
+  };
 }
 
 async function writeFacultySelfAuditEvent(params: {
@@ -759,11 +1054,11 @@ async function writeFacultySelfAuditEvent(params: {
     id: auditId,
     action,
     facultyProfileId: profile.id,
-    facultyCode: normalizeFacultyId(profile.facultyCode),
-    facultyEmail: normalizeInstitutionalEmail(profile.email),
+    facultyCode: normalizeFacultyId(profile.facultyCode) || 'UNASSIGNED',
+    facultyEmail: normalizeInstitutionalEmail(profile.normalizedEmail || profile.email),
     actorUid: fbUser.uid,
     actorEmail: normalizeInstitutionalEmail(fbUser.email || profile.email),
-    actorName: profile.fullName || normalizeFacultyId(profile.facultyCode),
+    actorName: profile.fullName || normalizeFacultyId(profile.facultyCode) || 'Faculty',
     actorRole: 'faculty',
     linkedUid: action === 'self_registration_linked' ? fbUser.uid : profile.authUid ?? null,
     reason: reason ?? null,
@@ -771,19 +1066,33 @@ async function writeFacultySelfAuditEvent(params: {
   };
   try {
     await setDoc(doc(db, 'facultyAccountAudit', auditId), event);
-  } catch {
-    // Non-fatal if offline or rejected by audit rules
+  } catch (err) {
+    const diagnostic = classifyFirestoreError(err, 'write_faculty_audit_event');
+    logAuthEvent('account_linking', 'audit_write_error', {
+      action,
+      operation: diagnostic.stage,
+      code: diagnostic.code,
+      category: diagnostic.category,
+    });
   }
 }
 
 /**
  * Performs the Firestore-rules-verified one-time UID link on an existing active Faculty Master record.
- * Never overwrites Faculty Master identity fields (name, email, department, designation, active).
+ * Never overwrites Faculty Master identity fields (name, email, facultyCode, department, designation, active).
  */
 async function performSecureFacultyUidLink(
   profile: FacultyProfile,
   fbUser: FirebaseUser
-): Promise<{ ok: true; updatedProfile: FacultyProfile } | { ok: false; error: string }> {
+): Promise<
+  | { ok: true; updatedProfile: FacultyProfile }
+  | {
+      ok: false;
+      code: 'permission_denied' | 'network_error' | 'requires_review';
+      error: string;
+      diagnostic: FirestoreOperationDiagnostic;
+    }
+> {
   const now = new Date().toISOString();
   const canonicalCode = normalizeFacultyId(profile.facultyCode);
 
@@ -817,12 +1126,40 @@ async function performSecureFacultyUidLink(
     logAuthEvent('account_linking', 'linked', { facultyProfileId: profile.id });
     return { ok: true, updatedProfile };
   } catch (err) {
-    const code = getFirebaseErrorCode(err);
-    logAuthEvent('account_linking', 'rejected', { code });
+    const diagnostic = classifyFirestoreError(err, 'link_faculty_uid');
+    logAuthEvent('account_linking', 'rejected', {
+      operation: diagnostic.stage,
+      code: diagnostic.code,
+      category: diagnostic.category,
+      retryable: diagnostic.retryable,
+    });
+
+    if (diagnostic.category === 'unavailable' || diagnostic.category === 'network_error') {
+      return {
+        ok: false,
+        code: 'network_error',
+        diagnostic,
+        error:
+          'A temporary network or database interruption occurred while linking your Faculty Master profile. Your account has been preserved — please check your connection and sign in again to retry.',
+      };
+    }
+
+    if (diagnostic.category === 'permission_denied') {
+      return {
+        ok: false,
+        code: 'permission_denied',
+        diagnostic,
+        error:
+          'Your institutional email is verified, but Firestore security rules rejected linking to this Faculty Master record. It may already be linked, inactive, flagged for review, or have a legacy email format. Your account has been preserved — please contact the Sessional Committee Administrator, then sign in again.',
+      };
+    }
+
     return {
       ok: false,
+      code: 'requires_review',
+      diagnostic,
       error:
-        'Unable to securely link your account to the Faculty Master profile. It may already be linked, inactive, or flagged for Administrator review.',
+        'Unable to securely link your account to the Faculty Master profile right now. Your account has been preserved — please try signing in again or contact the Sessional Committee Administrator.',
     };
   }
 }
@@ -831,7 +1168,7 @@ async function syncUserProfileDocument(
   fbUser: FirebaseUser,
   authUser: AuthUser,
   linkedProfile: FacultyProfile | null
-): Promise<boolean> {
+): Promise<{ ok: true } | { ok: false; diagnostic: FirestoreOperationDiagnostic }> {
   try {
     const profileRef = doc(db, 'users', fbUser.uid);
     const existing = await getDoc(profileRef);
@@ -840,7 +1177,7 @@ async function syncUserProfileDocument(
 
     const identityPatch: Record<string, unknown> = {
       displayName: authUser.displayName,
-      username: authUser.username,
+      username: canonicalFacultyCode || authUser.username,
       updatedAt: now,
     };
     if (authUser.role === 'admin') {
@@ -861,9 +1198,16 @@ async function syncUserProfileDocument(
     } else {
       await setDoc(profileRef, identityPatch, { merge: true });
     }
-    return true;
-  } catch {
-    return false;
+    return { ok: true };
+  } catch (err) {
+    const diagnostic = classifyFirestoreError(err, 'sync_user_profile');
+    logAuthEvent('account_linking', 'user_profile_sync_failed', {
+      operation: diagnostic.stage,
+      code: diagnostic.code,
+      category: diagnostic.category,
+      retryable: diagnostic.retryable,
+    });
+    return { ok: false, diagnostic };
   }
 }
 
@@ -877,7 +1221,8 @@ async function syncUserProfileDocument(
  * Security design (AI Studio Starter-tier compatible):
  * - Does NOT query `/facultyProfiles` while unauthenticated (never exposes the directory).
  * - Creates the Firebase Email/Password account using the submitted institutional email,
- *   sends mandatory Firebase email verification, and immediately signs out.
+ *   sends mandatory Firebase email verification (reporting delivery failures accurately),
+ *   and immediately signs out.
  * - Identity verification and one-time UID linking against the existing Faculty Master
  *   record occur strictly AFTER email verification succeeds and are enforced by Firestore Rules.
  */
@@ -891,43 +1236,79 @@ export async function registerFacultyAccount(params: {
   const normalizedEmail = normalizeInstitutionalEmail(params.email);
 
   if (!canonicalId) {
-    return { ok: false, error: 'Faculty ID is required.' };
+    return { ok: false, code: 'invalid_faculty_id', error: 'Faculty ID is required.' };
   }
   if (canonicalId.includes('@') || !isValidFacultyId(canonicalId)) {
     return {
       ok: false,
+      code: 'invalid_faculty_id',
       error:
         'Enter a valid institutional Faculty ID (letters, numbers, hyphens, dots, slashes, or underscores without spaces).',
     };
   }
   if (!isValidInstitutionalEmail(normalizedEmail)) {
-    return { ok: false, error: 'Enter a valid institutional email address.' };
+    return {
+      ok: false,
+      code: 'invalid_email',
+      error: 'Enter a valid institutional email address.',
+    };
   }
 
   const pwCheck = validateRegistrationPassword(params.password, params.confirmPassword);
   if (!pwCheck.valid) {
-    return { ok: false, error: pwCheck.error || 'Invalid password.' };
+    return { ok: false, code: 'weak_password', error: pwCheck.error || 'Invalid password.' };
   }
 
   activeAuthTransactionCount++;
   try {
     const cred = await createUserWithEmailAndPassword(auth, normalizedEmail, params.password);
+    let verificationEmailSent = false;
+    let verificationEmailError: string | undefined;
+    let verificationEmailCode: string | undefined;
+
     try {
       await sendEmailVerification(cred.user);
-    } catch {
-      // Even if email delivery is transiently throttled, keep user strictly signed out
+      verificationEmailSent = true;
+    } catch (verifyErr) {
+      verificationEmailCode = getFirebaseErrorCode(verifyErr);
+      const classified = classifyVerificationSendError(verificationEmailCode);
+      verificationEmailError = classified.error;
+      logAuthEvent('email_verification', 'send_failed', {
+        code: verificationEmailCode,
+        retryable: classified.retryable,
+      });
     }
 
     // Mandatory: never grant portal access before email verification succeeds
     await signOut(auth).catch(() => undefined);
 
     savePendingRegistrationHint(canonicalId, normalizedEmail);
-    logAuthEvent('self_registration', 'ok', { emailSent: true });
+    logAuthEvent('self_registration', verificationEmailSent ? 'ok' : 'verification_send_failed', {
+      emailSent: verificationEmailSent,
+      ...(verificationEmailCode ? { verifyCode: verificationEmailCode } : {}),
+    });
+
+    if (!verificationEmailSent) {
+      return {
+        ok: true,
+        facultyId: canonicalId,
+        email: normalizedEmail,
+        maskedEmail: maskEmailAddress(normalizedEmail),
+        verificationEmailSent: false,
+        verificationEmailCode,
+        verificationEmailError,
+        message:
+          verificationEmailError ||
+          'Your account was created, but verification email delivery could not be confirmed. Use Retry Verification Email below without creating another account.',
+      };
+    }
 
     return {
       ok: true,
       facultyId: canonicalId,
+      email: normalizedEmail,
       maskedEmail: maskEmailAddress(normalizedEmail),
+      verificationEmailSent: true,
       message:
         'Verification email sent. Open your institutional email inbox, click the Firebase verification link, and then return here to sign in and activate your Faculty Portal account.',
     };
@@ -935,58 +1316,26 @@ export async function registerFacultyAccount(params: {
     const code = getFirebaseErrorCode(err);
     logAuthEvent('self_registration', 'failed', { code });
     await signOut(auth).catch(() => undefined);
-
-    if (code === 'auth/email-already-in-use') {
-      // Non-enumerating message: never disclose whether the email belongs to another person
-      return {
-        ok: false,
-        error:
-          'Unable to create a new account with these details. If you have already registered, please sign in with your Faculty ID or use Forgot Password.',
-      };
-    }
-    if (code === 'auth/weak-password') {
-      return {
-        ok: false,
-        error: 'Password is too weak. Use at least 8 characters with both letters and numbers.',
-      };
-    }
-    if (code === 'auth/invalid-email') {
-      return { ok: false, error: 'Enter a valid institutional email address.' };
-    }
-    if (code === 'auth/too-many-requests') {
-      return {
-        ok: false,
-        error: 'Too many registration attempts. Please wait a few minutes and try again.',
-      };
-    }
-    if (code === 'auth/operation-not-allowed') {
-      return {
-        ok: false,
-        error:
-          'Email/Password authentication is not enabled in Firebase Console yet. Please ask the Administrator to enable Email/Password sign-in.',
-      };
-    }
-    return {
-      ok: false,
-      error: 'Unable to complete registration right now. Please try again shortly.',
-    };
+    return mapRegistrationAuthError(code);
   } finally {
     activeAuthTransactionCount = Math.max(0, activeAuthTransactionCount - 1);
   }
 }
 
 /**
- * Resends the Firebase email verification link for a newly registered, unverified account
+ * Resends the Firebase email verification link for an existing, unverified account
  * and immediately signs back out so unverified accounts never gain portal access.
+ * Never creates another Firebase Authentication account.
  */
 export async function resendFacultyVerificationEmail(params: {
   email: string;
   password: string;
-}): Promise<{ ok: true; alreadyVerified: boolean; message: string } | { ok: false; error: string }> {
+}): Promise<ResendVerificationResult> {
   const normalizedEmail = normalizeInstitutionalEmail(params.email);
   if (!isValidInstitutionalEmail(normalizedEmail) || !params.password) {
     return {
       ok: false,
+      code: 'invalid_input',
       error: 'Please enter your institutional email and password to resend the verification email.',
     };
   }
@@ -1001,7 +1350,7 @@ export async function resendFacultyVerificationEmail(params: {
       return {
         ok: true,
         alreadyVerified: true,
-        message: 'Your institutional email is already verified. You may now sign in.',
+        message: 'Your institutional email is already verified. You may now sign in to link and access your account.',
       };
     }
 
@@ -1017,16 +1366,38 @@ export async function resendFacultyVerificationEmail(params: {
     };
   } catch (err) {
     const code = getFirebaseErrorCode(err);
+    logAuthEvent('email_verification', 'resend_failed', { code });
     await signOut(auth).catch(() => undefined);
     if (code === 'auth/too-many-requests') {
       return {
         ok: false,
+        code: 'too_many_requests',
         error: 'Verification email was recently sent. Please wait a couple of minutes before requesting another.',
+      };
+    }
+    if (code === 'auth/network-request-failed') {
+      return {
+        ok: false,
+        code: 'network_error',
+        error: 'Network error while sending verification email. Please check your connection and try again.',
+      };
+    }
+    if (
+      code === 'auth/invalid-credential' ||
+      code === 'auth/wrong-password' ||
+      code === 'auth/user-not-found'
+    ) {
+      return {
+        ok: false,
+        code: 'invalid_credentials',
+        error:
+          'Unable to resend verification email with the entered password. Check your password or use Forgot Password to recover access.',
       };
     }
     return {
       ok: false,
-      error: 'Unable to resend verification email. Please verify your credentials and try again.',
+      code: 'unknown',
+      error: 'Unable to resend verification email right now. Please try again shortly.',
     };
   } finally {
     activeAuthTransactionCount = Math.max(0, activeAuthTransactionCount - 1);
@@ -1145,9 +1516,37 @@ export async function signInFaculty(params: {
     }
 
     // 3. Query ONLY own matching Faculty Master records (enforced by Firestore rules)
-    const candidates = await fetchOwnFacultyProfileCandidates(cred.user);
+    const lookup = await fetchOwnFacultyProfileCandidates(cred.user);
+
+    // Never convert a Firestore permission denial or network outage into a misleading "not found"
+    if (lookup.candidates.length === 0 && lookup.hadPermissionDenied) {
+      await signOut(auth).catch(() => undefined);
+      logAuthEvent('faculty_login', 'lookup_permission_denied', {
+        errorCount: lookup.errors.length,
+      });
+      return {
+        ok: false,
+        code: 'permission_denied',
+        error:
+          'Your institutional email is verified, but Firestore denied access while looking up your Faculty Master profile. Your account has been preserved — please ask the Sessional Committee Administrator to check your Faculty Master record and security rules, then sign in again.',
+      };
+    }
+
+    if (lookup.candidates.length === 0 && lookup.hadNetworkOrUnavailable) {
+      await signOut(auth).catch(() => undefined);
+      logAuthEvent('faculty_login', 'lookup_network_error', {
+        errorCount: lookup.errors.length,
+      });
+      return {
+        ok: false,
+        code: 'network_error',
+        error:
+          'A temporary network or database interruption occurred while verifying your Faculty Master record. Your account has been preserved — please check your internet connection and sign in again.',
+      };
+    }
+
     const evaluation = evaluateFacultyProfileForSignIn({
-      candidates,
+      candidates: lookup.candidates,
       enteredFacultyId: canonicalEnteredId,
       firebaseUid: cred.user.uid,
       verifiedEmail: tokenCheck.email || cred.user.email || resolvedEmail,
@@ -1169,6 +1568,42 @@ export async function signInFaculty(params: {
       };
     }
 
+    if (evaluation.outcome === 'faculty_id_mismatch' && evaluation.profile) {
+      await writeFacultySelfAuditEvent({
+        action: 'registration_conflict',
+        profile: evaluation.profile,
+        fbUser: cred.user,
+        reason: `Faculty ID mismatch during sign-in/linking (entered "${canonicalEnteredId}", Faculty Master has "${normalizeFacultyId(evaluation.profile.facultyCode)}").`,
+      });
+      await signOut(auth).catch(() => undefined);
+      logAuthEvent('faculty_login', 'faculty_id_mismatch');
+      return {
+        ok: false,
+        code: 'requires_review',
+        error:
+          evaluation.error ||
+          'The Faculty ID entered does not match Faculty Master. Account linking has been blocked pending Administrator review.',
+      };
+    }
+
+    if (evaluation.outcome === 'duplicate_email' && evaluation.profile) {
+      await writeFacultySelfAuditEvent({
+        action: 'registration_conflict',
+        profile: evaluation.profile,
+        fbUser: cred.user,
+        reason: 'Multiple Faculty Master records share this verified institutional email; linking blocked for Administrator review.',
+      });
+      await signOut(auth).catch(() => undefined);
+      logAuthEvent('faculty_login', 'duplicate_email');
+      return {
+        ok: false,
+        code: 'requires_review',
+        error:
+          evaluation.error ||
+          'Multiple Faculty Master records match this institutional email. Access is paused pending Administrator review.',
+      };
+    }
+
     if (
       evaluation.outcome !== 'ready_linked' &&
       evaluation.outcome !== 'ready_to_link'
@@ -1180,7 +1615,7 @@ export async function signInFaculty(params: {
           ? 'inactive_profile'
           : evaluation.outcome === 'suspended'
           ? 'suspended'
-          : evaluation.outcome === 'requires_review' || evaluation.outcome === 'duplicate_email'
+          : evaluation.outcome === 'requires_review'
           ? 'requires_review'
           : 'invalid_credentials';
       return {
@@ -1202,7 +1637,7 @@ export async function signInFaculty(params: {
         await signOut(auth).catch(() => undefined);
         return {
           ok: false,
-          code: 'requires_review',
+          code: linkResult.code,
           error: linkResult.error,
         };
       }
@@ -1225,14 +1660,33 @@ export async function signInFaculty(params: {
       emailVerified: true,
     };
 
-    const synced = await syncUserProfileDocument(cred.user, authUser, finalProfile);
-    if (!synced) {
+    const syncResult = await syncUserProfileDocument(cred.user, authUser, finalProfile);
+    if (!syncResult.ok) {
       await signOut(auth).catch(() => undefined);
+      if (
+        syncResult.diagnostic.category === 'unavailable' ||
+        syncResult.diagnostic.category === 'network_error'
+      ) {
+        return {
+          ok: false,
+          code: 'network_error',
+          error:
+            'A temporary network interruption prevented activating your Faculty Portal session. Your account and profile remain preserved — please sign in again to retry.',
+        };
+      }
+      if (syncResult.diagnostic.category === 'permission_denied') {
+        return {
+          ok: false,
+          code: 'permission_denied',
+          error:
+            'Firestore denied user profile activation while verifying your Faculty ID identity. Your account has been preserved — please ask the Sessional Committee Administrator to check your Faculty ID formatting and security rules, then sign in again.',
+        };
+      }
       return {
         ok: false,
         code: 'not_authorized',
         error:
-          'Unable to activate your Faculty Portal session right now. Please try signing in again or contact the Sessional Committee Administrator.',
+          'Unable to activate your Faculty Portal session right now. Your account has been preserved — please try signing in again or contact the Sessional Committee Administrator.',
       };
     }
 
@@ -1415,9 +1869,12 @@ export async function signInAdmin(params: {
       emailVerified: true,
     };
 
-    const synced = await syncUserProfileDocument(cred.user, authUser, null);
-    if (!synced) {
-      logAuthEvent('admin_login', 'user_profile_sync_warning');
+    const syncResult = await syncUserProfileDocument(cred.user, authUser, null);
+    if (!syncResult.ok) {
+      logAuthEvent('admin_login', 'user_profile_sync_warning', {
+        code: syncResult.diagnostic.code,
+        category: syncResult.diagnostic.category,
+      });
     }
     try {
       localStorage.removeItem(SESSION_STORAGE_KEY);
@@ -1511,6 +1968,12 @@ export async function requestPasswordReset(params: {
     if (code === 'auth/invalid-email') {
       return { ok: false, error: 'Please enter a valid institutional email address.' };
     }
+    if (code === 'auth/network-request-failed') {
+      return {
+        ok: false,
+        error: 'Network error while requesting a password reset link. Please check your connection and try again.',
+      };
+    }
 
     // Never reveal `auth/user-not-found` or expose any email address
     return { ok: true, message: genericSuccess };
@@ -1584,9 +2047,17 @@ export async function resolveFirebaseAuthUser(fbUser: FirebaseUser): Promise<Aut
   }
 
   // 2. Faculty session restoration: must have an active, non-suspended, UID-linked Faculty Master record
-  const candidates = await fetchOwnFacultyProfileCandidates(fbUser);
+  const lookup = await fetchOwnFacultyProfileCandidates(fbUser);
+  if (lookup.candidates.length === 0 && (lookup.hadPermissionDenied || lookup.hadNetworkOrUnavailable)) {
+    logAuthEvent('session_restore', 'faculty_lookup_error', {
+      permissionDenied: lookup.hadPermissionDenied,
+      networkOrUnavailable: lookup.hadNetworkOrUnavailable,
+    });
+    return null;
+  }
+
   const evaluation = evaluateFacultyProfileForSignIn({
-    candidates,
+    candidates: lookup.candidates,
     firebaseUid: fbUser.uid,
     verifiedEmail: email,
   });

@@ -22,6 +22,7 @@ import {
   getPendingRegistrationHint,
   getRememberedEmailForFacultyId,
   maskEmailAddress,
+  normalizeInstitutionalEmail,
   registerFacultyAccount,
   requestPasswordReset,
   resendFacultyVerificationEmail,
@@ -29,7 +30,7 @@ import {
   signInFaculty,
   type LoginPortalType,
 } from '../services/auth';
-import { facultyIdKey } from '../services/allocationLogic';
+import { facultyIdKey, normalizeFacultyId } from '../services/allocationLogic';
 import type { AuthUser } from '../types/exam';
 import { InstitutionalCrest } from './InstitutionalCrest';
 
@@ -53,12 +54,18 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
-  // Post-registration & unverified resend state
+  // Post-registration, recovery & unverified resend state
   const [registeredSummary, setRegisteredSummary] = useState<{
     facultyId: string;
+    email: string;
     maskedEmail: string;
+    verificationEmailSent: boolean;
+    verificationEmailError?: string;
     message: string;
   } | null>(null);
+  const [registrationRecoveryActive, setRegistrationRecoveryActive] = useState(false);
+  const [retryVerificationOpen, setRetryVerificationOpen] = useState(false);
+  const [retryVerificationPassword, setRetryVerificationPassword] = useState('');
   const [unverifiedEmailForResend, setUnverifiedEmailForResend] = useState<string | null>(null);
   const [resendingVerification, setResendingVerification] = useState(false);
 
@@ -94,6 +101,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
     setError(null);
     setInfoMessage(null);
     setUnverifiedEmailForResend(null);
+    setRegistrationRecoveryActive(false);
   };
 
   const switchPortal = (next: LoginPortalType) => {
@@ -108,6 +116,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
     setShowPassword(false);
     setShowConfirmPassword(false);
     setRegisteredSummary(null);
+    setRetryVerificationOpen(false);
+    setRetryVerificationPassword('');
     clearFeedback();
   };
 
@@ -122,7 +132,45 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
     setConfirmPassword('');
     setShowPassword(false);
     setShowConfirmPassword(false);
+    setRetryVerificationOpen(false);
+    setRetryVerificationPassword('');
     clearFeedback();
+  };
+
+  const handleContinueToSignInFromRegistration = () => {
+    const canonicalId = normalizeFacultyId(identifier);
+    const normalizedEmail = normalizeInstitutionalEmail(institutionalEmail);
+    setIdentifier(canonicalId);
+    setInstitutionalEmail(normalizedEmail);
+    setPassword('');
+    setConfirmPassword('');
+    setShowPassword(false);
+    setShowConfirmPassword(false);
+    setRegistrationRecoveryActive(false);
+    setError(null);
+    setUnverifiedEmailForResend(null);
+    setForceShowEmail(Boolean(normalizedEmail));
+    setMode('login');
+    setInfoMessage(
+      'Enter your existing password to sign in. If email verification is still pending, you can resend the verification link and then complete account linking.'
+    );
+  };
+
+  const handleForgotPasswordFromRegistration = () => {
+    const canonicalId = normalizeFacultyId(identifier);
+    const normalizedEmail = normalizeInstitutionalEmail(institutionalEmail);
+    setIdentifier(canonicalId);
+    setInstitutionalEmail(normalizedEmail);
+    setPassword('');
+    setConfirmPassword('');
+    setShowPassword(false);
+    setShowConfirmPassword(false);
+    setRegistrationRecoveryActive(false);
+    setError(null);
+    setInfoMessage(null);
+    setUnverifiedEmailForResend(null);
+    setForceShowEmail(Boolean(normalizedEmail));
+    setMode('forgot');
   };
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
@@ -203,18 +251,59 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
       });
       if (!result.ok) {
         setError(result.error);
+        if (result.code === 'account_exists_or_incomplete') {
+          setRegistrationRecoveryActive(true);
+        }
         return;
       }
       setRegisteredSummary({
         facultyId: result.facultyId,
+        email: result.email,
         maskedEmail: result.maskedEmail,
+        verificationEmailSent: result.verificationEmailSent,
+        verificationEmailError: result.verificationEmailError,
         message: result.message,
       });
+      setRetryVerificationOpen(!result.verificationEmailSent);
+      setRetryVerificationPassword('');
       setPassword('');
       setConfirmPassword('');
       setMode('verify-sent');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleRetryPostRegistrationVerification = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!registeredSummary) return;
+    setResendingVerification(true);
+    setError(null);
+    setInfoMessage(null);
+    try {
+      const res = await resendFacultyVerificationEmail({
+        email: registeredSummary.email,
+        password: retryVerificationPassword,
+      });
+      setRetryVerificationPassword('');
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setInfoMessage(res.message);
+      setRegisteredSummary((prev) =>
+        prev
+          ? {
+              ...prev,
+              verificationEmailSent: true,
+              verificationEmailError: undefined,
+              message: res.message,
+            }
+          : prev
+      );
+      setRetryVerificationOpen(false);
+    } finally {
+      setResendingVerification(false);
     }
   };
 
@@ -590,7 +679,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                         value={identifier}
                         onChange={(e) => {
                           setIdentifier(e.target.value);
-                          if (error) setError(null);
+                          if (error || registrationRecoveryActive) clearFeedback();
                         }}
                         placeholder="Enter institutional Faculty ID"
                         className="glass-input w-full rounded-xl pl-10 pr-4 py-2.5 text-sm"
@@ -618,7 +707,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                         value={institutionalEmail}
                         onChange={(e) => {
                           setInstitutionalEmail(e.target.value);
-                          if (error) setError(null);
+                          if (error || registrationRecoveryActive) clearFeedback();
                         }}
                         placeholder="name@srmist.edu.in"
                         className="glass-input w-full rounded-xl pl-10 pr-4 py-2.5 text-sm"
@@ -745,6 +834,42 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                     </div>
                   )}
 
+                  {registrationRecoveryActive && (
+                    <div
+                      role="region"
+                      aria-label="Account recovery options"
+                      className="rounded-2xl bg-blue-50/85 border border-blue-200/90 p-3.5 space-y-2.5"
+                    >
+                      <div className="space-y-1">
+                        <p className="text-xs font-semibold text-[#172554]">
+                          Already started registration or have an existing account?
+                        </p>
+                        <p className="text-[11.5px] text-[#475569] leading-relaxed">
+                          Continue to Sign In to finish email verification and link your Faculty
+                          Master profile, or reset your password if you do not remember it.
+                        </p>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={handleContinueToSignInFromRegistration}
+                          className="glass-btn-primary rounded-xl py-2 px-3 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          <span>Continue to Sign In</span>
+                          <ArrowRight className="w-3.5 h-3.5 shrink-0" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleForgotPasswordFromRegistration}
+                          className="glass-btn rounded-xl py-2 px-3 text-xs font-semibold text-[#172554] hover:text-[#3975E8] flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          <KeyRound className="w-3.5 h-3.5 text-[#3975E8] shrink-0" />
+                          <span>Forgot Password</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
                   <button
                     type="submit"
                     disabled={submitting}
@@ -768,16 +893,22 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
               </>
             )}
 
-            {/* MODE 3: EMAIL VERIFICATION SENT CONFIRMATION */}
+            {/* MODE 3: EMAIL VERIFICATION CONFIRMATION / DELIVERY RETRY */}
             {mode === 'verify-sent' && registeredSummary && (
               <div className="space-y-4">
                 <div className="flex items-start gap-3">
                   <div className="w-10 h-10 rounded-xl icon-glass-blue flex items-center justify-center shrink-0">
-                    <MailCheck className="w-5 h-5 text-[#3975E8]" />
+                    {registeredSummary.verificationEmailSent ? (
+                      <MailCheck className="w-5 h-5 text-[#3975E8]" />
+                    ) : (
+                      <AlertCircle className="w-5 h-5 text-amber-600" />
+                    )}
                   </div>
                   <div>
                     <h2 className="font-display text-lg font-bold text-[#172554]">
-                      Verify Your Institutional Email
+                      {registeredSummary.verificationEmailSent
+                        ? 'Verify Your Institutional Email'
+                        : 'Account Created — Verification Email Not Sent'}
                     </h2>
                     <p className="text-xs text-[#64748B] mt-0.5">
                       Faculty ID: <strong className="text-[#172554]">{registeredSummary.facultyId}</strong>
@@ -787,26 +918,109 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                   </div>
                 </div>
 
-                <div className="rounded-2xl bg-emerald-50/85 border border-emerald-200/90 p-3.5 text-xs text-emerald-900 leading-relaxed flex items-start gap-2.5">
-                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
-                  <span>{registeredSummary.message}</span>
-                </div>
+                {registeredSummary.verificationEmailSent ? (
+                  <div className="rounded-2xl bg-emerald-50/85 border border-emerald-200/90 p-3.5 text-xs text-emerald-900 leading-relaxed flex items-start gap-2.5">
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                    <span>{registeredSummary.message}</span>
+                  </div>
+                ) : (
+                  <div
+                    role="alert"
+                    className="rounded-2xl bg-amber-50/90 border border-amber-200/90 p-3.5 text-xs text-amber-900 leading-relaxed flex items-start gap-2.5"
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                    <span>{registeredSummary.verificationEmailError || registeredSummary.message}</span>
+                  </div>
+                )}
 
-                <ol className="rounded-2xl bg-white/60 border border-white/85 p-4 space-y-2 text-xs text-[#475569] list-decimal pl-7">
-                  <li>Open your institutional email inbox and locate the verification message.</li>
-                  <li>Click the verification link to confirm ownership of your institutional email.</li>
-                  <li>
-                    Return to the Sign In screen and log in with your Faculty ID and password to
-                    activate your linked Faculty Master profile.
-                  </li>
-                </ol>
+                {error && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2.5 rounded-xl bg-red-50/90 border border-red-200/90 px-3.5 py-2.5 text-xs text-red-700"
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                    <span>{error}</span>
+                  </div>
+                )}
+
+                {infoMessage && (
+                  <div
+                    role="status"
+                    className="flex items-start gap-2.5 rounded-xl bg-emerald-50/90 border border-emerald-200/90 px-3.5 py-2.5 text-xs text-emerald-800"
+                  >
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                    <span>{infoMessage}</span>
+                  </div>
+                )}
+
+                {retryVerificationOpen ? (
+                  <form
+                    onSubmit={handleRetryPostRegistrationVerification}
+                    className="rounded-2xl bg-white/65 border border-white/85 p-3.5 space-y-2.5"
+                    noValidate
+                  >
+                    <p className="text-xs font-semibold text-[#172554]">
+                      Retry Verification Email (existing account preserved)
+                    </p>
+                    <p className="text-[11px] text-[#64748B] leading-snug">
+                      Re-enter the password you just created to resend the verification email without
+                      creating another account.
+                    </p>
+                    <div className="relative">
+                      <Lock
+                        className="w-4 h-4 text-[#64748B] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                        aria-hidden="true"
+                      />
+                      <input
+                        type="password"
+                        autoComplete="current-password"
+                        value={retryVerificationPassword}
+                        onChange={(e) => {
+                          setRetryVerificationPassword(e.target.value);
+                          if (error) setError(null);
+                        }}
+                        placeholder="Enter your password to retry"
+                        className="glass-input w-full rounded-xl pl-10 pr-4 py-2 text-xs"
+                        required
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={resendingVerification || !retryVerificationPassword}
+                      className="glass-btn w-full rounded-xl py-2 px-3 text-xs font-semibold text-[#172554] hover:text-[#3975E8] flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 text-[#3975E8] ${resendingVerification ? 'animate-spin' : ''}`}
+                      />
+                      <span>
+                        {resendingVerification
+                          ? 'Sending verification email…'
+                          : 'Retry Verification Email'}
+                      </span>
+                    </button>
+                  </form>
+                ) : (
+                  <ol className="rounded-2xl bg-white/60 border border-white/85 p-4 space-y-2 text-xs text-[#475569] list-decimal pl-7">
+                    <li>Open your institutional email inbox and locate the verification message.</li>
+                    <li>Click the verification link to confirm ownership of your institutional email.</li>
+                    <li>
+                      Return to the Sign In screen and log in with your Faculty ID and password to
+                      activate your linked Faculty Master profile.
+                    </li>
+                  </ol>
+                )}
 
                 <button
                   type="button"
                   onClick={() => {
                     setIdentifier(registeredSummary.facultyId);
+                    setInstitutionalEmail(registeredSummary.email);
+                    setPassword('');
+                    setConfirmPassword('');
                     setMode('login');
-                    setForceShowEmail(false);
+                    setForceShowEmail(true);
+                    setRetryVerificationOpen(false);
+                    setRetryVerificationPassword('');
                     clearFeedback();
                   }}
                   className="glass-btn-primary w-full rounded-xl py-2.5 px-5 text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer"
@@ -814,6 +1028,21 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                   <span>Continue to Sign In</span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
+
+                {!retryVerificationOpen && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRetryVerificationOpen(true);
+                      setError(null);
+                      setInfoMessage(null);
+                    }}
+                    className="glass-btn w-full rounded-xl py-2 px-4 text-xs font-semibold text-[#172554] flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 text-[#3975E8]" />
+                    <span>Didn&apos;t receive the email? Resend Verification</span>
+                  </button>
+                )}
               </div>
             )}
 

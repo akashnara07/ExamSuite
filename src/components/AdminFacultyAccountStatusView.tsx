@@ -8,6 +8,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Download,
   Flag,
   History,
   MailCheck,
@@ -16,6 +17,7 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Users,
   X,
   XCircle,
@@ -28,6 +30,8 @@ import type {
 } from '../types/exam';
 import {
   buildAdminGovernanceProfileUpdate,
+  buildLegacyProfileNormalizationPlan,
+  buildLegacyProfilesBackupJson,
   classifyFacultyAccountStatuses,
   fetchFacultyAccountAuditHistory,
   recordFacultyAccountAuditEvent,
@@ -40,10 +44,19 @@ interface AdminFacultyAccountStatusViewProps {
   facultyProfiles: FacultyProfile[];
   cloudSyncEnabled: boolean;
   onSaveFacultyProfile: (profile: FacultyProfile) => Promise<void>;
+  onNormalizeLegacyProfiles?: (profiles: FacultyProfile[]) => Promise<void>;
   onRefreshProfiles: () => Promise<void>;
 }
 
-type StatusFilterTab = 'all' | 'active' | 'pending' | 'conflicts' | 'suspended' | 'inactive';
+type StatusFilterTab =
+  | 'all'
+  | 'active'
+  | 'awaiting_link'
+  | 'pending_verification'
+  | 'not_registered'
+  | 'conflicts'
+  | 'suspended'
+  | 'inactive';
 
 type GovernanceActionType =
   | 'marked_for_review'
@@ -91,6 +104,7 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
   facultyProfiles,
   cloudSyncEnabled,
   onSaveFacultyProfile,
+  onNormalizeLegacyProfiles,
   onRefreshProfiles,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
@@ -101,6 +115,10 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
   const [pendingAction, setPendingAction] = useState<PendingActionModal | null>(null);
   const [actionNote, setActionNote] = useState('');
   const [applyingAction, setApplyingAction] = useState(false);
+
+  // Controlled Admin legacy identity normalization modal (adds normalizedEmail / trims legacy facultyCode without touching statuses)
+  const [normalizeModalOpen, setNormalizeModalOpen] = useState(false);
+  const [applyingNormalization, setApplyingNormalization] = useState(false);
 
   // Audit history panel
   const [auditOpen, setAuditOpen] = useState(false);
@@ -119,6 +137,11 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
     [facultyProfiles]
   );
 
+  const normalizationPlan = useMemo(
+    () => buildLegacyProfileNormalizationPlan(facultyProfiles, user),
+    [facultyProfiles, user]
+  );
+
   const linkedAccountCount = useMemo(
     () => rows.filter((r) => r.linkageStatus === 'linked').length,
     [rows]
@@ -133,7 +156,19 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
     const q = searchQuery.trim().toLowerCase();
     return rows.filter((row) => {
       if (statusFilter === 'active' && row.activationStatus !== 'active') return false;
-      if (statusFilter === 'pending' && row.activationStatus !== 'not_registered') {
+      if (
+        statusFilter === 'awaiting_link' &&
+        row.activationStatus !== 'verified_awaiting_link'
+      ) {
+        return false;
+      }
+      if (
+        statusFilter === 'pending_verification' &&
+        row.activationStatus !== 'pending_verification'
+      ) {
+        return false;
+      }
+      if (statusFilter === 'not_registered' && row.activationStatus !== 'not_registered') {
         return false;
       }
       if (
@@ -264,11 +299,58 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
     }
   };
 
+  const handleDownloadBackup = () => {
+    const json = buildLegacyProfilesBackupJson(facultyProfiles);
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `srmcop_faculty_profiles_backup_${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleApplyLegacyNormalization = async () => {
+    if (!onNormalizeLegacyProfiles || normalizationPlan.safeToApply.length === 0) return;
+    setApplyingNormalization(true);
+    setBanner(null);
+    try {
+      await onNormalizeLegacyProfiles(normalizationPlan.safeToApply);
+      setNormalizeModalOpen(false);
+      setBanner({
+        type: 'success',
+        message: `Normalized lookup indexes for ${normalizationPlan.safeToApply.length} Faculty Master record${
+          normalizationPlan.safeToApply.length === 1 ? '' : 's'
+        } while preserving original emails, document IDs, and account statuses.${
+          normalizationPlan.blockedItems.length > 0
+            ? ` ${normalizationPlan.blockedItems.length} conflicted record(s) were skipped for manual review.`
+            : ''
+        }`,
+      });
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Unable to apply Faculty Master identity index normalization.',
+      });
+    } finally {
+      setApplyingNormalization(false);
+    }
+  };
+
   const filterTabs: Array<{ id: StatusFilterTab; label: string }> = [
     { id: 'all', label: `All (${summary.total})` },
     { id: 'active', label: `Active (${summary.linkedActive})` },
-    { id: 'pending', label: `Pending (${summary.notRegistered})` },
-    { id: 'conflicts', label: `Conflicts (${summary.requiresReviewOrConflict})` },
+    ...(summary.verifiedAwaitingLink > 0
+      ? [{ id: 'awaiting_link' as const, label: `Verified / Awaiting Link (${summary.verifiedAwaitingLink})` }]
+      : []),
+    ...(summary.pendingVerification > 0
+      ? [{ id: 'pending_verification' as const, label: `Pending Verification (${summary.pendingVerification})` }]
+      : []),
+    { id: 'not_registered', label: `Not Registered (${summary.notRegistered})` },
+    { id: 'conflicts', label: `Conflict (${summary.requiresReviewOrConflict})` },
     { id: 'suspended', label: `Suspended (${summary.suspended})` },
     ...(summary.inactive > 0 ? [{ id: 'inactive' as const, label: `Inactive (${summary.inactive})` }] : []),
   ];
@@ -289,6 +371,16 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onNormalizeLegacyProfiles && normalizationPlan.items.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setNormalizeModalOpen(true)}
+              className="glass-btn px-3.5 py-2 rounded-xl text-[12.5px] font-medium text-amber-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-amber-600" />
+              <span>Normalize Lookup Index ({normalizationPlan.items.length})</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={handleRefresh}
@@ -359,23 +451,27 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
         </div>
         <div className="glass-panel rounded-2xl p-4">
           <p className="text-[11.5px] font-medium text-[#64748B] uppercase tracking-wider">
-            Linked Accounts
+            Active &amp; Linked
           </p>
           <p className="text-2xl font-bold text-emerald-700 tabular-nums mt-1">
-            {linkedAccountCount}
+            {summary.linkedActive}
           </p>
           <p className="text-[11.5px] text-[#64748B] mt-0.5">
-            {summary.linkedActive} verified &amp; active
+            {linkedAccountCount} UID linked total
           </p>
         </div>
         <div className="glass-panel rounded-2xl p-4">
           <p className="text-[11.5px] font-medium text-[#64748B] uppercase tracking-wider">
-            Pending Verification
+            Not Registered
           </p>
           <p className="text-2xl font-bold text-[#3975E8] tabular-nums mt-1">
             {summary.notRegistered}
           </p>
-          <p className="text-[11.5px] text-[#64748B] mt-0.5">Awaiting self-registration</p>
+          <p className="text-[11.5px] text-[#64748B] mt-0.5">
+            {summary.pendingVerification + summary.verifiedAwaitingLink > 0
+              ? `${summary.pendingVerification} pending · ${summary.verifiedAwaitingLink} awaiting link`
+              : 'No linked Auth account'}
+          </p>
         </div>
         <div className="glass-panel rounded-2xl p-4">
           <p className="text-[11.5px] font-medium text-[#64748B] uppercase tracking-wider">
@@ -384,11 +480,11 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
           <p className="text-2xl font-bold text-amber-700 tabular-nums mt-1">
             {summary.requiresReviewOrConflict}
           </p>
-          <p className="text-[11.5px] text-[#64748B] mt-0.5">Flagged for review</p>
+          <p className="text-[11.5px] text-[#64748B] mt-0.5">Requires Admin review</p>
         </div>
         <div className="glass-panel rounded-2xl p-4">
           <p className="text-[11.5px] font-medium text-[#64748B] uppercase tracking-wider">
-            Suspended Accounts
+            Suspended
           </p>
           <p className="text-2xl font-bold text-rose-700 tabular-nums mt-1">{summary.suspended}</p>
           <p className="text-[11.5px] text-[#64748B] mt-0.5">Access blocked</p>
@@ -654,6 +750,11 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
                                   {(profile.authUid || '').slice(0, 14)}…
                                 </div>
                               </div>
+                            ) : row.linkageStatus === 'awaiting_link' ? (
+                              <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-indigo-700">
+                                <Clock className="w-3.5 h-3.5 shrink-0" />
+                                <span>Awaiting Link</span>
+                              </span>
                             ) : row.linkageStatus === 'conflict' ? (
                               <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-amber-800">
                                 <ShieldAlert className="w-3.5 h-3.5 shrink-0 text-amber-600" />
@@ -687,10 +788,15 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
                                   </div>
                                 )}
                               </div>
+                            ) : row.verificationStatus === 'pending_verification' ? (
+                              <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[#3975E8]">
+                                <Clock className="w-3.5 h-3.5 shrink-0" />
+                                <span>Pending Verification</span>
+                              </span>
                             ) : (
                               <span className="inline-flex items-center gap-1.5 text-[12px] text-[#64748B]">
                                 <Clock className="w-3.5 h-3.5 shrink-0" />
-                                <span>Pending</span>
+                                <span>Not Verified</span>
                               </span>
                             )}
                           </td>
@@ -702,16 +808,28 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
                                 <span>Active</span>
                               </span>
                             )}
-                            {row.activationStatus === 'not_registered' && (
+                            {row.activationStatus === 'verified_awaiting_link' && (
+                              <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-indigo-700">
+                                <MailCheck className="w-3.5 h-3.5 shrink-0" />
+                                <span>Verified / Awaiting Link</span>
+                              </span>
+                            )}
+                            {row.activationStatus === 'pending_verification' && (
                               <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#3975E8]">
                                 <Clock className="w-3.5 h-3.5 shrink-0" />
-                                <span>Pending</span>
+                                <span>Pending Verification</span>
+                              </span>
+                            )}
+                            {row.activationStatus === 'not_registered' && (
+                              <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[#64748B]">
+                                <Clock className="w-3.5 h-3.5 shrink-0" />
+                                <span>Not Registered</span>
                               </span>
                             )}
                             {row.activationStatus === 'requires_review' && (
                               <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-amber-800">
                                 <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-600" />
-                                <span>Requires Review</span>
+                                <span>Conflict</span>
                               </span>
                             )}
                             {row.activationStatus === 'suspended' && (
@@ -899,6 +1017,109 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
                 }`}
               >
                 {applyingAction ? 'Applying…' : 'Confirm Action'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Controlled Admin Legacy Identity Index Normalization Modal */}
+      {normalizeModalOpen && onNormalizeLegacyProfiles && (
+        <div className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="glass-panel-strong rounded-3xl w-full max-w-2xl p-6 space-y-4 max-h-[85vh] flex flex-col">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-[16px] font-semibold text-[#172554]">
+                  Normalize Faculty Master Lookup Indexes
+                </h3>
+                <p className="text-[12.5px] text-[#64748B] mt-1">
+                  Adds canonical lowercase <code>normalizedEmail</code> indexes and trims stray
+                  whitespace on legacy Faculty IDs for reliable Firestore linking. Original email
+                  values, document IDs, linked UIDs, and account statuses remain strictly preserved.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNormalizeModalOpen(false)}
+                className="p-1.5 rounded-xl hover:bg-white/70 text-[#64748B] cursor-pointer"
+                aria-label="Close normalization modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 glass-subsurface rounded-xl px-3.5 py-2.5 text-[12px]">
+              <span className="text-[#475569]">
+                <strong className="text-[#172554] tabular-nums">
+                  {normalizationPlan.safeToApply.length}
+                </strong>{' '}
+                ready to normalize
+                {normalizationPlan.blockedItems.length > 0 && (
+                  <>
+                    {' · '}
+                    <strong className="text-amber-800 tabular-nums">
+                      {normalizationPlan.blockedItems.length}
+                    </strong>{' '}
+                    skipped due to conflicts
+                  </>
+                )}
+              </span>
+              <button
+                type="button"
+                onClick={handleDownloadBackup}
+                className="text-[#3975E8] font-semibold hover:underline inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download Backup JSON</span>
+              </button>
+            </div>
+
+            <div className="overflow-y-auto flex-1 rounded-xl border border-slate-200/70 bg-white/60 divide-y divide-slate-200/60 text-[12px]">
+              {normalizationPlan.items.map((item) => (
+                <div key={item.profile.id} className="px-3.5 py-2.5 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[#172554]">
+                      {item.profile.fullName}{' '}
+                      <span className="text-[#64748B] font-normal">
+                        ({item.canonicalFacultyCode || item.originalFacultyCode || 'No ID'})
+                      </span>
+                    </span>
+                    {item.blockedByConflict ? (
+                      <span className="text-[11px] font-semibold text-amber-800">
+                        Skipped: {item.conflictReason}
+                      </span>
+                    ) : (
+                      <span className="text-[11px] font-semibold text-emerald-700">Ready</span>
+                    )}
+                  </div>
+                  <div className="text-[11.5px] text-[#475569]">
+                    Email: <code>{item.originalEmail}</code> → index:{' '}
+                    <code>{item.normalizedEmail}</code>
+                  </div>
+                  <div className="text-[11px] text-[#64748B]">{item.reasons.join(' · ')}</div>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setNormalizeModalOpen(false)}
+                className="glass-btn px-4 py-2 rounded-xl text-[12.5px] font-medium cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={applyingNormalization || normalizationPlan.safeToApply.length === 0}
+                onClick={handleApplyLegacyNormalization}
+                className="glass-btn-primary px-4 py-2 rounded-xl text-[12.5px] font-semibold cursor-pointer"
+              >
+                {applyingNormalization
+                  ? 'Normalizing…'
+                  : `Normalize ${normalizationPlan.safeToApply.length} Record${
+                      normalizationPlan.safeToApply.length === 1 ? '' : 's'
+                    }`}
               </button>
             </div>
           </div>

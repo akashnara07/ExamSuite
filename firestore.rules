@@ -50,9 +50,23 @@ service cloud.firestore {
     function isValidFacultyAccountStatus(s) {
       return s == 'not_registered'
         || s == 'pending_verification'
+        || s == 'verified_awaiting_link'
         || s == 'active'
         || s == 'requires_review'
         || s == 'suspended';
+    }
+
+    function normalizeFacultyCodeRule(code) {
+      return code.trim().replace('\\s+', '');
+    }
+
+    function matchesVerifiedFacultyEmail(profileData) {
+      return profileData.email.trim().lower() == request.auth.token.email.trim().lower()
+        || (
+          'normalizedEmail' in profileData
+          && profileData.normalizedEmail is string
+          && profileData.normalizedEmail == request.auth.token.email.trim().lower()
+        );
     }
 
     function isValidFacultyAccountAuditAction(a) {
@@ -129,7 +143,10 @@ service cloud.firestore {
         && isNonEmptyString(data.facultyProfileId, 128)
         && exists(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId))
         && get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data.active == true
-        && get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data.facultyCode == data.facultyCode
+        && (
+          get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data.facultyCode == data.facultyCode
+          || normalizeFacultyCodeRule(get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data.facultyCode) == normalizeFacultyCodeRule(data.facultyCode)
+        )
         && get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data.authUid == request.auth.uid
         && (
           !('accountStatus' in get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data)
@@ -166,7 +183,7 @@ service cloud.firestore {
 
     function isValidFacultyProfile(data, facultyId) {
       return data.keys().hasOnly([
-          'id', 'facultyCode', 'fullName', 'email', 'username', 'authUid',
+          'id', 'facultyCode', 'fullName', 'email', 'normalizedEmail', 'username', 'authUid',
           'accountStatus', 'accountLinkedAt', 'emailVerifiedAt', 'reviewNote',
           'suspendedAt', 'suspendedBy',
           'mustChangePassword', 'accountProvisionedAt', 'accountProvisionedBy',
@@ -181,6 +198,7 @@ service cloud.firestore {
         && isNonEmptyString(data.facultyCode, 40)
         && isNonEmptyString(data.fullName, 160)
         && isNonEmptyString(data.email, 254)
+        && isOptionalString(data, 'normalizedEmail', 254)
         && isNonEmptyString(data.username, 120)
         && isOptionalString(data, 'authUid', 128)
         && (!('accountStatus' in data) || data.accountStatus == null || isValidFacultyAccountStatus(data.accountStatus))
@@ -953,7 +971,7 @@ service cloud.firestore {
         && isValidId(facultyId)
         && (
           resource.data.authUid == request.auth.uid
-          || resource.data.email.lower() == request.auth.token.email.lower()
+          || matchesVerifiedFacultyEmail(resource.data)
         )
       );
       allow list: if isAdmin() || (
@@ -961,6 +979,7 @@ service cloud.firestore {
         && (
           resource.data.authUid == request.auth.uid
           || resource.data.email == request.auth.token.email.lower()
+          || resource.data.normalizedEmail == request.auth.token.email.lower()
         )
       );
       allow create: if isAdmin() && isValidId(facultyId) && isValidFacultyProfile(request.resource.data, facultyId);
@@ -980,9 +999,10 @@ service cloud.firestore {
               || resource.data.accountStatus == null
               || resource.data.accountStatus == 'not_registered'
               || resource.data.accountStatus == 'pending_verification'
+              || resource.data.accountStatus == 'verified_awaiting_link'
             )
             && (!('authUid' in resource.data) || resource.data.authUid == null || resource.data.authUid == '')
-            && resource.data.email.lower() == request.auth.token.email.lower()
+            && matchesVerifiedFacultyEmail(resource.data)
             && request.resource.data.authUid == request.auth.uid
             && request.resource.data.accountStatus == 'active'
             && request.resource.data.id == resource.data.id
@@ -1228,7 +1248,7 @@ service cloud.firestore {
               || request.resource.data.action == 'registration_conflict'
             )
             && exists(/databases/$(database)/documents/facultyProfiles/$(request.resource.data.facultyProfileId))
-            && get(/databases/$(database)/documents/facultyProfiles/$(request.resource.data.facultyProfileId)).data.email.lower() == request.auth.token.email.lower()
+            && matchesVerifiedFacultyEmail(get(/databases/$(database)/documents/facultyProfiles/$(request.resource.data.facultyProfileId)).data)
           )
         );
       allow update, delete: if false;

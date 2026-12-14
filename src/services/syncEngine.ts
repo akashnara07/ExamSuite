@@ -646,13 +646,25 @@ export const syncEngine = {
               query(collection(db, 'facultyProfiles'), where('authUid', '==', uid), limit(5))
             ).catch(() => null),
         user.role === 'faculty' && userEmailLower
-          ? getDocs(
-              query(
-                collection(db, 'facultyProfiles'),
-                where('email', '==', userEmailLower),
-                limit(5)
-              )
-            ).catch(() => null)
+          ? Promise.all([
+              getDocs(
+                query(
+                  collection(db, 'facultyProfiles'),
+                  where('normalizedEmail', '==', userEmailLower),
+                  limit(5)
+                )
+              ).catch(() => null),
+              getDocs(
+                query(
+                  collection(db, 'facultyProfiles'),
+                  where('email', '==', userEmailLower),
+                  limit(5)
+                )
+              ).catch(() => null),
+            ]).then(([normSnap, legacySnap]) => {
+              if (normSnap && normSnap.docs.length > 0) return normSnap;
+              return legacySnap ?? normSnap;
+            })
           : Promise.resolve(null),
         user.role === 'admin'
           ? getDocs(query(collection(db, 'allocationDrafts'), limit(200))).catch(() => null)
