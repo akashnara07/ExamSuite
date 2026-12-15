@@ -449,7 +449,9 @@ runTest('17. Account audit events capture normalized identity and Firestore rule
   const rulesSrc = fs.readFileSync(path.resolve('firestore.rules'), 'utf8');
   const auditRuleBlock = rulesSrc.slice(rulesSrc.indexOf('match /facultyAccountAudit/{auditId}'));
   assert.ok(auditRuleBlock.includes('allow update, delete: if false;'));
-  assert.ok(auditRuleBlock.includes('matchesVerifiedFacultyEmail('));
+  assert.ok(auditRuleBlock.includes('isAtomicSelfLinkAuditCreate(auditId)'));
+  assert.ok(auditRuleBlock.includes('isFacultyConflictAuditCreate()'));
+  assert.ok(rulesSrc.includes('matchesVerifiedFacultyEmail('));
 });
 
 // 18. Admin suspension and restoration
@@ -534,7 +536,7 @@ runTest('19. Firestore security rules preserve strict zero-trust gates while sup
   assert.ok(rulesSrc.includes('function normalizeFacultyCodeRule(code)'));
   assert.ok(rulesSrc.includes('function matchesVerifiedFacultyEmail(profileData)'));
   assert.ok(rulesSrc.includes("|| resource.data.normalizedEmail == request.auth.token.email.lower()"));
-  assert.ok(rulesSrc.includes("|| resource.data.accountStatus == 'verified_awaiting_link'"));
+  assert.ok(rulesSrc.includes("|| profileData.accountStatus == 'verified_awaiting_link'"));
   assert.ok(rulesSrc.includes('request.resource.data.email == resource.data.email'));
   assert.ok(rulesSrc.includes('request.resource.data.facultyCode == resource.data.facultyCode'));
 });

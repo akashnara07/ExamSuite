@@ -16,13 +16,14 @@ import {
   limit,
   query,
   setDoc,
-  updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import type {
   AuthUser,
   FacultyAccountAuditEvent,
   FacultyProfile,
+  FacultyUidClaim,
   UserRole,
 } from '../types/exam';
 import {
@@ -140,7 +141,8 @@ export type AuthOperationResult<T = AuthUser> =
         | 'not_authorized'
         | 'provider_disabled'
         | 'permission_denied'
-        | 'network_error';
+        | 'network_error'
+        | 'profile_sync_failed';
       resolvedEmailForResend?: string;
     };
 
@@ -1041,93 +1043,286 @@ async function fetchOwnFacultyProfileCandidates(
   };
 }
 
-async function writeFacultySelfAuditEvent(params: {
-  action: 'self_registration_linked' | 'registration_conflict';
-  profile: FacultyProfile;
-  fbUser: FirebaseUser;
-  reason?: string;
-}): Promise<void> {
-  const { action, profile, fbUser, reason } = params;
-  const now = new Date().toISOString();
-  const auditId = generateId('faud');
-  const event: FacultyAccountAuditEvent = {
-    id: auditId,
-    action,
-    facultyProfileId: profile.id,
-    facultyCode: normalizeFacultyId(profile.facultyCode) || 'UNASSIGNED',
-    facultyEmail: normalizeInstitutionalEmail(profile.normalizedEmail || profile.email),
-    actorUid: fbUser.uid,
-    actorEmail: normalizeInstitutionalEmail(fbUser.email || profile.email),
-    actorName: profile.fullName || normalizeFacultyId(profile.facultyCode) || 'Faculty',
-    actorRole: 'faculty',
-    linkedUid: action === 'self_registration_linked' ? fbUser.uid : profile.authUid ?? null,
-    reason: reason ?? null,
-    createdAt: now,
+export interface AtomicFacultyLinkBundle {
+  profileId: string;
+  profilePatch: {
+    authUid: string;
+    accountStatus: 'active';
+    accountLinkedAt: string;
+    emailVerifiedAt: string;
+    updatedAt: string;
+    updatedBy: string;
   };
-  try {
-    await setDoc(doc(db, 'facultyAccountAudit', auditId), event);
-  } catch (err) {
-    const diagnostic = classifyFirestoreError(err, 'write_faculty_audit_event');
-    logAuthEvent('account_linking', 'audit_write_error', {
-      action,
-      operation: diagnostic.stage,
-      code: diagnostic.code,
-      category: diagnostic.category,
-    });
+  updatedProfile: FacultyProfile;
+  uidClaim: FacultyUidClaim;
+  auditEvent: FacultyAccountAuditEvent;
+}
+
+export type UidClaimLookupResult =
+  | { ok: true; claim: FacultyUidClaim | null }
+  | { ok: false; diagnostic: FirestoreOperationDiagnostic };
+
+/**
+ * Fail-closed gate for `/facultyUidClaims/{uid}` lookup during interactive Faculty Sign-In.
+ * Strictly distinguishes a successfully completed lookup with no document (`{ ok: true, claim: null }`)
+ * from a failed lookup (`{ ok: false, diagnostic }`).
+ */
+export function evaluateUidClaimLookupForSignIn(
+  lookup: UidClaimLookupResult
+):
+  | { ok: true; claim: FacultyUidClaim | null }
+  | {
+      ok: false;
+      result: Extract<AuthOperationResult, { ok: false }>;
+      shouldSignOut: boolean;
+    } {
+  if (lookup.ok) {
+    return { ok: true, claim: lookup.claim };
   }
+
+  const { diagnostic } = lookup;
+  if (diagnostic.category === 'permission_denied') {
+    return {
+      ok: false,
+      shouldSignOut: false,
+      result: {
+        ok: false,
+        code: 'permission_denied',
+        error:
+          'Your institutional email is verified, but Firestore denied access while verifying your UID ownership claim. Sign-in and account linking cannot proceed until this permission issue is resolved — please contact the Sessional Committee Administrator.',
+      },
+    };
+  }
+
+  if (diagnostic.category === 'unavailable' || diagnostic.category === 'network_error') {
+    return {
+      ok: false,
+      shouldSignOut: false,
+      result: {
+        ok: false,
+        code: 'network_error',
+        error:
+          'A temporary network or database interruption prevented verifying your UID ownership claim. Your account has been preserved — please check your connection and click Sign In again to retry.',
+      },
+    };
+  }
+
+  return {
+    ok: false,
+    shouldSignOut: false,
+    result: {
+      ok: false,
+      code: 'requires_review',
+      error:
+        'Unable to verify your UID ownership claim right now. Your account has been preserved — please try signing in again or contact the Sessional Committee Administrator.',
+    },
+  };
 }
 
 /**
- * Performs the Firestore-rules-verified one-time UID link on an existing active Faculty Master record.
- * Never overwrites Faculty Master identity fields (name, email, facultyCode, department, designation, active).
+ * Fail-closed gate for `/facultyUidClaims/{uid}` lookup during passive session restoration.
+ * Never treats a failed Firestore lookup as an absent UID claim.
  */
-async function performSecureFacultyUidLink(
-  profile: FacultyProfile,
-  fbUser: FirebaseUser
+export function evaluateUidClaimLookupForSessionRestore(
+  lookup: UidClaimLookupResult
+): { ok: true; claim: FacultyUidClaim | null } | { ok: false; diagnostic: FirestoreOperationDiagnostic } {
+  if (lookup.ok) {
+    return { ok: true, claim: lookup.claim };
+  }
+  return { ok: false, diagnostic: lookup.diagnostic };
+}
+
+/**
+ * Pure builder for the mandatory 3-document atomic faculty UID link bundle:
+ *  1) /facultyProfiles/{profileId} update (authUid + active + timestamps)
+ *  2) /facultyUidClaims/{uid} create (server-enforced unique UID ownership)
+ *  3) /facultyAccountAudit/{auditId} create (mandatory self_registration_linked audit)
+ *
+ * Exported for deterministic automated testing and used directly by `performSecureFacultyUidLink`.
+ */
+export function buildAtomicFacultyLinkBundle(params: {
+  profile: FacultyProfile;
+  firebaseUid: string;
+  verifiedEmail: string;
+  nowIso?: string;
+  auditId?: string;
+}): AtomicFacultyLinkBundle {
+  const { profile, firebaseUid, verifiedEmail } = params;
+  const now = params.nowIso ?? new Date().toISOString();
+  const canonicalCode = normalizeFacultyId(profile.facultyCode);
+  const normEmail = normalizeInstitutionalEmail(
+    verifiedEmail || profile.normalizedEmail || profile.email
+  );
+  const auditId = params.auditId ?? generateId('faud');
+
+  const profilePatch = {
+    authUid: firebaseUid,
+    accountStatus: 'active' as const,
+    accountLinkedAt: now,
+    emailVerifiedAt: now,
+    updatedAt: now,
+    updatedBy: canonicalCode,
+  };
+
+  const updatedProfile: FacultyProfile = {
+    ...profile,
+    ...profilePatch,
+  };
+
+  const uidClaim: FacultyUidClaim = {
+    uid: firebaseUid,
+    facultyProfileId: profile.id,
+    facultyCode: canonicalCode,
+    normalizedEmail: normEmail,
+    linkedAt: now,
+    createdAt: now,
+    createdBy: firebaseUid,
+    auditId,
+  };
+
+  const auditEvent: FacultyAccountAuditEvent = {
+    id: auditId,
+    action: 'self_registration_linked',
+    facultyProfileId: profile.id,
+    facultyCode: canonicalCode || 'UNASSIGNED',
+    facultyEmail: normEmail,
+    actorUid: firebaseUid,
+    actorEmail: normEmail,
+    actorName: profile.fullName || canonicalCode || 'Faculty',
+    actorRole: 'faculty',
+    linkedUid: firebaseUid,
+    reason:
+      'Verified institutional email account atomically linked to Faculty Master profile and UID claim registry.',
+    createdAt: now,
+  };
+
+  return {
+    profileId: profile.id,
+    profilePatch,
+    updatedProfile,
+    uidClaim,
+    auditEvent,
+  };
+}
+
+/**
+ * Validates that an existing `/facultyUidClaims/{uid}` record agrees with the target
+ * Faculty Master profile, canonical Faculty ID, and verified institutional email.
+ * A `null` claim is permitted for backward compatibility with pre-backfill linked accounts.
+ */
+export function validateUidClaimConsistency(params: {
+  claim: FacultyUidClaim | null;
+  profile: FacultyProfile;
+  firebaseUid: string;
+  verifiedEmail: string;
+}): { ok: true } | { ok: false; reason: string } {
+  const { claim, profile, firebaseUid, verifiedEmail } = params;
+  if (!claim) return { ok: true };
+
+  if ((claim.uid || '').trim() !== firebaseUid) {
+    return {
+      ok: false,
+      reason: 'UID claim ownership document does not match the authenticated Firebase UID.',
+    };
+  }
+  if ((claim.facultyProfileId || '').trim() !== profile.id) {
+    return {
+      ok: false,
+      reason:
+        'This authentication account is already claimed by a different Faculty Master profile.',
+    };
+  }
+  if (facultyIdKey(claim.facultyCode) !== facultyIdKey(profile.facultyCode)) {
+    return {
+      ok: false,
+      reason:
+        'UID claim Faculty ID does not match the Faculty Master record. Please contact the Administrator.',
+    };
+  }
+  const claimEmail = normalizeInstitutionalEmail(claim.normalizedEmail || '');
+  const normVerified = normalizeInstitutionalEmail(verifiedEmail || '');
+  if (claimEmail && normVerified && claimEmail !== normVerified) {
+    return {
+      ok: false,
+      reason:
+        'UID claim institutional email does not match the verified sign-in email. Please contact the Administrator.',
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * Formats a `/users/{uid}` synchronization failure without undoing or rolling back
+ * an already-committed atomic faculty link.
+ */
+export function formatPostLinkProfileSyncFailure(
+  diagnostic: FirestoreOperationDiagnostic,
+  newlyLinked: boolean
+): Extract<AuthOperationResult, { ok: false }> {
+  if (newlyLinked) {
+    return {
+      ok: false,
+      code: 'profile_sync_failed',
+      error:
+        'Your Faculty Master account link succeeded and has been saved, but session profile setup (/users) could not finish right now. Your link was NOT undone — please click Sign In again to complete session setup.',
+    };
+  }
+  if (diagnostic.category === 'unavailable' || diagnostic.category === 'network_error') {
+    return {
+      ok: false,
+      code: 'network_error',
+      error:
+        'A temporary network interruption prevented activating your Faculty Portal session. Your account and profile remain preserved — please sign in again to retry.',
+    };
+  }
+  if (diagnostic.category === 'permission_denied') {
+    return {
+      ok: false,
+      code: 'permission_denied',
+      error:
+        'Firestore denied user profile activation while verifying your Faculty ID identity. Your account has been preserved — please ask the Sessional Committee Administrator to check your Faculty ID formatting and security rules, then sign in again.',
+    };
+  }
+  return {
+    ok: false,
+    code: 'profile_sync_failed',
+    error:
+      'Unable to finish setting up your Faculty Portal session profile right now. Your account link remains preserved — please click Sign In again or contact the Sessional Committee Administrator.',
+  };
+}
+
+/**
+ * Pure testable executor for an atomic 3-document faculty link commit.
+ * Ensures that ANY failure during the atomic batch commit prevents reporting success.
+ */
+export async function executeAtomicFacultyLink(
+  bundle: AtomicFacultyLinkBundle,
+  commitFn: (bundle: AtomicFacultyLinkBundle) => Promise<void>
 ): Promise<
-  | { ok: true; updatedProfile: FacultyProfile }
+  | {
+      ok: true;
+      updatedProfile: FacultyProfile;
+      uidClaim: FacultyUidClaim;
+      auditEvent: FacultyAccountAuditEvent;
+    }
   | {
       ok: false;
-      code: 'permission_denied' | 'network_error' | 'requires_review';
+      code: 'uid_conflict' | 'permission_denied' | 'network_error' | 'requires_review';
       error: string;
       diagnostic: FirestoreOperationDiagnostic;
     }
 > {
-  const now = new Date().toISOString();
-  const canonicalCode = normalizeFacultyId(profile.facultyCode);
-
   try {
-    await updateDoc(doc(db, 'facultyProfiles', profile.id), {
-      authUid: fbUser.uid,
-      accountStatus: 'active',
-      accountLinkedAt: now,
-      emailVerifiedAt: now,
-      updatedAt: now,
-      updatedBy: canonicalCode,
-    });
-
-    const updatedProfile: FacultyProfile = {
-      ...profile,
-      authUid: fbUser.uid,
-      accountStatus: 'active',
-      accountLinkedAt: now,
-      emailVerifiedAt: now,
-      updatedAt: now,
-      updatedBy: canonicalCode,
+    await commitFn(bundle);
+    return {
+      ok: true,
+      updatedProfile: bundle.updatedProfile,
+      uidClaim: bundle.uidClaim,
+      auditEvent: bundle.auditEvent,
     };
-
-    await writeFacultySelfAuditEvent({
-      action: 'self_registration_linked',
-      profile: updatedProfile,
-      fbUser,
-      reason: 'Verified institutional email account securely linked to existing Faculty Master profile.',
-    });
-
-    logAuthEvent('account_linking', 'linked', { facultyProfileId: profile.id });
-    return { ok: true, updatedProfile };
   } catch (err) {
-    const diagnostic = classifyFirestoreError(err, 'link_faculty_uid');
-    logAuthEvent('account_linking', 'rejected', {
+    const diagnostic = classifyFirestoreError(err, 'atomic_faculty_link');
+    logAuthEvent('account_linking', 'atomic_batch_rejected', {
       operation: diagnostic.stage,
       code: diagnostic.code,
       category: diagnostic.category,
@@ -1140,7 +1335,7 @@ async function performSecureFacultyUidLink(
         code: 'network_error',
         diagnostic,
         error:
-          'A temporary network or database interruption occurred while linking your Faculty Master profile. Your account has been preserved — please check your connection and sign in again to retry.',
+          'A temporary network or database interruption occurred while linking your Faculty Master profile. No partial changes were saved — please check your connection and sign in again to retry.',
       };
     }
 
@@ -1150,7 +1345,7 @@ async function performSecureFacultyUidLink(
         code: 'permission_denied',
         diagnostic,
         error:
-          'Your institutional email is verified, but Firestore security rules rejected linking to this Faculty Master record. It may already be linked, inactive, flagged for review, or have a legacy email format. Your account has been preserved — please contact the Sessional Committee Administrator, then sign in again.',
+          'Your institutional email is verified, but Firestore security rules rejected atomic linking (the UID or profile may already be linked, inactive, flagged for review, or failed audit validation). No partial changes were saved — please contact the Sessional Committee Administrator or sign in again.',
       };
     }
 
@@ -1159,9 +1354,188 @@ async function performSecureFacultyUidLink(
       code: 'requires_review',
       diagnostic,
       error:
-        'Unable to securely link your account to the Faculty Master profile right now. Your account has been preserved — please try signing in again or contact the Sessional Committee Administrator.',
+        'Unable to atomically link your account to the Faculty Master profile and audit log right now. No partial changes were saved — please try signing in again or contact the Sessional Committee Administrator.',
     };
   }
+}
+
+export async function fetchOwnUidClaimWithReader(
+  uid: string,
+  reader: (targetUid: string) => Promise<FacultyUidClaim | null>
+): Promise<UidClaimLookupResult> {
+  try {
+    const claim = await reader(uid);
+    return { ok: true, claim };
+  } catch (err) {
+    const diagnostic = classifyFirestoreError(err, 'lookup_own_uid_claim');
+    logAuthEvent('account_linking', 'uid_claim_lookup_error', {
+      operation: diagnostic.stage,
+      code: diagnostic.code,
+      category: diagnostic.category,
+      retryable: diagnostic.retryable,
+    });
+    return { ok: false, diagnostic };
+  }
+}
+
+async function fetchOwnUidClaim(uid: string): Promise<UidClaimLookupResult> {
+  return fetchOwnUidClaimWithReader(uid, async (targetUid) => {
+    const snap = await getDoc(doc(db, 'facultyUidClaims', targetUid));
+    if (!snap.exists()) {
+      return null;
+    }
+    return snap.data() as FacultyUidClaim;
+  });
+}
+
+async function writeFacultyConflictAuditEvent(params: {
+  profile: FacultyProfile;
+  fbUser: FirebaseUser;
+  reason?: string;
+}): Promise<void> {
+  const { profile, fbUser, reason } = params;
+  const now = new Date().toISOString();
+  const auditId = generateId('faud');
+  const event: FacultyAccountAuditEvent = {
+    id: auditId,
+    action: 'registration_conflict',
+    facultyProfileId: profile.id,
+    facultyCode: normalizeFacultyId(profile.facultyCode) || 'UNASSIGNED',
+    facultyEmail: normalizeInstitutionalEmail(profile.normalizedEmail || profile.email),
+    actorUid: fbUser.uid,
+    actorEmail: normalizeInstitutionalEmail(fbUser.email || profile.email),
+    actorName: profile.fullName || normalizeFacultyId(profile.facultyCode) || 'Faculty',
+    actorRole: 'faculty',
+    linkedUid: profile.authUid ?? null,
+    reason: reason ?? null,
+    createdAt: now,
+  };
+  try {
+    await setDoc(doc(db, 'facultyAccountAudit', auditId), event);
+  } catch (err) {
+    const diagnostic = classifyFirestoreError(err, 'write_faculty_conflict_audit');
+    logAuthEvent('account_linking', 'audit_write_error', {
+      action: 'registration_conflict',
+      operation: diagnostic.stage,
+      code: diagnostic.code,
+      category: diagnostic.category,
+    });
+  }
+}
+
+/**
+ * Performs the Firestore-rules-verified, atomic 3-document one-time UID link on an existing active
+ * Faculty Master record using a single Firestore `writeBatch`:
+ *  1) Update `/facultyProfiles/{profileId}` with `authUid`, `accountStatus: 'active'`, and timestamps
+ *  2) Create `/facultyUidClaims/{uid}` (deterministic server-enforced UID uniqueness)
+ *  3) Create `/facultyAccountAudit/{auditId}` with `action: 'self_registration_linked'`
+ *
+ * If ANY of the 3 operations fails, Firestore aborts the entire batch and this function
+ * returns `{ ok: false }` — partial linking or missing audit events can never commit.
+ */
+async function performSecureFacultyUidLink(
+  profile: FacultyProfile,
+  fbUser: FirebaseUser,
+  verifiedEmail: string
+): Promise<
+  | {
+      ok: true;
+      updatedProfile: FacultyProfile;
+      uidClaim: FacultyUidClaim;
+      auditEvent: FacultyAccountAuditEvent;
+    }
+  | {
+      ok: false;
+      code: 'uid_conflict' | 'permission_denied' | 'network_error' | 'requires_review';
+      error: string;
+      diagnostic: FirestoreOperationDiagnostic;
+    }
+> {
+  const bundle = buildAtomicFacultyLinkBundle({
+    profile,
+    firebaseUid: fbUser.uid,
+    verifiedEmail,
+  });
+
+  const result = await executeAtomicFacultyLink(bundle, async (b) => {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'facultyProfiles', b.profileId), b.profilePatch);
+    batch.set(doc(db, 'facultyUidClaims', b.uidClaim.uid), b.uidClaim);
+    batch.set(doc(db, 'facultyAccountAudit', b.auditEvent.id), b.auditEvent);
+    await batch.commit();
+  });
+
+  if (result.ok) {
+    logAuthEvent('account_linking', 'linked', {
+      facultyProfileId: profile.id,
+      auditId: bundle.auditEvent.id,
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Validates agreement between the authenticated Firebase user, `authUser`, and the linked
+ * Faculty Master profile before synchronizing `/users/{uid}`.
+ */
+export function buildConsistentUserProfilePatch(params: {
+  fbUid: string;
+  verifiedEmail: string;
+  authUser: AuthUser;
+  linkedProfile: FacultyProfile | null;
+  nowIso?: string;
+}):
+  | { ok: true; email: string; identityPatch: Record<string, unknown> }
+  | { ok: false; reason: string } {
+  const { fbUid, verifiedEmail, authUser, linkedProfile } = params;
+  const now = params.nowIso ?? new Date().toISOString();
+  const normalizedEmail = normalizeInstitutionalEmail(verifiedEmail || authUser.email || '');
+
+  if (authUser.id !== fbUid) {
+    return { ok: false, reason: 'Authenticated UID mismatch during user profile synchronization.' };
+  }
+
+  const canonicalFacultyCode = linkedProfile ? normalizeFacultyId(linkedProfile.facultyCode) : '';
+
+  if (linkedProfile) {
+    if (!canonicalFacultyCode) {
+      return { ok: false, reason: 'Linked Faculty Master profile is missing a canonical Faculty ID.' };
+    }
+    if (authUser.facultyProfileId && authUser.facultyProfileId !== linkedProfile.id) {
+      return { ok: false, reason: 'Session facultyProfileId does not match the linked Faculty Master profile.' };
+    }
+    if (authUser.facultyCode && facultyIdKey(authUser.facultyCode) !== facultyIdKey(canonicalFacultyCode)) {
+      return { ok: false, reason: 'Session facultyCode does not match the linked Faculty Master profile.' };
+    }
+    const profileEmail = normalizeInstitutionalEmail(linkedProfile.email || '');
+    const profileNormEmail = normalizeInstitutionalEmail(linkedProfile.normalizedEmail || '');
+    if (
+      normalizedEmail &&
+      normalizedEmail !== profileEmail &&
+      (!profileNormEmail || normalizedEmail !== profileNormEmail)
+    ) {
+      return {
+        ok: false,
+        reason: 'Verified sign-in email does not match the linked Faculty Master email.',
+      };
+    }
+  }
+
+  const identityPatch: Record<string, unknown> = {
+    displayName: authUser.displayName,
+    username: canonicalFacultyCode || authUser.username,
+    updatedAt: now,
+  };
+  if (authUser.role === 'admin') {
+    identityPatch.role = 'admin';
+  }
+  if (canonicalFacultyCode && linkedProfile?.id) {
+    identityPatch.facultyCode = canonicalFacultyCode;
+    identityPatch.facultyProfileId = linkedProfile.id;
+  }
+
+  return { ok: true, email: normalizedEmail, identityPatch };
 }
 
 async function syncUserProfileDocument(
@@ -1169,34 +1543,39 @@ async function syncUserProfileDocument(
   authUser: AuthUser,
   linkedProfile: FacultyProfile | null
 ): Promise<{ ok: true } | { ok: false; diagnostic: FirestoreOperationDiagnostic }> {
+  const built = buildConsistentUserProfilePatch({
+    fbUid: fbUser.uid,
+    verifiedEmail: fbUser.email || authUser.email || '',
+    authUser,
+    linkedProfile,
+  });
+
+  if (!built.ok) {
+    const diagnostic: FirestoreOperationDiagnostic = {
+      stage: 'sync_user_profile_consistency',
+      code: 'consistency-mismatch',
+      category: 'invalid_argument',
+      retryable: false,
+    };
+    logAuthEvent('account_linking', 'user_profile_consistency_failed', {
+      reason: built.reason,
+    });
+    return { ok: false, diagnostic };
+  }
+
   try {
     const profileRef = doc(db, 'users', fbUser.uid);
     const existing = await getDoc(profileRef);
-    const now = new Date().toISOString();
-    const canonicalFacultyCode = linkedProfile ? normalizeFacultyId(linkedProfile.facultyCode) : '';
-
-    const identityPatch: Record<string, unknown> = {
-      displayName: authUser.displayName,
-      username: canonicalFacultyCode || authUser.username,
-      updatedAt: now,
-    };
-    if (authUser.role === 'admin') {
-      identityPatch.role = 'admin';
-    }
-    if (canonicalFacultyCode && linkedProfile?.id) {
-      identityPatch.facultyCode = canonicalFacultyCode;
-      identityPatch.facultyProfileId = linkedProfile.id;
-    }
 
     if (!existing.exists()) {
       await setDoc(profileRef, {
         uid: fbUser.uid,
-        email: normalizeInstitutionalEmail(fbUser.email || authUser.email || ''),
+        email: built.email,
         role: authUser.role,
-        ...identityPatch,
+        ...built.identityPatch,
       });
     } else {
-      await setDoc(profileRef, identityPatch, { merge: true });
+      await setDoc(profileRef, built.identityPatch, { merge: true });
     }
     return { ok: true };
   } catch (err) {
@@ -1515,8 +1894,25 @@ export async function signInFaculty(params: {
       };
     }
 
-    // 3. Query ONLY own matching Faculty Master records (enforced by Firestore rules)
-    const lookup = await fetchOwnFacultyProfileCandidates(cred.user);
+    // 3. Query ONLY own matching Faculty Master records & own deterministic UID claim
+    const verifiedEmail = tokenCheck.email || cred.user.email || resolvedEmail;
+    const [lookup, uidClaimLookup] = await Promise.all([
+      fetchOwnFacultyProfileCandidates(cred.user),
+      fetchOwnUidClaim(cred.user.uid),
+    ]);
+
+    // Fail closed immediately if UID ownership claim verification could not complete.
+    // Never interpret a failed lookup as a genuinely absent UID claim and never grant a session.
+    const uidClaimGate = evaluateUidClaimLookupForSignIn(uidClaimLookup);
+    if (!uidClaimGate.ok) {
+      logAuthEvent('faculty_login', 'uid_claim_lookup_blocked', {
+        code: uidClaimGate.result.code,
+      });
+      if (uidClaimGate.shouldSignOut) {
+        await signOut(auth).catch(() => undefined);
+      }
+      return uidClaimGate.result;
+    }
 
     // Never convert a Firestore permission denial or network outage into a misleading "not found"
     if (lookup.candidates.length === 0 && lookup.hadPermissionDenied) {
@@ -1533,7 +1929,6 @@ export async function signInFaculty(params: {
     }
 
     if (lookup.candidates.length === 0 && lookup.hadNetworkOrUnavailable) {
-      await signOut(auth).catch(() => undefined);
       logAuthEvent('faculty_login', 'lookup_network_error', {
         errorCount: lookup.errors.length,
       });
@@ -1549,12 +1944,11 @@ export async function signInFaculty(params: {
       candidates: lookup.candidates,
       enteredFacultyId: canonicalEnteredId,
       firebaseUid: cred.user.uid,
-      verifiedEmail: tokenCheck.email || cred.user.email || resolvedEmail,
+      verifiedEmail,
     });
 
     if (evaluation.outcome === 'uid_conflict' && evaluation.profile) {
-      await writeFacultySelfAuditEvent({
-        action: 'registration_conflict',
+      await writeFacultyConflictAuditEvent({
         profile: evaluation.profile,
         fbUser: cred.user,
         reason: 'Attempted sign-in/linking on a Faculty Master record already linked to a different Firebase UID.',
@@ -1569,8 +1963,7 @@ export async function signInFaculty(params: {
     }
 
     if (evaluation.outcome === 'faculty_id_mismatch' && evaluation.profile) {
-      await writeFacultySelfAuditEvent({
-        action: 'registration_conflict',
+      await writeFacultyConflictAuditEvent({
         profile: evaluation.profile,
         fbUser: cred.user,
         reason: `Faculty ID mismatch during sign-in/linking (entered "${canonicalEnteredId}", Faculty Master has "${normalizeFacultyId(evaluation.profile.facultyCode)}").`,
@@ -1587,8 +1980,7 @@ export async function signInFaculty(params: {
     }
 
     if (evaluation.outcome === 'duplicate_email' && evaluation.profile) {
-      await writeFacultySelfAuditEvent({
-        action: 'registration_conflict',
+      await writeFacultyConflictAuditEvent({
         profile: evaluation.profile,
         fbUser: cred.user,
         reason: 'Multiple Faculty Master records share this verified institutional email; linking blocked for Administrator review.',
@@ -1630,9 +2022,36 @@ export async function signInFaculty(params: {
     let finalProfile = evaluation.profile!;
     let newlyLinked = false;
 
-    // 4. One-Time Zero-Trust UID Linking (enforced by Firestore Security Rules)
+    // 3b. Cross-check verified deterministic `/facultyUidClaims/{uid}` ownership registry
+    if (uidClaimGate.claim) {
+      const claimCheck = validateUidClaimConsistency({
+        claim: uidClaimGate.claim,
+        profile: finalProfile,
+        firebaseUid: cred.user.uid,
+        verifiedEmail,
+      });
+      if (!claimCheck.ok || evaluation.outcome === 'ready_to_link') {
+        const conflictReason = !claimCheck.ok
+          ? claimCheck.reason
+          : 'This authentication UID already has a UID claim record and cannot be linked to an unlinked Faculty Master profile.';
+        await writeFacultyConflictAuditEvent({
+          profile: finalProfile,
+          fbUser: cred.user,
+          reason: conflictReason,
+        });
+        await signOut(auth).catch(() => undefined);
+        logAuthEvent('faculty_login', 'uid_claim_conflict');
+        return {
+          ok: false,
+          code: 'uid_conflict',
+          error: `${conflictReason} Access has been paused pending Sessional Committee Administrator review.`,
+        };
+      }
+    }
+
+    // 4. One-Time Atomic Zero-Trust UID Linking (Profile + UID Claim + Audit in a single writeBatch)
     if (evaluation.outcome === 'ready_to_link') {
-      const linkResult = await performSecureFacultyUidLink(finalProfile, cred.user);
+      const linkResult = await performSecureFacultyUidLink(finalProfile, cred.user, verifiedEmail);
       if (!linkResult.ok) {
         await signOut(auth).catch(() => undefined);
         return {
@@ -1646,6 +2065,7 @@ export async function signInFaculty(params: {
     }
 
     // 5. Build AuthUser & sync `/users/{uid}` (required for Firestore Rules `isAuthorizedActiveFaculty()`)
+    // If `/users/{uid}` sync fails after a committed link, NEVER undo the link — return distinct `profile_sync_failed`.
     const canonicalCode = normalizeFacultyId(finalProfile.facultyCode);
     const authUser: AuthUser = {
       id: cred.user.uid,
@@ -1653,7 +2073,7 @@ export async function signInFaculty(params: {
       facultyCode: canonicalCode,
       facultyProfileId: finalProfile.id,
       displayName: finalProfile.fullName,
-      email: normalizeInstitutionalEmail(cred.user.email || finalProfile.email),
+      email: normalizeInstitutionalEmail(verifiedEmail || finalProfile.email),
       role: 'faculty',
       roleLabel: 'Faculty',
       authProvider: 'firebase',
@@ -1663,31 +2083,7 @@ export async function signInFaculty(params: {
     const syncResult = await syncUserProfileDocument(cred.user, authUser, finalProfile);
     if (!syncResult.ok) {
       await signOut(auth).catch(() => undefined);
-      if (
-        syncResult.diagnostic.category === 'unavailable' ||
-        syncResult.diagnostic.category === 'network_error'
-      ) {
-        return {
-          ok: false,
-          code: 'network_error',
-          error:
-            'A temporary network interruption prevented activating your Faculty Portal session. Your account and profile remain preserved — please sign in again to retry.',
-        };
-      }
-      if (syncResult.diagnostic.category === 'permission_denied') {
-        return {
-          ok: false,
-          code: 'permission_denied',
-          error:
-            'Firestore denied user profile activation while verifying your Faculty ID identity. Your account has been preserved — please ask the Sessional Committee Administrator to check your Faculty ID formatting and security rules, then sign in again.',
-        };
-      }
-      return {
-        ok: false,
-        code: 'not_authorized',
-        error:
-          'Unable to activate your Faculty Portal session right now. Your account has been preserved — please try signing in again or contact the Sessional Committee Administrator.',
-      };
+      return formatPostLinkProfileSyncFailure(syncResult.diagnostic, newlyLinked);
     }
 
     // Persist local-only device Faculty ID shortcut if user opted in
@@ -2047,7 +2443,24 @@ export async function resolveFirebaseAuthUser(fbUser: FirebaseUser): Promise<Aut
   }
 
   // 2. Faculty session restoration: must have an active, non-suspended, UID-linked Faculty Master record
-  const lookup = await fetchOwnFacultyProfileCandidates(fbUser);
+  const [lookup, uidClaimLookup] = await Promise.all([
+    fetchOwnFacultyProfileCandidates(fbUser),
+    fetchOwnUidClaim(fbUser.uid),
+  ]);
+
+  // Fail closed immediately when UID claim verification fails during passive session restore.
+  // Never treat a failed Firestore lookup as a genuinely absent UID claim and never sync /users/{uid}.
+  const uidClaimGate = evaluateUidClaimLookupForSessionRestore(uidClaimLookup);
+  if (!uidClaimGate.ok) {
+    logAuthEvent('session_restore', 'faculty_uid_claim_lookup_failed', {
+      operation: uidClaimGate.diagnostic.stage,
+      code: uidClaimGate.diagnostic.code,
+      category: uidClaimGate.diagnostic.category,
+      retryable: uidClaimGate.diagnostic.retryable,
+    });
+    return null;
+  }
+
   if (lookup.candidates.length === 0 && (lookup.hadPermissionDenied || lookup.hadNetworkOrUnavailable)) {
     logAuthEvent('session_restore', 'faculty_lookup_error', {
       permissionDenied: lookup.hadPermissionDenied,
@@ -2070,6 +2483,21 @@ export async function resolveFirebaseAuthUser(fbUser: FirebaseUser): Promise<Aut
   }
 
   const profile = evaluation.profile;
+  if (uidClaimGate.claim) {
+    const claimCheck = validateUidClaimConsistency({
+      claim: uidClaimGate.claim,
+      profile,
+      firebaseUid: fbUser.uid,
+      verifiedEmail: email,
+    });
+    if (!claimCheck.ok) {
+      logAuthEvent('session_restore', 'faculty_uid_claim_mismatch', {
+        facultyProfileId: profile.id,
+      });
+      return null;
+    }
+  }
+
   const canonicalCode = normalizeFacultyId(profile.facultyCode);
   const facultyUser: AuthUser = {
     id: fbUser.uid,

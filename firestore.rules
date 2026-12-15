@@ -60,13 +60,17 @@ service cloud.firestore {
       return code.trim().replace('\\s+', '');
     }
 
-    function matchesVerifiedFacultyEmail(profileData) {
-      return profileData.email.trim().lower() == request.auth.token.email.trim().lower()
+    function matchesNormalizedProfileEmail(profileData, normalizedEmail) {
+      return profileData.email.trim().lower() == normalizedEmail
         || (
           'normalizedEmail' in profileData
           && profileData.normalizedEmail is string
-          && profileData.normalizedEmail == request.auth.token.email.trim().lower()
+          && profileData.normalizedEmail.trim().lower() == normalizedEmail
         );
+    }
+
+    function matchesVerifiedFacultyEmail(profileData) {
+      return matchesNormalizedProfileEmail(profileData, request.auth.token.email.trim().lower());
     }
 
     function isValidFacultyAccountAuditAction(a) {
@@ -75,7 +79,9 @@ service cloud.firestore {
         || a == 'marked_for_review'
         || a == 'review_cleared'
         || a == 'access_suspended'
-        || a == 'access_restored';
+        || a == 'access_restored'
+        || a == 'uid_claim_repaired'
+        || a == 'uid_claim_unlinked';
     }
 
     function isValidAssessmentLevel(level) {
@@ -129,9 +135,19 @@ service cloud.firestore {
         && isNonEmptyString(data.updatedAt, 64);
     }
 
+    function matchesExistingUidClaimIfPresent(facultyProfileId, facultyCode) {
+      return !exists(/databases/$(database)/documents/facultyUidClaims/$(request.auth.uid))
+        || (
+          get(/databases/$(database)/documents/facultyUidClaims/$(request.auth.uid)).data.facultyProfileId == facultyProfileId
+          && normalizeFacultyCodeRule(get(/databases/$(database)/documents/facultyUidClaims/$(request.auth.uid)).data.facultyCode) == normalizeFacultyCodeRule(facultyCode)
+          && get(/databases/$(database)/documents/facultyUidClaims/$(request.auth.uid)).data.normalizedEmail == request.auth.token.email.trim().lower()
+        );
+    }
+
     // Prevents a faculty user from spoofing another faculty member's Faculty ID on /users/{uid}.
     // Requires an active, non-suspended, non-review-flagged /facultyProfiles record whose authUid
-    // is already securely linked to request.auth.uid (and verified institutional email matches).
+    // is already securely linked to request.auth.uid, verified institutional email matches, and
+    // any existing /facultyUidClaims/{uid} document agrees with the claimed profile & Faculty ID.
     function isVerifiedFacultyIdentityClaim(data) {
       return (
         (!('facultyCode' in data) || data.facultyCode == null)
@@ -141,6 +157,7 @@ service cloud.firestore {
         && 'facultyProfileId' in data
         && isNonEmptyString(data.facultyCode, 40)
         && isNonEmptyString(data.facultyProfileId, 128)
+        && data.email.trim().lower() == request.auth.token.email.trim().lower()
         && exists(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId))
         && get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data.active == true
         && (
@@ -148,17 +165,19 @@ service cloud.firestore {
           || normalizeFacultyCodeRule(get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data.facultyCode) == normalizeFacultyCodeRule(data.facultyCode)
         )
         && get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data.authUid == request.auth.uid
+        && matchesVerifiedFacultyEmail(get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data)
         && (
           !('accountStatus' in get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data)
           || get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data.accountStatus == null
           || get(/databases/$(database)/documents/facultyProfiles/$(data.facultyProfileId)).data.accountStatus == 'active'
         )
+        && matchesExistingUidClaimIfPresent(data.facultyProfileId, data.facultyCode)
       );
     }
 
     // Enforces server-side authorization for Faculty Portal academic collections.
     // Blocks unlinked self-registered accounts, inactive profiles, review-flagged profiles,
-    // and Admin-suspended accounts immediately at the Firestore Rules layer.
+    // Admin-suspended accounts, and UID-claim mismatches immediately at the Firestore Rules layer.
     function isAuthorizedActiveFaculty() {
       return isVerifiedEmail()
         && exists(/databases/$(database)/documents/users/$(request.auth.uid))
@@ -171,6 +190,10 @@ service cloud.firestore {
           !('accountStatus' in get(/databases/$(database)/documents/facultyProfiles/$(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.facultyProfileId)).data)
           || get(/databases/$(database)/documents/facultyProfiles/$(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.facultyProfileId)).data.accountStatus == null
           || get(/databases/$(database)/documents/facultyProfiles/$(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.facultyProfileId)).data.accountStatus == 'active'
+        )
+        && (
+          !exists(/databases/$(database)/documents/facultyUidClaims/$(request.auth.uid))
+          || get(/databases/$(database)/documents/facultyUidClaims/$(request.auth.uid)).data.facultyProfileId == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.facultyProfileId
         );
     }
 
@@ -242,6 +265,280 @@ service cloud.firestore {
         && isOptionalString(data, 'linkedUid', 128)
         && isOptionalString(data, 'reason', 1000)
         && isNonEmptyString(data.createdAt, 64);
+    }
+
+    function isValidFacultyUidClaim(data, uid) {
+      return data.keys().hasOnly([
+          'uid', 'facultyProfileId', 'facultyCode', 'normalizedEmail',
+          'linkedAt', 'createdAt', 'createdBy', 'auditId'
+        ])
+        && data.keys().hasAll([
+          'uid', 'facultyProfileId', 'facultyCode', 'normalizedEmail',
+          'linkedAt', 'createdAt', 'createdBy'
+        ])
+        && data.uid == uid
+        && isNonEmptyString(data.facultyProfileId, 128)
+        && isNonEmptyString(data.facultyCode, 40)
+        && isNonEmptyString(data.normalizedEmail, 254)
+        && data.normalizedEmail == data.normalizedEmail.trim().lower()
+        && isNonEmptyString(data.linkedAt, 64)
+        && isNonEmptyString(data.createdAt, 64)
+        && isNonEmptyString(data.createdBy, 160)
+        && isOptionalString(data, 'auditId', 128);
+    }
+
+    function isEligibleForFirstTimeLink(profileData) {
+      return profileData.active == true
+        && (
+          !('accountStatus' in profileData)
+          || profileData.accountStatus == null
+          || profileData.accountStatus == 'not_registered'
+          || profileData.accountStatus == 'pending_verification'
+          || profileData.accountStatus == 'verified_awaiting_link'
+        )
+        && (!('authUid' in profileData) || profileData.authUid == null || profileData.authUid == '')
+        && matchesVerifiedFacultyEmail(profileData);
+    }
+
+    function hasMatchingAfterAudit(auditId, facultyId, expectedFacultyCode, expectedNormalizedEmail) {
+      let auditAfter = getAfter(/databases/$(database)/documents/facultyAccountAudit/$(auditId)).data;
+      return auditAfter.id == auditId
+        && auditAfter.action == 'self_registration_linked'
+        && auditAfter.facultyProfileId == facultyId
+        && normalizeFacultyCodeRule(auditAfter.facultyCode) == normalizeFacultyCodeRule(expectedFacultyCode)
+        && auditAfter.facultyEmail.trim().lower() == expectedNormalizedEmail
+        && auditAfter.actorEmail.trim().lower() == expectedNormalizedEmail
+        && auditAfter.actorRole == 'faculty'
+        && auditAfter.actorUid == request.auth.uid
+        && auditAfter.linkedUid == request.auth.uid;
+    }
+
+    function hasMatchingAfterClaimAndAuditForProfile(facultyId) {
+      let claimAfter = getAfter(/databases/$(database)/documents/facultyUidClaims/$(request.auth.uid)).data;
+      let verifiedEmail = request.auth.token.email.trim().lower();
+      return claimAfter.uid == request.auth.uid
+        && claimAfter.facultyProfileId == facultyId
+        && normalizeFacultyCodeRule(claimAfter.facultyCode) == normalizeFacultyCodeRule(request.resource.data.facultyCode)
+        && claimAfter.normalizedEmail == verifiedEmail
+        && matchesNormalizedProfileEmail(request.resource.data, verifiedEmail)
+        && isNonEmptyString(claimAfter.auditId, 128)
+        && existsAfter(/databases/$(database)/documents/facultyAccountAudit/$(claimAfter.auditId))
+        && hasMatchingAfterAudit(
+          claimAfter.auditId,
+          facultyId,
+          request.resource.data.facultyCode,
+          verifiedEmail
+        );
+    }
+
+    // Atomic 3-document self-link check for /facultyProfiles/{facultyId} update:
+    // Requires no pre-existing /facultyUidClaims/{uid}, plus simultaneous creation of
+    // /facultyUidClaims/{uid} and /facultyAccountAudit/{auditId} in the same batch.
+    function isAtomicSelfLinkProfileUpdate(facultyId) {
+      return isVerifiedEmail()
+        && isEligibleForFirstTimeLink(resource.data)
+        && request.resource.data.authUid == request.auth.uid
+        && request.resource.data.accountStatus == 'active'
+        && request.resource.data.id == resource.data.id
+        && request.resource.data.facultyCode == resource.data.facultyCode
+        && request.resource.data.fullName == resource.data.fullName
+        && request.resource.data.email == resource.data.email
+        && request.resource.data.username == resource.data.username
+        && request.resource.data.active == resource.data.active
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'authUid', 'accountStatus', 'accountLinkedAt', 'emailVerifiedAt', 'updatedAt', 'updatedBy'
+        ])
+        && !exists(/databases/$(database)/documents/facultyUidClaims/$(request.auth.uid))
+        && existsAfter(/databases/$(database)/documents/facultyUidClaims/$(request.auth.uid))
+        && hasMatchingAfterClaimAndAuditForProfile(facultyId);
+    }
+
+    function hasAtomicProfileTransitionForClaim(profileId, facultyCode, expectedNormalizedEmail) {
+      let profileBefore = get(/databases/$(database)/documents/facultyProfiles/$(profileId)).data;
+      let profileAfter = getAfter(/databases/$(database)/documents/facultyProfiles/$(profileId)).data;
+      return isEligibleForFirstTimeLink(profileBefore)
+        && profileAfter.authUid == request.auth.uid
+        && profileAfter.accountStatus == 'active'
+        && normalizeFacultyCodeRule(profileAfter.facultyCode) == normalizeFacultyCodeRule(facultyCode)
+        && matchesNormalizedProfileEmail(profileAfter, expectedNormalizedEmail);
+    }
+
+    // Atomic 3-document self-link check for /facultyUidClaims/{uid} create.
+    function isAtomicSelfLinkUidClaimCreate(uid) {
+      return isVerifiedEmail()
+        && request.auth.uid == uid
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.normalizedEmail == request.auth.token.email.trim().lower()
+        && isNonEmptyString(request.resource.data.auditId, 128)
+        && exists(/databases/$(database)/documents/facultyProfiles/$(request.resource.data.facultyProfileId))
+        && existsAfter(/databases/$(database)/documents/facultyProfiles/$(request.resource.data.facultyProfileId))
+        && existsAfter(/databases/$(database)/documents/facultyAccountAudit/$(request.resource.data.auditId))
+        && hasAtomicProfileTransitionForClaim(
+          request.resource.data.facultyProfileId,
+          request.resource.data.facultyCode,
+          request.resource.data.normalizedEmail
+        )
+        && hasMatchingAfterAudit(
+          request.resource.data.auditId,
+          request.resource.data.facultyProfileId,
+          request.resource.data.facultyCode,
+          request.resource.data.normalizedEmail
+        );
+    }
+
+    function matchesAdminBackfillProfile(uid, profileId) {
+      let profile = get(/databases/$(database)/documents/facultyProfiles/$(profileId)).data;
+      return profile.authUid == uid
+        && normalizeFacultyCodeRule(profile.facultyCode) == normalizeFacultyCodeRule(request.resource.data.facultyCode)
+        && matchesNormalizedProfileEmail(profile, request.resource.data.normalizedEmail);
+    }
+
+    // Controlled Admin backfill check for /facultyUidClaims/{uid} create:
+    // Allowed only when the target Faculty Master record already has authUid == uid and matching email/code.
+    function isAdminBackfillUidClaimCreate(uid) {
+      return isAdmin()
+        && exists(/databases/$(database)/documents/facultyProfiles/$(request.resource.data.facultyProfileId))
+        && matchesAdminBackfillProfile(uid, request.resource.data.facultyProfileId);
+    }
+
+    function isUnlinkedFromUid(profileData, uid) {
+      return !('authUid' in profileData)
+        || profileData.authUid == null
+        || profileData.authUid == ''
+        || profileData.authUid != uid;
+    }
+
+    // Prevents Admin from assigning an authUid to a Faculty Master profile when /facultyUidClaims/{uid}
+    // belongs to a different profile in the post-batch state.
+    function hasNoConflictingAdminAuthUidAssignment(facultyId) {
+      let nextUid = request.resource.data.get('authUid', null);
+      return nextUid == null
+        || nextUid == ''
+        || !existsAfter(/databases/$(database)/documents/facultyUidClaims/$(nextUid))
+        || getAfter(/databases/$(database)/documents/facultyUidClaims/$(nextUid)).data.facultyProfileId == facultyId;
+    }
+
+    function isOriginalClaimProfileReleased(uid, oldProfileId, newProfileId) {
+      return oldProfileId == newProfileId
+        || !exists(/databases/$(database)/documents/facultyProfiles/$(oldProfileId))
+        || (
+          existsAfter(/databases/$(database)/documents/facultyProfiles/$(oldProfileId))
+          && isUnlinkedFromUid(
+            getAfter(/databases/$(database)/documents/facultyProfiles/$(oldProfileId)).data,
+            uid
+          )
+        );
+    }
+
+    function matchesAdminRepairTargetProfile(uid, profileId) {
+      let profileAfter = getAfter(/databases/$(database)/documents/facultyProfiles/$(profileId)).data;
+      return profileAfter.authUid == uid
+        && normalizeFacultyCodeRule(profileAfter.facultyCode) == normalizeFacultyCodeRule(request.resource.data.facultyCode)
+        && matchesNormalizedProfileEmail(profileAfter, request.resource.data.normalizedEmail);
+    }
+
+    function hasMatchingAdminRepairAudit(auditId, uid, profileId, facultyCode, normalizedEmail) {
+      let auditAfter = getAfter(/databases/$(database)/documents/facultyAccountAudit/$(auditId)).data;
+      return auditAfter.id == auditId
+        && auditAfter.action == 'uid_claim_repaired'
+        && auditAfter.facultyProfileId == profileId
+        && normalizeFacultyCodeRule(auditAfter.facultyCode) == normalizeFacultyCodeRule(facultyCode)
+        && auditAfter.facultyEmail.trim().lower() == normalizedEmail
+        && auditAfter.actorUid == request.auth.uid
+        && auditAfter.actorRole == 'admin'
+        && auditAfter.linkedUid == uid;
+    }
+
+    // Controlled Admin UID claim repair update (Option A — Retain existing profile link & repair claim):
+    // Requires verified Admin, target profile holding authUid == uid with matching canonical Faculty ID & email,
+    // original claimed profile (if different) no longer retaining authUid == uid, and an atomic 'uid_claim_repaired' audit.
+    function isAdminRepairUidClaimUpdate(uid) {
+      return isAdmin()
+        && isValidId(uid)
+        && isValidFacultyUidClaim(request.resource.data, uid)
+        && request.resource.data.uid == resource.data.uid
+        && isNonEmptyString(request.resource.data.auditId, 128)
+        && existsAfter(/databases/$(database)/documents/facultyProfiles/$(request.resource.data.facultyProfileId))
+        && matchesAdminRepairTargetProfile(uid, request.resource.data.facultyProfileId)
+        && isOriginalClaimProfileReleased(uid, resource.data.facultyProfileId, request.resource.data.facultyProfileId)
+        && existsAfter(/databases/$(database)/documents/facultyAccountAudit/$(request.resource.data.auditId))
+        && hasMatchingAdminRepairAudit(
+          request.resource.data.auditId,
+          uid,
+          request.resource.data.facultyProfileId,
+          request.resource.data.facultyCode,
+          request.resource.data.normalizedEmail
+        );
+    }
+
+    // Controlled Admin UID claim deletion (Option B — Deliberately unlink profile & remove claim):
+    // Rejects standalone deletion if the referenced Faculty Master profile still retains authUid == uid.
+    function isSafeAdminUidClaimDelete(uid) {
+      return isAdmin()
+        && isValidId(uid)
+        && (
+          !exists(/databases/$(database)/documents/facultyProfiles/$(resource.data.facultyProfileId))
+          || !existsAfter(/databases/$(database)/documents/facultyProfiles/$(resource.data.facultyProfileId))
+          || isUnlinkedFromUid(
+            getAfter(/databases/$(database)/documents/facultyProfiles/$(resource.data.facultyProfileId)).data,
+            uid
+          )
+        );
+    }
+
+    function hasMatchingAfterClaimForAudit(auditId, profileId, facultyCode, normalizedEmail) {
+      let claimAfter = getAfter(/databases/$(database)/documents/facultyUidClaims/$(request.auth.uid)).data;
+      return claimAfter.uid == request.auth.uid
+        && claimAfter.facultyProfileId == profileId
+        && normalizeFacultyCodeRule(claimAfter.facultyCode) == normalizeFacultyCodeRule(facultyCode)
+        && claimAfter.normalizedEmail == normalizedEmail
+        && claimAfter.normalizedEmail == request.auth.token.email.trim().lower()
+        && claimAfter.auditId == auditId;
+    }
+
+    // Atomic 3-document self-link check for /facultyAccountAudit/{auditId} create with action == 'self_registration_linked'.
+    // Binds audit facultyProfileId, canonical facultyCode, facultyEmail, actorEmail, actorUid, and linkedUid
+    // strictly to the resulting Faculty Master profile and deterministic /facultyUidClaims/{uid} record.
+    function isAtomicSelfLinkAuditCreate(auditId) {
+      return isVerifiedEmail()
+        && request.resource.data.action == 'self_registration_linked'
+        && request.resource.data.actorUid == request.auth.uid
+        && request.resource.data.actorRole == 'faculty'
+        && request.resource.data.linkedUid == request.auth.uid
+        && request.resource.data.actorEmail.trim().lower() == request.auth.token.email.trim().lower()
+        && request.resource.data.facultyEmail.trim().lower() == request.auth.token.email.trim().lower()
+        && !exists(/databases/$(database)/documents/facultyUidClaims/$(request.auth.uid))
+        && existsAfter(/databases/$(database)/documents/facultyUidClaims/$(request.auth.uid))
+        && exists(/databases/$(database)/documents/facultyProfiles/$(request.resource.data.facultyProfileId))
+        && existsAfter(/databases/$(database)/documents/facultyProfiles/$(request.resource.data.facultyProfileId))
+        && hasAtomicProfileTransitionForClaim(
+          request.resource.data.facultyProfileId,
+          request.resource.data.facultyCode,
+          request.resource.data.facultyEmail.trim().lower()
+        )
+        && hasMatchingAfterClaimForAudit(
+          auditId,
+          request.resource.data.facultyProfileId,
+          request.resource.data.facultyCode,
+          request.resource.data.facultyEmail.trim().lower()
+        );
+    }
+
+    function matchesConflictAuditProfile(profileId) {
+      let profile = get(/databases/$(database)/documents/facultyProfiles/$(profileId)).data;
+      return matchesVerifiedFacultyEmail(profile) || profile.authUid == request.auth.uid;
+    }
+
+    // Separate conflict audit branch for verified faculty reporting registration/linking conflicts.
+    function isFacultyConflictAuditCreate() {
+      return isVerifiedEmail()
+        && request.resource.data.action == 'registration_conflict'
+        && request.resource.data.actorUid == request.auth.uid
+        && request.resource.data.actorRole == 'faculty'
+        && request.resource.data.actorEmail.trim().lower() == request.auth.token.email.trim().lower()
+        && exists(/databases/$(database)/documents/facultyProfiles/$(request.resource.data.facultyProfileId))
+        && matchesConflictAuditProfile(request.resource.data.facultyProfileId);
     }
 
     function isValidCurriculumBatch(data, batchId) {
@@ -982,42 +1279,32 @@ service cloud.firestore {
           || resource.data.normalizedEmail == request.auth.token.email.lower()
         )
       );
-      allow create: if isAdmin() && isValidId(facultyId) && isValidFacultyProfile(request.resource.data, facultyId);
+      allow create: if isAdmin()
+        && isValidId(facultyId)
+        && isValidFacultyProfile(request.resource.data, facultyId)
+        && hasNoConflictingAdminAuthUidAssignment(facultyId);
       allow update: if isValidId(facultyId)
         && isValidFacultyProfile(request.resource.data, facultyId)
         && (
-          isAdmin()
-          || (
-            // Action: Verified Faculty Self-Registration One-Time UID Linking
-            // Enforced server-side by Firestore rules: verified email must match existing profile,
-            // profile must be active and not suspended/flagged for review, must not already be linked,
-            // and only the authenticated caller's own UID + linking metadata may be written.
-            isVerifiedEmail()
-            && resource.data.active == true
-            && (
-              !('accountStatus' in resource.data)
-              || resource.data.accountStatus == null
-              || resource.data.accountStatus == 'not_registered'
-              || resource.data.accountStatus == 'pending_verification'
-              || resource.data.accountStatus == 'verified_awaiting_link'
-            )
-            && (!('authUid' in resource.data) || resource.data.authUid == null || resource.data.authUid == '')
-            && matchesVerifiedFacultyEmail(resource.data)
-            && request.resource.data.authUid == request.auth.uid
-            && request.resource.data.accountStatus == 'active'
-            && request.resource.data.id == resource.data.id
-            && request.resource.data.facultyCode == resource.data.facultyCode
-            && request.resource.data.fullName == resource.data.fullName
-            && request.resource.data.email == resource.data.email
-            && request.resource.data.username == resource.data.username
-            && request.resource.data.active == resource.data.active
-            && request.resource.data.createdAt == resource.data.createdAt
-            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-              'authUid', 'accountStatus', 'accountLinkedAt', 'emailVerifiedAt', 'updatedAt', 'updatedBy'
-            ])
-          )
+          (isAdmin() && hasNoConflictingAdminAuthUidAssignment(facultyId))
+          || isAtomicSelfLinkProfileUpdate(facultyId)
         );
       allow delete: if isAdmin();
+    }
+
+    match /facultyUidClaims/{uid} {
+      // Deterministic server-enforced UID ownership registry (1 Firebase Auth UID -> max 1 Faculty Master profile).
+      allow get: if isAdmin() || (isVerifiedEmail() && isValidId(uid) && request.auth.uid == uid);
+      allow list: if isAdmin();
+      allow create: if isValidId(uid)
+        && isValidFacultyUidClaim(request.resource.data, uid)
+        && (isAdminBackfillUidClaimCreate(uid) || isAtomicSelfLinkUidClaimCreate(uid));
+      // Faculty can never update an existing UID claim. Verified Admin may only update during
+      // controlled atomic repair matching the linked profile and a 'uid_claim_repaired' audit event.
+      allow update: if isAdminRepairUidClaimUpdate(uid);
+      // Faculty can never delete a UID claim. Verified Admin may only delete when the referenced
+      // Faculty Master profile no longer exists or is unlinked (authUid != uid) in the same batch.
+      allow delete: if isSafeAdminUidClaimDelete(uid);
     }
 
     match /academicYears/{academicYearId} {
@@ -1238,18 +1525,8 @@ service cloud.firestore {
             && request.resource.data.actorUid == request.auth.uid
             && request.resource.data.actorRole == 'admin'
           )
-          || (
-            isVerifiedEmail()
-            && request.resource.data.actorUid == request.auth.uid
-            && request.resource.data.actorRole == 'faculty'
-            && request.resource.data.actorEmail.lower() == request.auth.token.email.lower()
-            && (
-              request.resource.data.action == 'self_registration_linked'
-              || request.resource.data.action == 'registration_conflict'
-            )
-            && exists(/databases/$(database)/documents/facultyProfiles/$(request.resource.data.facultyProfileId))
-            && matchesVerifiedFacultyEmail(get(/databases/$(database)/documents/facultyProfiles/$(request.resource.data.facultyProfileId)).data)
-          )
+          || isAtomicSelfLinkAuditCreate(auditId)
+          || isFacultyConflictAuditCreate()
         );
       allow update, delete: if false;
     }

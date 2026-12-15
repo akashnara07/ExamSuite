@@ -439,7 +439,7 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
-        "action": { "type": "string", "enum": ["self_registration_linked", "registration_conflict", "marked_for_review", "review_cleared", "access_suspended", "access_restored"] },
+        "action": { "type": "string", "enum": ["self_registration_linked", "registration_conflict", "marked_for_review", "review_cleared", "access_suspended", "access_restored", "uid_claim_repaired", "uid_claim_unlinked"] },
         "facultyProfileId": { "type": "string", "maxLength": 128 },
         "facultyCode": { "type": "string", "maxLength": 40 },
         "facultyEmail": { "type": "string", "format": "email", "maxLength": 254 },
@@ -452,6 +452,22 @@
         "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 }
       },
       "required": ["id", "action", "facultyProfileId", "facultyCode", "facultyEmail", "actorUid", "actorEmail", "actorName", "actorRole", "createdAt"]
+    },
+    "FacultyUidClaim": {
+      "title": "FacultyUidClaim",
+      "description": "Deterministic server-enforced UID ownership registry keyed by Firebase Auth UID (/facultyUidClaims/{uid}) ensuring a single Firebase UID can never link to more than one Faculty Master profile.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "facultyProfileId": { "type": "string", "maxLength": 128 },
+        "facultyCode": { "type": "string", "maxLength": 40 },
+        "normalizedEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "linkedAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "createdBy": { "type": "string", "maxLength": 160 },
+        "auditId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["uid", "facultyProfileId", "facultyCode", "normalizedEmail", "linkedAt", "createdAt", "createdBy"]
     },
     "AcademicYear": {
       "title": "AcademicYear",
@@ -503,6 +519,10 @@
     "/facultyProfiles/{facultyId}": {
       "schema": { "$ref": "#/entities/FacultyProfile" },
       "description": "Admin-managed Faculty Master directory with stable faculty identities and active/inactive lifecycle."
+    },
+    "/facultyUidClaims/{uid}": {
+      "schema": { "$ref": "#/entities/FacultyUidClaim" },
+      "description": "Deterministic UID ownership registry preventing any Firebase Auth UID from linking to multiple Faculty Master profiles."
     },
     "/allocations/{allocationId}": {
       "schema": { "$ref": "#/entities/SubjectAllocation" },

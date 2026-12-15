@@ -11,6 +11,7 @@ import {
   Download,
   Flag,
   History,
+  KeyRound,
   MailCheck,
   RefreshCw,
   RotateCcw,
@@ -27,12 +28,21 @@ import type {
   FacultyAccountAuditAction,
   FacultyAccountAuditEvent,
   FacultyProfile,
+  FacultyUidClaim,
 } from '../types/exam';
 import {
   buildAdminGovernanceProfileUpdate,
+  buildAdminRetainAndRepairClaimBundle,
+  buildAdminUnlinkAndRemoveClaimBundle,
+  buildFacultyUidClaimBackfillReport,
   buildLegacyProfileNormalizationPlan,
   buildLegacyProfilesBackupJson,
+  buildUidClaimBackfillBackupJson,
   classifyFacultyAccountStatuses,
+  executeAdminRetainAndRepairUidClaim,
+  executeAdminUidClaimBackfill,
+  executeAdminUnlinkAndRemoveUidClaim,
+  fetchAllFacultyUidClaims,
   fetchFacultyAccountAuditHistory,
   recordFacultyAccountAuditEvent,
   type FacultyAccountStatusRow,
@@ -96,6 +106,10 @@ function formatAuditActionLabel(action: FacultyAccountAuditAction): string {
       return 'Access Suspended';
     case 'access_restored':
       return 'Access Restored';
+    case 'uid_claim_repaired':
+      return 'UID Claim Repaired';
+    case 'uid_claim_unlinked':
+      return 'Profile Unlinked & Claim Removed';
   }
 }
 
@@ -120,6 +134,25 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
   const [normalizeModalOpen, setNormalizeModalOpen] = useState(false);
   const [applyingNormalization, setApplyingNormalization] = useState(false);
 
+  // On-demand Admin UID Claim Registry audit & idempotent backfill modal (never auto-runs on startup)
+  const [uidClaimsModalOpen, setUidClaimsModalOpen] = useState(false);
+  const [existingUidClaims, setExistingUidClaims] = useState<FacultyUidClaim[]>([]);
+  const [loadingUidClaims, setLoadingUidClaims] = useState(false);
+  const [uidClaimsError, setUidClaimsError] = useState<string | null>(null);
+  const [runningUidBackfill, setRunningUidBackfill] = useState(false);
+
+  // Controlled Admin UID claim repair confirmation state (Retain & Repair vs Deliberately Unlink & Remove)
+  const [pendingClaimRepair, setPendingClaimRepair] = useState<{
+    uid: string;
+    existingClaim: FacultyUidClaim;
+    linkedProfile: FacultyProfile | null;
+    canRetainAndRepair: boolean;
+    retainDisabledReason?: string;
+    mode: 'retain_and_repair' | 'unlink_and_remove';
+  } | null>(null);
+  const [claimRepairReason, setClaimRepairReason] = useState('');
+  const [applyingClaimRepair, setApplyingClaimRepair] = useState(false);
+
   // Audit history panel
   const [auditOpen, setAuditOpen] = useState(false);
   const [auditEvents, setAuditEvents] = useState<FacultyAccountAuditEvent[]>([]);
@@ -140,6 +173,11 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
   const normalizationPlan = useMemo(
     () => buildLegacyProfileNormalizationPlan(facultyProfiles, user),
     [facultyProfiles, user]
+  );
+
+  const uidClaimReport = useMemo(
+    () => buildFacultyUidClaimBackfillReport(facultyProfiles, existingUidClaims, user),
+    [facultyProfiles, existingUidClaims, user]
   );
 
   const linkedAccountCount = useMemo(
@@ -310,6 +348,214 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
     URL.revokeObjectURL(url);
   };
 
+  const loadUidClaimsAudit = useCallback(async () => {
+    if (!cloudSyncEnabled) return;
+    setLoadingUidClaims(true);
+    setUidClaimsError(null);
+    try {
+      const claims = await fetchAllFacultyUidClaims(500);
+      setExistingUidClaims(claims);
+    } catch (err) {
+      setUidClaimsError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to load /facultyUidClaims registry from Firestore.'
+      );
+    } finally {
+      setLoadingUidClaims(false);
+    }
+  }, [cloudSyncEnabled]);
+
+  const handleOpenUidClaimsModal = () => {
+    setUidClaimsModalOpen(true);
+    void loadUidClaimsAudit();
+  };
+
+  const handleDownloadUidClaimsBackup = () => {
+    const json = buildUidClaimBackfillBackupJson(
+      facultyProfiles,
+      existingUidClaims,
+      uidClaimReport
+    );
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `srmcop_uid_claims_backup_${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleRunUidClaimBackfill = async () => {
+    if (uidClaimReport.cleanBackfillCandidates.length === 0) return;
+    setRunningUidBackfill(true);
+    setUidClaimsError(null);
+    setBanner(null);
+    try {
+      const result = await executeAdminUidClaimBackfill(uidClaimReport.cleanBackfillCandidates);
+      await loadUidClaimsAudit();
+      if (result.failedCount > 0) {
+        setUidClaimsError(
+          `Created ${result.createdCount} claim(s), skipped ${result.skippedExistingCount} existing, failed ${result.failedCount} (${result.errors
+            .slice(0, 3)
+            .map((e) => `${e.facultyCode}: ${e.error}`)
+            .join('; ')}).`
+        );
+      } else {
+        setBanner({
+          type: 'success',
+          message: `UID Claim Registry backfill completed: ${result.createdCount} clean claim${
+            result.createdCount === 1 ? '' : 's'
+          } created${
+            result.skippedExistingCount > 0
+              ? `, ${result.skippedExistingCount} already existed (skipped)`
+              : ''
+          }.${
+            uidClaimReport.hasConflicts
+              ? ' Conflicted/duplicate UID records were left untouched for manual review.'
+              : ''
+          }`,
+        });
+      }
+    } catch (err) {
+      setUidClaimsError(
+        err instanceof Error ? err.message : 'Unable to execute UID claim backfill.'
+      );
+    } finally {
+      setRunningUidBackfill(false);
+    }
+  };
+
+  const openClaimRepairDialog = (params: {
+    uid: string;
+    existingClaim: FacultyUidClaim;
+    linkedProfile: FacultyProfile | null;
+  }) => {
+    const { uid, existingClaim, linkedProfile } = params;
+    const profilesHoldingUid = facultyProfiles.filter((p) => (p.authUid || '').trim() === uid);
+    const originalClaimedProfile =
+      facultyProfiles.find((p) => p.id === existingClaim.facultyProfileId) ?? null;
+
+    let canRetainAndRepair = false;
+    let retainDisabledReason: string | undefined;
+
+    if (profilesHoldingUid.length > 1) {
+      retainDisabledReason =
+        'Multiple Faculty Master profiles currently share this UID. Resolve duplicate UID mappings manually before repairing the claim.';
+    } else if (!linkedProfile || (linkedProfile.authUid || '').trim() !== uid) {
+      retainDisabledReason =
+        'No Faculty Master profile currently holds this UID. Only removing the orphaned claim is applicable.';
+    } else if (
+      originalClaimedProfile &&
+      originalClaimedProfile.id !== linkedProfile.id &&
+      (originalClaimedProfile.authUid || '').trim() === uid
+    ) {
+      retainDisabledReason =
+        'The originally claimed profile still retains this UID. Unlink the duplicate profile first.';
+    } else {
+      const check = buildAdminRetainAndRepairClaimBundle({
+        uid,
+        profile: linkedProfile,
+        existingClaim,
+        adminUser: user,
+      });
+      if (check.ok) {
+        canRetainAndRepair = true;
+      } else {
+        retainDisabledReason = check.error;
+      }
+    }
+
+    setUidClaimsError(null);
+    setClaimRepairReason('');
+    setPendingClaimRepair({
+      uid,
+      existingClaim,
+      linkedProfile,
+      canRetainAndRepair,
+      retainDisabledReason,
+      mode: canRetainAndRepair ? 'retain_and_repair' : 'unlink_and_remove',
+    });
+  };
+
+  const handleConfirmClaimRepair = async () => {
+    if (!pendingClaimRepair) return;
+    setApplyingClaimRepair(true);
+    setUidClaimsError(null);
+    setBanner(null);
+
+    try {
+      if (pendingClaimRepair.mode === 'retain_and_repair') {
+        if (!pendingClaimRepair.linkedProfile) {
+          setUidClaimsError('No linked Faculty Master profile is available for Retain & Repair.');
+          return;
+        }
+        const built = buildAdminRetainAndRepairClaimBundle({
+          uid: pendingClaimRepair.uid,
+          profile: pendingClaimRepair.linkedProfile,
+          existingClaim: pendingClaimRepair.existingClaim,
+          adminUser: user,
+          reason: claimRepairReason,
+        });
+        if (!built.ok) {
+          setUidClaimsError(built.error);
+          return;
+        }
+        const exec = await executeAdminRetainAndRepairUidClaim(built.bundle);
+        if (!exec.ok) {
+          setUidClaimsError(exec.error);
+          return;
+        }
+        await Promise.all([
+          onRefreshProfiles(),
+          loadUidClaimsAudit(),
+          auditOpen ? loadAuditHistory() : Promise.resolve(),
+        ]);
+        setBanner({
+          type: 'success',
+          message: `Repaired UID claim for ${built.bundle.repairedClaim.facultyCode} (${pendingClaimRepair.uid}) and recorded an audit event.`,
+        });
+      } else {
+        const built = buildAdminUnlinkAndRemoveClaimBundle({
+          uid: pendingClaimRepair.uid,
+          profile: pendingClaimRepair.linkedProfile,
+          existingClaim: pendingClaimRepair.existingClaim,
+          adminUser: user,
+          reason: claimRepairReason,
+        });
+        if (!built.ok) {
+          setUidClaimsError(built.error);
+          return;
+        }
+        const exec = await executeAdminUnlinkAndRemoveUidClaim(built.bundle);
+        if (!exec.ok) {
+          setUidClaimsError(exec.error);
+          return;
+        }
+        await Promise.all([
+          onRefreshProfiles(),
+          loadUidClaimsAudit(),
+          auditOpen ? loadAuditHistory() : Promise.resolve(),
+        ]);
+        setBanner({
+          type: 'success',
+          message: built.bundle.profileToUnlink
+            ? `Unlinked ${built.bundle.auditEvent.facultyCode}, removed /facultyUidClaims/${pendingClaimRepair.uid}, and recorded an audit event atomically.`
+            : `Removed orphaned UID claim /facultyUidClaims/${pendingClaimRepair.uid} and recorded an audit event.`,
+        });
+      }
+
+      setPendingClaimRepair(null);
+      setClaimRepairReason('');
+    } catch (err) {
+      setUidClaimsError(
+        err instanceof Error ? err.message : 'Unable to apply controlled UID claim repair.'
+      );
+    } finally {
+      setApplyingClaimRepair(false);
+    }
+  };
+
   const handleApplyLegacyNormalization = async () => {
     if (!onNormalizeLegacyProfiles || normalizationPlan.safeToApply.length === 0) return;
     setApplyingNormalization(true);
@@ -371,6 +617,16 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {cloudSyncEnabled && (
+            <button
+              type="button"
+              onClick={handleOpenUidClaimsModal}
+              className="glass-btn px-3.5 py-2 rounded-xl text-[12.5px] font-medium text-[#172554] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <KeyRound className="w-3.5 h-3.5 text-[#3975E8]" />
+              <span>UID Claim Registry</span>
+            </button>
+          )}
           {onNormalizeLegacyProfiles && normalizationPlan.items.length > 0 && (
             <button
               type="button"
@@ -1120,6 +1376,451 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
                   : `Normalize ${normalizationPlan.safeToApply.length} Record${
                       normalizationPlan.safeToApply.length === 1 ? '' : 's'
                     }`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Controlled On-Demand Admin UID Claim Registry Audit & Idempotent Backfill Modal */}
+      {uidClaimsModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/35 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="glass-panel-strong rounded-3xl w-full max-w-3xl p-6 space-y-4 max-h-[88vh] flex flex-col">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-[16px] font-semibold text-[#172554]">
+                  UID Claim Registry Audit &amp; Controlled Backfill
+                </h3>
+                <p className="text-[12.5px] text-[#64748B] mt-1">
+                  Audits existing UID-linked Faculty Master accounts against{' '}
+                  <code>/facultyUidClaims/{'{uid}'}</code>. Clean 1-to-1 mappings can be backfilled
+                  idempotently without overwriting existing claims. Duplicate or inconsistent UIDs
+                  are reported for manual resolution and are never auto-reassigned.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setUidClaimsModalOpen(false)}
+                className="p-1.5 rounded-xl hover:bg-white/70 text-[#64748B] cursor-pointer"
+                aria-label="Close UID claim registry modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {uidClaimsError && (
+              <div className="rounded-xl border border-rose-200 bg-rose-50/90 px-3.5 py-2.5 text-[12px] text-rose-800 flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
+                <span>{uidClaimsError}</span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div className="glass-subsurface rounded-xl p-3">
+                <p className="text-[10.5px] font-semibold uppercase tracking-wider text-[#64748B]">
+                  Linked Profiles
+                </p>
+                <p className="text-lg font-bold text-[#172554] tabular-nums mt-0.5">
+                  {uidClaimReport.totalLinkedProfiles}
+                </p>
+              </div>
+              <div className="glass-subsurface rounded-xl p-3">
+                <p className="text-[10.5px] font-semibold uppercase tracking-wider text-[#64748B]">
+                  Valid Claims
+                </p>
+                <p className="text-lg font-bold text-emerald-700 tabular-nums mt-0.5">
+                  {uidClaimReport.alreadyClaimedValidCount}
+                </p>
+              </div>
+              <div className="glass-subsurface rounded-xl p-3">
+                <p className="text-[10.5px] font-semibold uppercase tracking-wider text-[#64748B]">
+                  Ready to Backfill
+                </p>
+                <p className="text-lg font-bold text-[#3975E8] tabular-nums mt-0.5">
+                  {uidClaimReport.cleanBackfillCandidates.length}
+                </p>
+              </div>
+              <div className="glass-subsurface rounded-xl p-3">
+                <p className="text-[10.5px] font-semibold uppercase tracking-wider text-[#64748B]">
+                  Conflicts / Issues
+                </p>
+                <p className="text-lg font-bold text-amber-700 tabular-nums mt-0.5">
+                  {uidClaimReport.duplicateUidGroups.length +
+                    uidClaimReport.inconsistentProfiles.length +
+                    uidClaimReport.conflictingExistingClaims.length}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 glass-subsurface rounded-xl px-3.5 py-2 text-[12px]">
+              <button
+                type="button"
+                onClick={() => void loadUidClaimsAudit()}
+                disabled={loadingUidClaims || runningUidBackfill}
+                className="text-[#3975E8] font-medium hover:underline inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingUidClaims ? 'animate-spin' : ''}`} />
+                <span>{loadingUidClaims ? 'Auditing Firestore…' : 'Re-run Audit'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadUidClaimsBackup}
+                disabled={loadingUidClaims}
+                className="text-[#3975E8] font-semibold hover:underline inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download Backup JSON</span>
+              </button>
+            </div>
+
+            <div className="overflow-y-auto flex-1 space-y-3 pr-0.5 text-[12px]">
+              {loadingUidClaims ? (
+                <div className="p-6 text-center text-[#64748B]">
+                  Reading /facultyUidClaims from Firestore…
+                </div>
+              ) : (
+                <>
+                  {uidClaimReport.duplicateUidGroups.length > 0 && (
+                    <div className="rounded-xl border border-rose-200 bg-rose-50/75 p-3.5 space-y-2">
+                      <div className="font-semibold text-rose-900 flex items-center gap-1.5">
+                        <ShieldAlert className="w-4 h-4 text-rose-600" />
+                        <span>
+                          Duplicate Legacy UID Mappings ({uidClaimReport.duplicateUidGroups.length})
+                          — Manual Resolution Required
+                        </span>
+                      </div>
+                      {uidClaimReport.duplicateUidGroups.map((grp) => (
+                        <div
+                          key={grp.uid}
+                          className="rounded-lg bg-white/80 px-3 py-2 border border-rose-200/70 space-y-1"
+                        >
+                          <div className="font-mono-num text-[11.5px] font-semibold text-rose-900">
+                            UID: {grp.uid}
+                          </div>
+                          <div className="text-[11.5px] text-rose-800">{grp.reason}</div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {uidClaimReport.inconsistentProfiles.length > 0 && (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50/75 p-3.5 space-y-2">
+                      <div className="font-semibold text-amber-900 flex items-center gap-1.5">
+                        <AlertTriangle className="w-4 h-4 text-amber-600" />
+                        <span>
+                          Inconsistent Linked Profiles ({uidClaimReport.inconsistentProfiles.length})
+                        </span>
+                      </div>
+                      {uidClaimReport.inconsistentProfiles.map((item) => (
+                        <div
+                          key={item.profile.id}
+                          className="rounded-lg bg-white/80 px-3 py-2 border border-amber-200/70"
+                        >
+                          <span className="font-semibold text-[#172554]">
+                            {item.profile.fullName}
+                          </span>{' '}
+                          <span className="text-[#64748B]">({item.uid})</span> — {item.reason}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {uidClaimReport.conflictingExistingClaims.length > 0 && (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50/75 p-3.5 space-y-2">
+                      <div className="font-semibold text-amber-900 flex items-center gap-1.5">
+                        <AlertTriangle className="w-4 h-4 text-amber-600" />
+                        <span>
+                          Conflicting or Orphaned Existing Claims (
+                          {uidClaimReport.conflictingExistingClaims.length})
+                        </span>
+                      </div>
+                      {uidClaimReport.conflictingExistingClaims.map((item) => (
+                        <div
+                          key={item.uid}
+                          className="rounded-lg bg-white/85 px-3 py-2.5 border border-amber-200/70 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="font-mono-num text-[11.5px] font-semibold text-[#172554] break-all">
+                              UID: {item.uid}
+                            </div>
+                            <div className="text-[11px] text-[#475569]">
+                              Claim: <strong>{item.existingClaim.facultyCode}</strong> ·{' '}
+                              {item.existingClaim.normalizedEmail} · Profile ID{' '}
+                              <code>{item.existingClaim.facultyProfileId}</code>
+                            </div>
+                            {item.linkedProfile && (
+                              <div className="text-[11px] text-[#475569]">
+                                Profile: <strong>{item.linkedProfile.fullName}</strong> (
+                                {item.linkedProfile.facultyCode} · {item.linkedProfile.email})
+                              </div>
+                            )}
+                            <div className="text-[11.5px] text-amber-900">{item.reason}</div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openClaimRepairDialog({
+                                uid: item.uid,
+                                existingClaim: item.existingClaim,
+                                linkedProfile: item.linkedProfile,
+                              })
+                            }
+                            className="glass-btn px-3 py-1.5 rounded-lg text-[11.5px] font-semibold text-[#172554] whitespace-nowrap shrink-0 cursor-pointer self-start sm:self-center"
+                          >
+                            Repair / Unlink…
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {uidClaimReport.cleanBackfillCandidates.length > 0 ? (
+                    <div className="rounded-xl border border-slate-200/70 bg-white/65 divide-y divide-slate-200/60">
+                      <div className="px-3.5 py-2 bg-white/80 font-semibold text-[#172554]">
+                        Clean Existing Linked Accounts Ready for Backfill (
+                        {uidClaimReport.cleanBackfillCandidates.length})
+                      </div>
+                      {uidClaimReport.cleanBackfillCandidates.map((cand) => (
+                        <div
+                          key={cand.uid}
+                          className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2"
+                        >
+                          <div>
+                            <span className="font-semibold text-[#172554]">
+                              {cand.profile.fullName}
+                            </span>{' '}
+                            <span className="text-[#64748B]">({cand.claim.facultyCode})</span>
+                            <div className="text-[11px] text-[#64748B]">
+                              {cand.claim.normalizedEmail} · UID:{' '}
+                              <span className="font-mono-num">{cand.uid}</span>
+                            </div>
+                          </div>
+                          <span className="text-[11px] font-semibold text-emerald-700">
+                            Clean 1-to-1
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/70 px-4 py-3 text-emerald-900 flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+                      <span>
+                        All clean UID-linked Faculty Master accounts already have matching{' '}
+                        <code>/facultyUidClaims/{'{uid}'}</code> records.
+                      </span>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setUidClaimsModalOpen(false)}
+                className="glass-btn px-4 py-2 rounded-xl text-[12.5px] font-medium cursor-pointer"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                disabled={
+                  loadingUidClaims ||
+                  runningUidBackfill ||
+                  uidClaimReport.cleanBackfillCandidates.length === 0
+                }
+                onClick={handleRunUidClaimBackfill}
+                className="glass-btn-primary px-4 py-2 rounded-xl text-[12.5px] font-semibold cursor-pointer"
+              >
+                {runningUidBackfill
+                  ? 'Backfilling Claims…'
+                  : `Backfill ${uidClaimReport.cleanBackfillCandidates.length} Clean Claim${
+                      uidClaimReport.cleanBackfillCandidates.length === 1 ? '' : 's'
+                    }`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Controlled Admin UID Claim Repair / Deliberate Unlink Confirmation Modal */}
+      {pendingClaimRepair && (
+        <div className="fixed inset-0 z-[60] bg-slate-900/45 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="glass-panel-strong rounded-3xl w-full max-w-lg p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-[16px] font-semibold text-[#172554]">
+                  Controlled UID Claim Repair
+                </h3>
+                <p className="text-[12px] text-[#64748B] mt-0.5">
+                  Choose an atomic repair action. Standalone claim deletion while a profile retains
+                  the UID is blocked by Firestore security rules. Firebase Authentication accounts
+                  and passwords are never modified.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={applyingClaimRepair}
+                onClick={() => setPendingClaimRepair(null)}
+                className="p-1.5 rounded-xl hover:bg-white/70 text-[#64748B] cursor-pointer"
+                aria-label="Close claim repair dialog"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="glass-subsurface rounded-xl p-3.5 text-[12px] space-y-1.5">
+              <div>
+                <span className="text-[#64748B]">Firebase UID:</span>{' '}
+                <code className="font-semibold text-[#172554] break-all">
+                  {pendingClaimRepair.uid}
+                </code>
+              </div>
+              <div>
+                <span className="text-[#64748B]">Current Claim:</span>{' '}
+                <strong className="text-[#172554]">
+                  {pendingClaimRepair.existingClaim.facultyCode}
+                </strong>{' '}
+                ({pendingClaimRepair.existingClaim.normalizedEmail}) · Profile{' '}
+                <code>{pendingClaimRepair.existingClaim.facultyProfileId}</code>
+              </div>
+              <div>
+                <span className="text-[#64748B]">Faculty Master Profile:</span>{' '}
+                {pendingClaimRepair.linkedProfile ? (
+                  <>
+                    <strong className="text-[#172554]">
+                      {pendingClaimRepair.linkedProfile.fullName}
+                    </strong>{' '}
+                    ({pendingClaimRepair.linkedProfile.facultyCode} ·{' '}
+                    {pendingClaimRepair.linkedProfile.email}) · Current{' '}
+                    <code>
+                      authUid: {pendingClaimRepair.linkedProfile.authUid || 'unlinked'}
+                    </code>
+                  </>
+                ) : (
+                  <span className="text-amber-800 font-medium">
+                    No matching Faculty Master profile found (orphaned claim)
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-2.5 text-[12.5px]">
+              <label
+                className={`block rounded-xl border p-3 transition ${
+                  pendingClaimRepair.canRetainAndRepair
+                    ? pendingClaimRepair.mode === 'retain_and_repair'
+                      ? 'border-[#3975E8] bg-blue-50/70 cursor-pointer'
+                      : 'border-slate-200 bg-white/65 hover:bg-white cursor-pointer'
+                    : 'border-slate-200/70 bg-slate-50/60 opacity-65 cursor-not-allowed'
+                }`}
+              >
+                <div className="flex items-start gap-2.5">
+                  <input
+                    type="radio"
+                    name="claim-repair-mode"
+                    checked={pendingClaimRepair.mode === 'retain_and_repair'}
+                    disabled={!pendingClaimRepair.canRetainAndRepair || applyingClaimRepair}
+                    onChange={() =>
+                      setPendingClaimRepair((prev) =>
+                        prev ? { ...prev, mode: 'retain_and_repair' } : prev
+                      )
+                    }
+                    className="mt-0.5"
+                  />
+                  <div className="space-y-0.5">
+                    <div className="font-semibold text-[#172554]">
+                      Option A — Retain Profile Link &amp; Repair Claim
+                    </div>
+                    <p className="text-[11.5px] text-[#475569]">
+                      Atomically updates <code>/facultyUidClaims/{'{uid}'}</code> to match this
+                      linked Faculty Master profile&apos;s canonical Faculty ID and email, and logs
+                      a <code>uid_claim_repaired</code> audit event.
+                    </p>
+                    {!pendingClaimRepair.canRetainAndRepair &&
+                      pendingClaimRepair.retainDisabledReason && (
+                        <p className="text-[11px] text-amber-800 font-medium pt-0.5">
+                          {pendingClaimRepair.retainDisabledReason}
+                        </p>
+                      )}
+                  </div>
+                </div>
+              </label>
+
+              <label
+                className={`block rounded-xl border p-3 transition cursor-pointer ${
+                  pendingClaimRepair.mode === 'unlink_and_remove'
+                    ? 'border-rose-400 bg-rose-50/70'
+                    : 'border-slate-200 bg-white/65 hover:bg-white'
+                }`}
+              >
+                <div className="flex items-start gap-2.5">
+                  <input
+                    type="radio"
+                    name="claim-repair-mode"
+                    checked={pendingClaimRepair.mode === 'unlink_and_remove'}
+                    disabled={applyingClaimRepair}
+                    onChange={() =>
+                      setPendingClaimRepair((prev) =>
+                        prev ? { ...prev, mode: 'unlink_and_remove' } : prev
+                      )
+                    }
+                    className="mt-0.5"
+                  />
+                  <div className="space-y-0.5">
+                    <div className="font-semibold text-rose-900">
+                      Option B — Deliberately Unlink Profile &amp; Remove Claim
+                    </div>
+                    <p className="text-[11.5px] text-[#475569]">
+                      Atomically clears <code>authUid</code> on the linked Faculty Master profile
+                      (if still linked), deletes <code>/facultyUidClaims/{'{uid}'}</code>, and logs
+                      a <code>uid_claim_unlinked</code> audit event.
+                    </p>
+                  </div>
+                </div>
+              </label>
+            </div>
+
+            <div>
+              <label
+                htmlFor="uid-claim-repair-reason"
+                className="block text-[12px] font-semibold text-[#172554] mb-1"
+              >
+                Repair Audit Note (optional)
+              </label>
+              <textarea
+                id="uid-claim-repair-reason"
+                rows={2}
+                value={claimRepairReason}
+                onChange={(e) => setClaimRepairReason(e.target.value)}
+                placeholder="Document why this UID claim is being repaired or unlinked..."
+                className="glass-input w-full rounded-xl px-3 py-2 text-[12.5px]"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={applyingClaimRepair}
+                onClick={() => setPendingClaimRepair(null)}
+                className="glass-btn px-4 py-2 rounded-xl text-[12.5px] font-medium cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={applyingClaimRepair}
+                onClick={handleConfirmClaimRepair}
+                className={`px-4 py-2 rounded-xl text-[12.5px] font-semibold text-white cursor-pointer transition ${
+                  pendingClaimRepair.mode === 'unlink_and_remove'
+                    ? 'bg-rose-600 hover:bg-rose-700'
+                    : 'glass-btn-primary'
+                }`}
+              >
+                {applyingClaimRepair
+                  ? 'Applying Atomic Repair…'
+                  : pendingClaimRepair.mode === 'retain_and_repair'
+                  ? 'Confirm Retain & Repair'
+                  : 'Confirm Unlink & Remove'}
               </button>
             </div>
           </div>

@@ -393,13 +393,26 @@ export interface FacultyProfile {
   updatedAt: string;
 }
 
+export interface FacultyUidClaim {
+  uid: string; // Document ID == Firebase Auth UID
+  facultyProfileId: string; // Exact /facultyProfiles/{id} document ID
+  facultyCode: string; // Canonical Faculty ID via normalizeFacultyId
+  normalizedEmail: string; // Trimmed lowercase institutional email
+  linkedAt: string; // ISO timestamp matching FacultyProfile.accountLinkedAt
+  createdAt: string; // ISO timestamp when claim was created
+  createdBy: string; // Canonical Faculty ID (self-link) or Admin actor (backfill)
+  auditId?: string | null; // Required for self-registration atomic link; null/optional for Admin backfill
+}
+
 export type FacultyAccountAuditAction =
   | 'self_registration_linked'
   | 'registration_conflict'
   | 'marked_for_review'
   | 'review_cleared'
   | 'access_suspended'
-  | 'access_restored';
+  | 'access_restored'
+  | 'uid_claim_repaired'
+  | 'uid_claim_unlinked';
 
 export interface FacultyAccountAuditEvent {
   id: string;
