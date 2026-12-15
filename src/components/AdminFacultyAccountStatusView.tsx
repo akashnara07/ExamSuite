@@ -27,7 +27,9 @@ import type {
   AuthUser,
   FacultyAccountAuditAction,
   FacultyAccountAuditEvent,
+  FacultyAuthSignal,
   FacultyProfile,
+  FacultyRegistrationIndexMeta,
   FacultyUidClaim,
 } from '../types/exam';
 import {
@@ -42,12 +44,21 @@ import {
   executeAdminRetainAndRepairUidClaim,
   executeAdminUidClaimBackfill,
   executeAdminUnlinkAndRemoveUidClaim,
+  fetchAllFacultyAuthSignals,
+  fetchAllFacultyProfilesFromServer,
   fetchAllFacultyUidClaims,
   fetchFacultyAccountAuditHistory,
+  fetchFacultyRegistrationIndexMeta,
   recordFacultyAccountAuditEvent,
   type FacultyAccountStatusRow,
+  type FetchFacultyProfilesFromServerResult,
 } from '../services/facultyAccountGovernance';
+import {
+  buildFacultyMasterDiagnosticReport,
+  type FacultyRegistrationIndexSyncPreview,
+} from '../services/facultyIdentity';
 import { organizeFacultyDirectory } from '../services/facultyDirectory';
+import { syncEngine } from '../services/syncEngine';
 
 interface AdminFacultyAccountStatusViewProps {
   user: AuthUser;
@@ -159,16 +170,64 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
   const [loadingAudit, setLoadingAudit] = useState(false);
   const [auditError, setAuditError] = useState<string | null>(null);
 
+  // Authoritative JWT-verified Firebase Auth lifecycle signals & Registration Lookup Index metadata
+  const [authSignals, setAuthSignals] = useState<FacultyAuthSignal[]>([]);
+  const [authSignalsComplete, setAuthSignalsComplete] = useState(true);
+  const [authSignalsError, setAuthSignalsError] = useState<string | null>(null);
+  const [indexMeta, setIndexMeta] = useState<FacultyRegistrationIndexMeta | null>(null);
+  const [loadingSyncPreview, setLoadingSyncPreview] = useState(false);
+  const [pendingSyncPreview, setPendingSyncPreview] =
+    useState<FacultyRegistrationIndexSyncPreview | null>(null);
+  const [syncPreviewError, setSyncPreviewError] = useState<string | null>(null);
+  const [syncingIndex, setSyncingIndex] = useState(false);
+
+  // Authoritative server-paginated Faculty Master snapshot for read-only diagnostics
+  const [serverProfilesSnapshot, setServerProfilesSnapshot] =
+    useState<FetchFacultyProfilesFromServerResult | null>(null);
+
+  // On-demand Identity Diagnostics & Registration Index modal (strictly read-only diagnostic report)
+  const [diagnosticsModalOpen, setDiagnosticsModalOpen] = useState(false);
+
   // Feedback banner
   const [banner, setBanner] = useState<{
     type: 'success' | 'error' | 'info';
     message: string;
   } | null>(null);
 
-  const { rows, summary } = useMemo(
-    () => classifyFacultyAccountStatuses(facultyProfiles),
-    [facultyProfiles]
+  const effectiveProfiles = useMemo(
+    () =>
+      cloudSyncEnabled && serverProfilesSnapshot?.complete
+        ? serverProfilesSnapshot.profiles
+        : facultyProfiles,
+    [cloudSyncEnabled, serverProfilesSnapshot, facultyProfiles]
   );
+
+  const { rows, summary } = useMemo(
+    () => classifyFacultyAccountStatuses(effectiveProfiles, authSignals),
+    [effectiveProfiles, authSignals]
+  );
+
+  const diagnosticReport = useMemo(() => {
+    const base = buildFacultyMasterDiagnosticReport({
+      profiles: effectiveProfiles,
+      uidClaims: existingUidClaims,
+      authSignals,
+    });
+    if (cloudSyncEnabled && serverProfilesSnapshot?.complete) {
+      const combinedRepeatedCount =
+        serverProfilesSnapshot.repeatedInputCount + base.repeatedInputCount;
+      const combinedRepeatedDocIds = Array.from(
+        new Set([...serverProfilesSnapshot.repeatedDocumentIds, ...base.repeatedDocumentIds])
+      ).sort();
+      return {
+        ...base,
+        rawInputCount: serverProfilesSnapshot.rawInputCount,
+        repeatedInputCount: combinedRepeatedCount,
+        repeatedDocumentIds: combinedRepeatedDocIds,
+      };
+    }
+    return base;
+  }, [effectiveProfiles, existingUidClaims, authSignals, cloudSyncEnabled, serverProfilesSnapshot]);
 
   const normalizationPlan = useMemo(
     () => buildLegacyProfileNormalizationPlan(facultyProfiles, user),
@@ -253,6 +312,26 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
     }
   }, [cloudSyncEnabled]);
 
+  const loadAuthSignalsAndIndexMeta = useCallback(async () => {
+    if (!cloudSyncEnabled) return;
+    const [signalsResult, meta, serverProfilesResult] = await Promise.all([
+      fetchAllFacultyAuthSignals({ pageSize: 200 }),
+      fetchFacultyRegistrationIndexMeta().catch(() => null),
+      fetchAllFacultyProfilesFromServer({ pageSize: 250 }),
+    ]);
+    setAuthSignals(signalsResult.signals);
+    setAuthSignalsComplete(signalsResult.complete);
+    setAuthSignalsError(signalsResult.complete ? null : signalsResult.error);
+    setIndexMeta(meta);
+    setServerProfilesSnapshot(serverProfilesResult);
+  }, [cloudSyncEnabled]);
+
+  useEffect(() => {
+    if (cloudSyncEnabled) {
+      void loadAuthSignalsAndIndexMeta();
+    }
+  }, [cloudSyncEnabled, loadAuthSignalsAndIndexMeta]);
+
   useEffect(() => {
     if (auditOpen && cloudSyncEnabled) {
       void loadAuditHistory();
@@ -263,13 +342,16 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
     setRefreshing(true);
     setBanner(null);
     try {
-      await onRefreshProfiles();
+      await Promise.all([
+        onRefreshProfiles(),
+        cloudSyncEnabled ? loadAuthSignalsAndIndexMeta() : Promise.resolve(),
+      ]);
       if (auditOpen && cloudSyncEnabled) {
         await loadAuditHistory();
       }
       setBanner({
         type: 'info',
-        message: 'Faculty account linkage and activation statuses refreshed from Firestore.',
+        message: 'Faculty account linkage and verification statuses refreshed from Firestore.',
       });
     } catch (err) {
       setBanner({
@@ -279,6 +361,96 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
     } finally {
       setRefreshing(false);
     }
+  };
+
+  const handleOpenDiagnosticsModal = () => {
+    setPendingSyncPreview(null);
+    setSyncPreviewError(null);
+    setDiagnosticsModalOpen(true);
+    if (cloudSyncEnabled) {
+      void Promise.all([loadAuthSignalsAndIndexMeta(), loadUidClaimsAudit()]);
+    }
+  };
+
+  const handleRequestSyncPreview = async () => {
+    if (!cloudSyncEnabled) return;
+    setLoadingSyncPreview(true);
+    setSyncPreviewError(null);
+    setPendingSyncPreview(null);
+    try {
+      const preview = await syncEngine.previewFacultyRegistrationIndexSync(facultyProfiles, user);
+      setPendingSyncPreview(preview);
+    } catch (err) {
+      setSyncPreviewError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to calculate Registration Lookup Index synchronization summary.'
+      );
+    } finally {
+      setLoadingSyncPreview(false);
+    }
+  };
+
+  const handleConfirmSyncRegistrationIndex = async () => {
+    if (!cloudSyncEnabled || !pendingSyncPreview) return;
+    setSyncingIndex(true);
+    setSyncPreviewError(null);
+    setBanner(null);
+    try {
+      const res = await syncEngine.syncFacultyRegistrationIndex(
+        facultyProfiles,
+        user,
+        pendingSyncPreview
+      );
+      setPendingSyncPreview(null);
+      await loadAuthSignalsAndIndexMeta();
+      setBanner({
+        type: 'success',
+        message: `Synchronized Registration Lookup Index (${res.indexedCount} unique lookup entr${
+          res.indexedCount === 1 ? 'y' : 'ies'
+        } written${
+          res.removedStaleCount > 0 ? `, ${res.removedStaleCount} stale document(s) removed` : ''
+        }). Faculty Master records were not modified.`,
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Unable to synchronize Registration Lookup Index.';
+      setSyncPreviewError(message);
+      setBanner({
+        type: 'error',
+        message,
+      });
+    } finally {
+      setSyncingIndex(false);
+    }
+  };
+
+  const handleDownloadDiagnosticReport = () => {
+    const json = JSON.stringify(
+      {
+        purpose: 'SRMCOP ExamSuite Read-Only Faculty Master & Registration Identity Diagnostic Report',
+        registrationIndexStatus: indexMeta
+          ? {
+              initialized: indexMeta.initialized,
+              indexedCount: indexMeta.indexedCount,
+              profileCount: indexMeta.profileCount,
+              updatedAt: indexMeta.updatedAt,
+            }
+          : { initialized: false },
+        report: diagnosticReport,
+      },
+      null,
+      2
+    );
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `srmcop_faculty_identity_diagnostics_${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
   };
 
   const openActionModal = (row: FacultyAccountStatusRow, action: GovernanceActionType) => {
@@ -617,6 +789,20 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={handleOpenDiagnosticsModal}
+            className="glass-btn px-3.5 py-2 rounded-xl text-[12.5px] font-medium text-[#172554] inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <ShieldAlert
+              className={`w-3.5 h-3.5 ${
+                diagnosticReport.hasIssues || (cloudSyncEnabled && !indexMeta?.initialized)
+                  ? 'text-amber-600'
+                  : 'text-[#3975E8]'
+              }`}
+            />
+            <span>Identity Diagnostics</span>
+          </button>
           {cloudSyncEnabled && (
             <button
               type="button"
@@ -661,6 +847,37 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
           </button>
         </div>
       </div>
+
+      {/* Incomplete Auth Signal Pagination Warning Banner */}
+      {cloudSyncEnabled && !authSignalsComplete && (
+        <div
+          role="alert"
+          className="rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border bg-amber-50/90 border-amber-300 text-amber-950 text-[12.5px]"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 mt-0.5" />
+            <div className="space-y-0.5">
+              <div className="font-semibold">
+                Incomplete Firebase Auth Signal Retrieval — Registration Status Report May Be Partial
+              </div>
+              <p className="text-[12px] text-amber-900">
+                {authSignalsError ||
+                  'One or more pages of /facultyAuthSignals failed to load from Firestore.'}{' '}
+                Pending-verification and unlinked Auth account counts may be incomplete until all
+                pages load successfully.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadAuthSignalsAndIndexMeta()}
+            className="glass-btn px-3 py-1.5 rounded-xl text-[12px] font-semibold text-amber-950 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5 text-amber-700" />
+            <span>Retry Load</span>
+          </button>
+        </div>
+      )}
 
       {/* Feedback Banner */}
       {banner && (
@@ -976,6 +1193,12 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
 
                           <td className="py-3 px-4">
                             <div className="text-[#172554]">{row.email || '—'}</div>
+                            {row.unlinkedAuthWarning && (
+                              <div className="text-[11px] font-medium text-indigo-700 mt-1 flex items-start gap-1">
+                                <Clock className="w-3 h-3 shrink-0 mt-0.5 text-indigo-600" />
+                                <span>{row.unlinkedAuthWarning}</span>
+                              </div>
+                            )}
                             {row.conflictReasons.length > 0 && (
                               <div className="text-[11px] font-medium text-amber-800 mt-1 space-y-0.5">
                                 {row.conflictReasons.map((reason, idx) => (
@@ -1067,13 +1290,13 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
                             {row.activationStatus === 'verified_awaiting_link' && (
                               <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-indigo-700">
                                 <MailCheck className="w-3.5 h-3.5 shrink-0" />
-                                <span>Verified / Awaiting Link</span>
+                                <span>Email Verified — Awaiting Link</span>
                               </span>
                             )}
                             {row.activationStatus === 'pending_verification' && (
                               <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[#3975E8]">
                                 <Clock className="w-3.5 h-3.5 shrink-0" />
-                                <span>Pending Verification</span>
+                                <span>Registration Pending Verification</span>
                               </span>
                             )}
                             {row.activationStatus === 'not_registered' && (
@@ -1085,7 +1308,7 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
                             {row.activationStatus === 'requires_review' && (
                               <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-amber-800">
                                 <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-600" />
-                                <span>Conflict</span>
+                                <span>Conflict / Flagged</span>
                               </span>
                             )}
                             {row.activationStatus === 'suspended' && (
@@ -1821,6 +2044,532 @@ export const AdminFacultyAccountStatusView: React.FC<AdminFacultyAccountStatusVi
                   : pendingClaimRepair.mode === 'retain_and_repair'
                   ? 'Confirm Retain & Repair'
                   : 'Confirm Unlink & Remove'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* On-Demand Read-Only Identity Diagnostics & Registration Lookup Index Modal */}
+      {diagnosticsModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#172554]/30 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Faculty Identity Diagnostics and Registration Lookup Index"
+        >
+          <div className="glass-panel-strong rounded-3xl w-full max-w-3xl max-h-[86vh] flex flex-col overflow-hidden">
+            <div className="px-6 py-4 border-b border-white/80 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-xl icon-glass-blue flex items-center justify-center shrink-0">
+                  <ShieldAlert className="w-4.5 h-4.5 text-[#3975E8]" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="font-display text-lg font-bold text-[#172554] truncate">
+                    Identity Diagnostics &amp; Registration Lookup Index
+                  </h3>
+                  <p className="text-[11.5px] text-[#64748B]">
+                    Read-only diagnostic report across Faculty Master, UID claims, and verified Auth
+                    signals. No Faculty Master records are modified automatically.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDiagnosticsModalOpen(false)}
+                className="p-1.5 rounded-xl hover:bg-white/70 text-[#64748B] hover:text-[#172554] transition cursor-pointer"
+                aria-label="Close diagnostics modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto space-y-4 text-[12.5px]">
+              {/* Incomplete Auth Signal Warning inside Diagnostics Modal */}
+              {cloudSyncEnabled && !authSignalsComplete && (
+                <div className="rounded-2xl bg-amber-50/90 border border-amber-300 p-3.5 flex items-start gap-2.5 text-amber-950">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 mt-0.5" />
+                  <div className="space-y-0.5 text-[12px]">
+                    <div className="font-semibold">
+                      Partial Auth Signal Data Loaded ({authSignals.length} signal
+                      {authSignals.length === 1 ? '' : 's'} retrieved)
+                    </div>
+                    <p className="text-amber-900">
+                      {authSignalsError ||
+                        'Pagination of /facultyAuthSignals did not complete.'}{' '}
+                      Unlinked Auth account counts below may be incomplete.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* Incomplete Server Faculty Master Warning inside Diagnostics Modal */}
+              {cloudSyncEnabled && serverProfilesSnapshot && !serverProfilesSnapshot.complete && (
+                <div className="rounded-2xl bg-amber-50/90 border border-amber-300 p-3.5 flex items-start gap-2.5 text-amber-950">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 mt-0.5" />
+                  <div className="space-y-0.5 text-[12px]">
+                    <div className="font-semibold">
+                      Unable to Load Complete Server Faculty Master Snapshot
+                    </div>
+                    <p className="text-amber-900">
+                      {serverProfilesSnapshot.error ||
+                        'Server pagination of /facultyProfiles did not complete.'}{' '}
+                      Diagnostics below are showing deduplicated local profiles until server
+                      retrieval succeeds.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* Registration Lookup Index Status & Explicit Admin Sync with Pre-Confirmation Summary */}
+              {cloudSyncEnabled && (
+                <div className="rounded-2xl bg-blue-50/75 border border-blue-200/80 p-4 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="font-semibold text-[#172554] flex items-center gap-1.5">
+                        <CheckCircle2
+                          className={`w-4 h-4 ${
+                            indexMeta?.initialized ? 'text-emerald-600' : 'text-amber-600'
+                          }`}
+                        />
+                        <span>
+                          Phase 1 Registration Lookup Index:{' '}
+                          {indexMeta?.initialized
+                            ? `Synced (${indexMeta.indexedCount} of ${indexMeta.profileCount} profiles)`
+                            : 'Not yet initialized'}
+                        </span>
+                      </div>
+                      <p className="text-[11.5px] text-[#475569]">
+                        {indexMeta?.initialized
+                          ? `Last synchronized ${formatDateTime(indexMeta.updatedAt)} by ${indexMeta.updatedBy}.`
+                          : 'Preview and confirm once to populate the non-enumerable SHA-256 lookup index derived from Faculty Master so faculty can verify their Faculty ID and email before account creation.'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={loadingSyncPreview || syncingIndex}
+                      onClick={() => void handleRequestSyncPreview()}
+                      className="glass-btn-primary px-4 py-2 rounded-xl text-[12px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${
+                          loadingSyncPreview || syncingIndex ? 'animate-spin' : ''
+                        }`}
+                      />
+                      <span>
+                        {loadingSyncPreview
+                          ? 'Calculating Summary…'
+                          : pendingSyncPreview
+                          ? 'Refresh Sync Summary'
+                          : 'Sync Registration Index'}
+                      </span>
+                    </button>
+                  </div>
+
+                  {syncPreviewError && (
+                    <div className="rounded-xl bg-rose-50/90 border border-rose-200 px-3.5 py-2.5 text-[12px] text-rose-900 flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0 text-rose-600 mt-0.5" />
+                      <span>{syncPreviewError}</span>
+                    </div>
+                  )}
+
+                  {pendingSyncPreview && (
+                    <div className="rounded-2xl bg-white/90 border border-blue-200 p-4 space-y-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="font-semibold text-[#172554] text-[13px]">
+                            Pre-Confirmation Registration Index Synchronization Summary
+                          </div>
+                          <p className="text-[11.5px] text-[#475569] mt-0.5">
+                            Review the computed impact below before writing to{' '}
+                            <code>/facultyRegistrationIndex</code>. Faculty Master records (
+                            <code>/facultyProfiles</code>) will not be altered.
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                        <div className="rounded-xl bg-slate-50/90 border border-slate-200/80 p-2.5">
+                          <div className="text-[10.5px] uppercase tracking-wider text-[#64748B] font-semibold">
+                            Unique Profiles to Index
+                          </div>
+                          <div className="text-base font-bold text-[#172554] tabular-nums mt-0.5">
+                            {pendingSyncPreview.totalProfilesToIndex}
+                          </div>
+                          <div className="text-[11px] text-[#64748B]">
+                            {pendingSyncPreview.indexableProfileCount} valid
+                            {pendingSyncPreview.skippedInvalidProfileCount > 0
+                              ? ` · ${pendingSyncPreview.skippedInvalidProfileCount} skipped`
+                              : ''}
+                            {pendingSyncPreview.repeatedInputCount > 0
+                              ? ` · ${pendingSyncPreview.repeatedInputCount} repeated removed`
+                              : ''}
+                          </div>
+                        </div>
+
+                        <div className="rounded-xl bg-slate-50/90 border border-slate-200/80 p-2.5">
+                          <div className="text-[10.5px] uppercase tracking-wider text-[#64748B] font-semibold">
+                            Unique Lookup Entries
+                          </div>
+                          <div className="text-base font-bold text-[#3975E8] tabular-nums mt-0.5">
+                            {pendingSyncPreview.uniqueLookupEntriesCount}
+                          </div>
+                          <div className="text-[11px] text-[#64748B]">
+                            {pendingSyncPreview.entriesToCreateCount} create ·{' '}
+                            {pendingSyncPreview.entriesToUpdateCount} update
+                          </div>
+                        </div>
+
+                        <div className="rounded-xl bg-slate-50/90 border border-slate-200/80 p-2.5">
+                          <div className="text-[10.5px] uppercase tracking-wider text-[#64748B] font-semibold">
+                            Duplicate Faculty ID Records
+                          </div>
+                          <div
+                            className={`text-base font-bold tabular-nums mt-0.5 ${
+                              pendingSyncPreview.duplicateFacultyIdRecordCount > 0
+                                ? 'text-amber-700'
+                                : 'text-emerald-700'
+                            }`}
+                          >
+                            {pendingSyncPreview.duplicateFacultyIdRecordCount}
+                          </div>
+                          <div className="text-[11px] text-[#64748B]">
+                            {pendingSyncPreview.duplicateFacultyIdGroupCount} duplicate ID group
+                            {pendingSyncPreview.duplicateFacultyIdGroupCount === 1 ? '' : 's'}
+                          </div>
+                        </div>
+
+                        <div className="rounded-xl bg-slate-50/90 border border-slate-200/80 p-2.5">
+                          <div className="text-[10.5px] uppercase tracking-wider text-[#64748B] font-semibold">
+                            Duplicate Email Records
+                          </div>
+                          <div
+                            className={`text-base font-bold tabular-nums mt-0.5 ${
+                              pendingSyncPreview.duplicateEmailRecordCount > 0
+                                ? 'text-amber-700'
+                                : 'text-emerald-700'
+                            }`}
+                          >
+                            {pendingSyncPreview.duplicateEmailRecordCount}
+                          </div>
+                          <div className="text-[11px] text-[#64748B]">
+                            {pendingSyncPreview.duplicateEmailGroupCount} duplicate email group
+                            {pendingSyncPreview.duplicateEmailGroupCount === 1 ? '' : 's'}
+                          </div>
+                        </div>
+
+                        <div className="rounded-xl bg-slate-50/90 border border-slate-200/80 p-2.5">
+                          <div className="text-[10.5px] uppercase tracking-wider text-[#64748B] font-semibold">
+                            Ambiguous Entries
+                          </div>
+                          <div
+                            className={`text-base font-bold tabular-nums mt-0.5 ${
+                              pendingSyncPreview.ambiguousEntryCount > 0
+                                ? 'text-amber-700'
+                                : 'text-emerald-700'
+                            }`}
+                          >
+                            {pendingSyncPreview.ambiguousEntryCount}
+                          </div>
+                          <div className="text-[11px] text-[#64748B]">
+                            Blocked until duplicates resolved
+                          </div>
+                        </div>
+
+                        <div className="rounded-xl bg-slate-50/90 border border-slate-200/80 p-2.5">
+                          <div className="text-[10.5px] uppercase tracking-wider text-[#64748B] font-semibold">
+                            Stale Index Docs to Remove
+                          </div>
+                          <div
+                            className={`text-base font-bold tabular-nums mt-0.5 ${
+                              pendingSyncPreview.staleIndexDocCount > 0
+                                ? 'text-rose-700'
+                                : 'text-emerald-700'
+                            }`}
+                          >
+                            {pendingSyncPreview.staleIndexDocCount}
+                          </div>
+                          <div className="text-[11px] text-[#64748B]">
+                            Obsolete lookup hashes only
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          disabled={syncingIndex}
+                          onClick={() => {
+                            setPendingSyncPreview(null);
+                            setSyncPreviewError(null);
+                          }}
+                          className="glass-btn px-3.5 py-2 rounded-xl text-[12px] font-medium cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={syncingIndex}
+                          onClick={() => void handleConfirmSyncRegistrationIndex()}
+                          className="glass-btn-primary px-4 py-2 rounded-xl text-[12px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>
+                            {syncingIndex
+                              ? 'Applying Index Synchronization…'
+                              : 'Confirm & Sync Registration Index'}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Diagnostic KPI Summary */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+                <div className="rounded-xl bg-white/65 border border-white/85 p-3">
+                  <div className="text-[10.5px] uppercase tracking-wider text-[#64748B] font-semibold">
+                    Unique Records
+                  </div>
+                  <div className="text-lg font-bold text-[#172554] tabular-nums mt-0.5">
+                    {diagnosticReport.totalProfiles}
+                  </div>
+                  <div className="text-[10.5px] text-[#64748B]">Distinct doc IDs</div>
+                </div>
+                <div className="rounded-xl bg-white/65 border border-white/85 p-3">
+                  <div className="text-[10.5px] uppercase tracking-wider text-[#64748B] font-semibold">
+                    Repeated Inputs
+                  </div>
+                  <div className="text-lg font-bold text-[#3975E8] tabular-nums mt-0.5">
+                    {diagnosticReport.repeatedInputCount}
+                  </div>
+                  <div className="text-[10.5px] text-[#64748B]">Deduplicated</div>
+                </div>
+                <div className="rounded-xl bg-white/65 border border-white/85 p-3">
+                  <div className="text-[10.5px] uppercase tracking-wider text-[#64748B] font-semibold">
+                    Duplicate IDs
+                  </div>
+                  <div
+                    className={`text-lg font-bold tabular-nums mt-0.5 ${
+                      diagnosticReport.duplicateFacultyIds.length > 0
+                        ? 'text-amber-700'
+                        : 'text-emerald-700'
+                    }`}
+                  >
+                    {diagnosticReport.duplicateFacultyIds.length}
+                  </div>
+                  <div className="text-[10.5px] text-[#64748B]">
+                    {diagnosticReport.duplicateFacultyIds.length > 0
+                      ? `${diagnosticReport.duplicateFacultyIdRecordCount} distinct docs`
+                      : '0 genuine groups'}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-white/65 border border-white/85 p-3">
+                  <div className="text-[10.5px] uppercase tracking-wider text-[#64748B] font-semibold">
+                    Duplicate Emails
+                  </div>
+                  <div
+                    className={`text-lg font-bold tabular-nums mt-0.5 ${
+                      diagnosticReport.duplicateEmails.length > 0
+                        ? 'text-amber-700'
+                        : 'text-emerald-700'
+                    }`}
+                  >
+                    {diagnosticReport.duplicateEmails.length}
+                  </div>
+                  <div className="text-[10.5px] text-[#64748B]">
+                    {diagnosticReport.duplicateEmails.length > 0
+                      ? `${diagnosticReport.duplicateEmailRecordCount} distinct docs`
+                      : '0 genuine groups'}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-white/65 border border-white/85 p-3">
+                  <div className="text-[10.5px] uppercase tracking-wider text-[#64748B] font-semibold">
+                    Unlinked Auth
+                  </div>
+                  <div
+                    className={`text-lg font-bold tabular-nums mt-0.5 ${
+                      diagnosticReport.unlinkedAuthAccounts.length > 0
+                        ? 'text-indigo-700'
+                        : 'text-emerald-700'
+                    }`}
+                  >
+                    {diagnosticReport.unlinkedAuthAccounts.length}
+                  </div>
+                  <div className="text-[10.5px] text-[#64748B]">Auth signals</div>
+                </div>
+                <div className="rounded-xl bg-white/65 border border-white/85 p-3">
+                  <div className="text-[10.5px] uppercase tracking-wider text-[#64748B] font-semibold">
+                    Legacy / Format
+                  </div>
+                  <div
+                    className={`text-lg font-bold tabular-nums mt-0.5 ${
+                      diagnosticReport.inconsistentRecords.length > 0
+                        ? 'text-amber-700'
+                        : 'text-emerald-700'
+                    }`}
+                  >
+                    {diagnosticReport.inconsistentRecords.length}
+                  </div>
+                  <div className="text-[10.5px] text-[#64748B]">Format checks</div>
+                </div>
+              </div>
+
+              {diagnosticReport.repeatedInputCount > 0 && (
+                <div className="rounded-2xl bg-blue-50/80 border border-blue-200 px-3.5 py-2.5 text-[12px] text-[#172554]">
+                  Removed{' '}
+                  <strong>
+                    {diagnosticReport.repeatedInputCount} repeated input entr
+                    {diagnosticReport.repeatedInputCount === 1 ? 'y' : 'ies'}
+                  </strong>{' '}
+                  sharing existing Firestore document IDs prior to duplicate analysis (processed{' '}
+                  <strong>{diagnosticReport.totalProfiles}</strong> unique Faculty Master
+                  documents).
+                </div>
+              )}
+
+              {diagnosticReport.duplicateFacultyIds.length === 0 &&
+                diagnosticReport.duplicateEmails.length === 0 && (
+                  <div className="rounded-2xl bg-emerald-50/80 border border-emerald-200 p-3.5 flex items-center gap-2.5 text-emerald-900">
+                    <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-600" />
+                    <span>
+                      <strong>0 genuine duplicate Faculty IDs</strong> and{' '}
+                      <strong>0 genuine duplicate institutional emails</strong> found across{' '}
+                      <strong>{diagnosticReport.totalProfiles}</strong> unique Faculty Master
+                      documents.
+                    </span>
+                  </div>
+                )}
+
+              {!diagnosticReport.hasIssues ? null : (
+                <div className="space-y-3">
+                  {diagnosticReport.duplicateFacultyIds.length > 0 && (
+                    <div className="rounded-2xl bg-amber-50/80 border border-amber-200 p-3.5 space-y-2.5">
+                      <div className="font-semibold text-amber-900">
+                        Genuine Duplicate Faculty IDs ({diagnosticReport.duplicateFacultyIds.length}{' '}
+                        group{diagnosticReport.duplicateFacultyIds.length === 1 ? '' : 's'} ·{' '}
+                        {diagnosticReport.duplicateFacultyIdRecordCount} distinct Firestore
+                        documents)
+                      </div>
+                      <div className="max-h-52 overflow-y-auto space-y-2">
+                        {diagnosticReport.duplicateFacultyIds.map((grp) => (
+                          <div
+                            key={grp.key}
+                            className="rounded-xl bg-white/75 border border-amber-200/80 px-3 py-2 text-[12px] text-amber-950 space-y-1"
+                          >
+                            <div className="font-semibold">
+                              Faculty ID: <code>{grp.displayValue}</code> ({grp.profiles.length}{' '}
+                              distinct documents)
+                            </div>
+                            <ul className="space-y-0.5 pl-3 list-disc">
+                              {grp.profiles.map((p) => (
+                                <li key={p.id}>
+                                  <span className="font-medium">{p.fullName || '(Unnamed)'}</span>{' '}
+                                  ({p.email || 'no email'}) —{' '}
+                                  <code className="text-[11px] bg-amber-100/80 px-1.5 py-0.5 rounded">
+                                    doc: {p.id}
+                                  </code>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {diagnosticReport.duplicateEmails.length > 0 && (
+                    <div className="rounded-2xl bg-amber-50/80 border border-amber-200 p-3.5 space-y-2.5">
+                      <div className="font-semibold text-amber-900">
+                        Genuine Duplicate Institutional Emails (
+                        {diagnosticReport.duplicateEmails.length} group
+                        {diagnosticReport.duplicateEmails.length === 1 ? '' : 's'} ·{' '}
+                        {diagnosticReport.duplicateEmailRecordCount} distinct Firestore documents)
+                      </div>
+                      <div className="max-h-52 overflow-y-auto space-y-2">
+                        {diagnosticReport.duplicateEmails.map((grp) => (
+                          <div
+                            key={grp.key}
+                            className="rounded-xl bg-white/75 border border-amber-200/80 px-3 py-2 text-[12px] text-amber-950 space-y-1"
+                          >
+                            <div className="font-semibold">
+                              Email: <code>{grp.displayValue}</code> ({grp.profiles.length}{' '}
+                              distinct documents)
+                            </div>
+                            <ul className="space-y-0.5 pl-3 list-disc">
+                              {grp.profiles.map((p) => (
+                                <li key={p.id}>
+                                  <span className="font-medium">
+                                    {p.facultyCode || '(No ID)'} – {p.fullName || '(Unnamed)'}
+                                  </span>{' '}
+                                  —{' '}
+                                  <code className="text-[11px] bg-amber-100/80 px-1.5 py-0.5 rounded">
+                                    doc: {p.id}
+                                  </code>
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {diagnosticReport.unlinkedAuthAccounts.length > 0 && (
+                    <div className="rounded-2xl bg-indigo-50/80 border border-indigo-200 p-3.5 space-y-2">
+                      <div className="font-semibold text-indigo-900">
+                        Unlinked Firebase Auth Accounts ({diagnosticReport.unlinkedAuthAccounts.length})
+                      </div>
+                      {diagnosticReport.unlinkedAuthAccounts.map((sig) => (
+                        <div key={sig.uid} className="text-[12px] text-indigo-950">
+                          <strong>{sig.email}</strong>{' '}
+                          <span className="text-[11px] font-medium">
+                            ({sig.emailVerified ? 'Email Verified — Awaiting Link' : 'Pending Verification'})
+                          </span>
+                          : {sig.reason}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {diagnosticReport.inconsistentRecords.length > 0 && (
+                    <div className="rounded-2xl bg-white/70 border border-slate-200 p-3.5 space-y-2">
+                      <div className="font-semibold text-[#172554]">
+                        Inconsistent or Legacy Faculty Master Records (
+                        {diagnosticReport.inconsistentRecords.length})
+                      </div>
+                      <div className="max-h-40 overflow-y-auto space-y-1.5">
+                        {diagnosticReport.inconsistentRecords.map((item) => (
+                          <div key={item.profileId} className="text-[12px] text-[#475569]">
+                            <strong className="text-[#172554]">
+                              {item.facultyCode} ({item.fullName})
+                            </strong>
+                            : {item.issues.join('; ')}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="px-6 py-3.5 border-t border-white/80 flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={handleDownloadDiagnosticReport}
+                className="glass-btn px-3.5 py-2 rounded-xl text-[12px] font-semibold text-[#172554] inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5 text-[#3975E8]" />
+                <span>Export Diagnostic Report (JSON)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setDiagnosticsModalOpen(false)}
+                className="glass-btn-primary px-4 py-2 rounded-xl text-[12px] font-semibold cursor-pointer"
+              >
+                Close
               </button>
             </div>
           </div>

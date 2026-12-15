@@ -2,16 +2,23 @@ import {
   collection,
   deleteDoc,
   doc,
+  documentId,
   getDoc,
   getDocFromServer,
   getDocs,
   getDocsFromServer,
   limit,
   onSnapshot,
+  orderBy,
   query,
   setDoc,
+  startAfter,
   where,
   writeBatch,
+  type DocumentData,
+  type Query,
+  type QueryDocumentSnapshot,
+  type QuerySnapshot,
 } from 'firebase/firestore';
 import type {
   AcademicYearRecord,
@@ -57,6 +64,11 @@ import {
   recalculateStoredQuestionVerifications,
   reconcileVerificationRecord,
 } from './alignmentService';
+import {
+  buildFacultyRegistrationIndexSyncPreview,
+  type FacultyRegistrationIndexSyncPreview,
+} from './facultyIdentity';
+import { fetchAllFacultyProfilesFromServer } from './facultyAccountGovernance';
 import { examRepository, generateId } from './db';
 import {
   ACTIVE_FIREBASE_PROJECT_ID,
@@ -591,6 +603,7 @@ export const syncEngine = {
         allocationsByCodeSnap,
         draftsSnap,
         submissionsSnap,
+        adminFacultyServerResult,
         facultyProfilesSnap,
         ownFacultyProfileByEmailSnap,
         allocationDraftsSnap,
@@ -641,7 +654,10 @@ export const syncEngine = {
           ? getDocs(query(collection(db, 'submissions'), limit(300)))
           : getDocs(query(collection(db, 'submissions'), where('ownerUid', '==', uid), limit(150))),
         user.role === 'admin'
-          ? getDocs(query(collection(db, 'facultyProfiles'), limit(400))).catch(() => null)
+          ? fetchAllFacultyProfilesFromServer({ pageSize: 250 })
+          : Promise.resolve(null),
+        user.role === 'admin'
+          ? Promise.resolve(null)
           : getDocs(
               query(collection(db, 'facultyProfiles'), where('authUid', '==', uid), limit(5))
             ).catch(() => null),
@@ -793,16 +809,39 @@ export const syncEngine = {
       if (remoteAllocations.length > 0) await examRepository.saveAllocationsBulk(remoteAllocations);
 
       const remoteProfileMap = new Map<string, FacultyProfile>();
-      if (facultyProfilesSnap) {
-        for (const d of facultyProfilesSnap.docs) {
-          const p = normalizeFacultyProfileRecord(d.data() as FacultyProfile);
-          remoteProfileMap.set(p.id, p);
+      if (adminFacultyServerResult && adminFacultyServerResult.complete) {
+        for (const p of adminFacultyServerResult.profiles) {
+          if (p.id) remoteProfileMap.set(p.id, p);
         }
-      }
-      if (ownFacultyProfileByEmailSnap) {
-        for (const d of ownFacultyProfileByEmailSnap.docs) {
-          const p = normalizeFacultyProfileRecord(d.data() as FacultyProfile);
-          remoteProfileMap.set(p.id, p);
+        // Reconcile local IndexedDB cleanly against authoritative Firestore /facultyProfiles
+        // (removes stale local-only IndexedDB entries that no longer exist in Firestore, never touches Firestore).
+        const hasPendingFaculty = pendingList.some((m) => m.collection === 'facultyProfiles');
+        if (!hasPendingFaculty) {
+          const localProfiles = await examRepository.listFacultyProfiles();
+          for (const local of localProfiles) {
+            if (!remoteProfileMap.has(local.id)) {
+              await examRepository.deleteFacultyProfile(local.id);
+            }
+          }
+        }
+      } else {
+        if (facultyProfilesSnap) {
+          for (const d of facultyProfilesSnap.docs) {
+            const p = normalizeFacultyProfileRecord({
+              ...(d.data() as FacultyProfile),
+              id: d.id,
+            });
+            remoteProfileMap.set(d.id, { ...p, id: d.id });
+          }
+        }
+        if (ownFacultyProfileByEmailSnap) {
+          for (const d of ownFacultyProfileByEmailSnap.docs) {
+            const p = normalizeFacultyProfileRecord({
+              ...(d.data() as FacultyProfile),
+              id: d.id,
+            });
+            remoteProfileMap.set(d.id, { ...p, id: d.id });
+          }
         }
       }
       if (remoteProfileMap.size > 0) {
@@ -2120,6 +2159,149 @@ export const syncEngine = {
       serverReadbackMismatchedIds,
       refreshedActivations,
       verifiedAt: new Date().toISOString(),
+    };
+  },
+
+  async previewFacultyRegistrationIndexSync(
+    _inMemoryProfiles: FacultyProfile[],
+    adminUser: AuthUser
+  ): Promise<FacultyRegistrationIndexSyncPreview> {
+    if (adminUser.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can preview the registration lookup index.');
+    }
+    if (!isCloudSyncEnabled(adminUser) || !isOnline()) {
+      throw new Error('Administrator cloud sync must be online to preview the registration lookup index.');
+    }
+
+    await refreshIdTokenForFirestoreWrite();
+
+    const actor = adminUser.displayName || adminUser.username || adminUser.email || 'Admin';
+
+    // 1. Read authoritative /facultyProfiles directly from Firestore server via deterministic
+    //    documentId() pagination (never merge in-memory/IndexedDB arrays with server pages).
+    const serverProfilesResult = await fetchAllFacultyProfilesFromServer({ pageSize: 250 });
+    if (!serverProfilesResult.complete) {
+      throw new Error(
+        serverProfilesResult.error ||
+          'Unable to load all authoritative Faculty Master documents from Firestore to prepare preview.'
+      );
+    }
+
+    // 2. Deterministically paginate existing /facultyRegistrationIndex document IDs from server
+    const existingDocIds: string[] = [];
+    const PAGE_SIZE = 250;
+    const MAX_PAGES = 40;
+    let cursor: QueryDocumentSnapshot<DocumentData> | null = null;
+    let pageCount = 0;
+
+    while (pageCount < MAX_PAGES) {
+      const q: Query<DocumentData> = cursor
+        ? query(
+            collection(db, 'facultyRegistrationIndex'),
+            orderBy(documentId()),
+            startAfter(cursor),
+            limit(PAGE_SIZE)
+          )
+        : query(collection(db, 'facultyRegistrationIndex'), orderBy(documentId()), limit(PAGE_SIZE));
+      const snap: QuerySnapshot<DocumentData> = await executeWithPermissionRetry<
+        QuerySnapshot<DocumentData>
+      >(
+        () => getDocsFromServer(q),
+        `facultyRegistrationIndex.preview[${pageCount}]`
+      );
+      pageCount += 1;
+      for (const d of snap.docs) {
+        if (d.id !== '_meta') {
+          existingDocIds.push(d.id);
+        }
+      }
+      if (snap.docs.length < PAGE_SIZE) {
+        break;
+      }
+      cursor = snap.docs[snap.docs.length - 1];
+      if (pageCount >= MAX_PAGES) {
+        throw new Error(
+          'Registration lookup index exceeded pagination safety limit while preparing preview.'
+        );
+      }
+    }
+
+    const preview = await buildFacultyRegistrationIndexSyncPreview({
+      profiles: serverProfilesResult.profiles,
+      existingIndexDocIds: existingDocIds,
+      updatedBy: actor,
+    });
+
+    return {
+      ...preview,
+      rawInputCount: serverProfilesResult.rawInputCount,
+      repeatedInputCount:
+        serverProfilesResult.repeatedInputCount + preview.repeatedInputCount,
+      repeatedDocumentIds: Array.from(
+        new Set([...serverProfilesResult.repeatedDocumentIds, ...preview.repeatedDocumentIds])
+      ).sort(),
+    };
+  },
+
+  async syncFacultyRegistrationIndex(
+    profiles: FacultyProfile[],
+    adminUser: AuthUser,
+    confirmedPreview?: FacultyRegistrationIndexSyncPreview
+  ): Promise<{
+    indexedCount: number;
+    removedStaleCount: number;
+    ambiguousEntryCount: number;
+    updatedAt: string;
+  }> {
+    if (adminUser.role !== 'admin') {
+      throw new Error('Only Sessional Committee administrators can sync the registration lookup index.');
+    }
+    if (!isCloudSyncEnabled(adminUser) || !isOnline()) {
+      throw new Error('Administrator cloud sync must be online to sync the registration lookup index.');
+    }
+
+    await refreshIdTokenForFirestoreWrite();
+
+    const preview =
+      confirmedPreview ?? (await this.previewFacultyRegistrationIndexSync(profiles, adminUser));
+    const { entries, meta, staleIndexDocIds, ambiguousEntryCount } = preview;
+
+    // Writes ONLY to /facultyRegistrationIndex (never alters /facultyProfiles)
+    const CHUNK_SIZE = 350;
+    const operations: Array<
+      | { kind: 'set'; id: string; data: unknown }
+      | { kind: 'delete'; id: string }
+    > = [
+      ...entries.map((entry) => ({
+        kind: 'set' as const,
+        id: entry.lookupHash,
+        data: stripUndefined(entry),
+      })),
+      ...staleIndexDocIds.map((id) => ({ kind: 'delete' as const, id })),
+      { kind: 'set' as const, id: '_meta', data: stripUndefined(meta) },
+    ];
+
+    for (let i = 0; i < operations.length; i += CHUNK_SIZE) {
+      const slice = operations.slice(i, i + CHUNK_SIZE);
+      await executeWithPermissionRetry(async () => {
+        const batch = writeBatch(db);
+        for (const op of slice) {
+          const ref = doc(db, 'facultyRegistrationIndex', op.id);
+          if (op.kind === 'set') {
+            batch.set(ref, op.data as Record<string, unknown>);
+          } else {
+            batch.delete(ref);
+          }
+        }
+        await batch.commit();
+      }, `facultyRegistrationIndex.sync[${i}]`);
+    }
+
+    return {
+      indexedCount: entries.length,
+      removedStaleCount: staleIndexDocIds.length,
+      ambiguousEntryCount,
+      updatedAt: meta.updatedAt,
     };
   },
 

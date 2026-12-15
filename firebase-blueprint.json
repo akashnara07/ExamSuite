@@ -469,6 +469,46 @@
       },
       "required": ["uid", "facultyProfileId", "facultyCode", "normalizedEmail", "linkedAt", "createdAt", "createdBy"]
     },
+    "FacultyRegistrationIndexEntry": {
+      "title": "FacultyRegistrationIndexEntry",
+      "description": "Admin-maintained SHA-256 cryptographic lookup projection derived strictly from /facultyProfiles (keyed by SHA-256 of canonical Faculty ID + normalized institutional email) enabling exact same-record Phase 1 registration verification without exposing /facultyProfiles lists.",
+      "type": "object",
+      "properties": {
+        "lookupHash": { "type": "string", "maxLength": 64, "pattern": "^[0-9a-f]{64}$" },
+        "facultyProfileId": { "type": "string", "maxLength": 128 },
+        "facultyCode": { "type": "string", "maxLength": 40 },
+        "fullName": { "type": "string", "maxLength": 160 },
+        "designation": { "type": "string", "maxLength": 120 },
+        "department": { "type": "string", "maxLength": 160 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "normalizedEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "active": { "type": "boolean" },
+        "accountStatus": { "type": "string", "enum": ["not_registered", "pending_verification", "verified_awaiting_link", "active", "requires_review", "suspended"] },
+        "alreadyLinked": { "type": "boolean" },
+        "duplicateCode": { "type": "boolean" },
+        "duplicateEmail": { "type": "boolean" },
+        "ambiguous": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["lookupHash", "facultyCode", "fullName", "email", "normalizedEmail", "active", "accountStatus", "alreadyLinked", "duplicateCode", "duplicateEmail", "ambiguous", "updatedAt"]
+    },
+    "FacultyAuthSignal": {
+      "title": "FacultyAuthSignal",
+      "description": "JWT-enforced Firebase Authentication verification and linking lifecycle signal keyed by Firebase Auth UID (/facultyAuthSignals/{uid}) so Admin Faculty Account Status accurately distinguishes pending verification and verified-awaiting-link states.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "facultyProfileId": { "type": "string", "maxLength": 128 },
+        "facultyCode": { "type": "string", "maxLength": 40 },
+        "emailVerified": { "type": "boolean" },
+        "stage": { "type": "string", "enum": ["pending_verification", "verified_awaiting_link", "linked"] },
+        "lastErrorCode": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time", "maxLength": 64 }
+      },
+      "required": ["uid", "email", "emailVerified", "stage", "createdAt", "updatedAt"]
+    },
     "AcademicYear": {
       "title": "AcademicYear",
       "description": "Authoritative centrally managed institutional Academic Year record (independent of Programme and Regulation).",
@@ -523,6 +563,14 @@
     "/facultyUidClaims/{uid}": {
       "schema": { "$ref": "#/entities/FacultyUidClaim" },
       "description": "Deterministic UID ownership registry preventing any Firebase Auth UID from linking to multiple Faculty Master profiles."
+    },
+    "/facultyRegistrationIndex/{lookupHash}": {
+      "schema": { "$ref": "#/entities/FacultyRegistrationIndexEntry" },
+      "description": "Admin-maintained SHA-256 lookup projection derived from /facultyProfiles for non-enumerable Phase 1 faculty identity confirmation."
+    },
+    "/facultyAuthSignals/{uid}": {
+      "schema": { "$ref": "#/entities/FacultyAuthSignal" },
+      "description": "JWT-enforced Firebase Auth registration/verification lifecycle signals readable by Admin and the owning UID."
     },
     "/allocations/{allocationId}": {
       "schema": { "$ref": "#/entities/SubjectAllocation" },

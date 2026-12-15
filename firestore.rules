@@ -29,6 +29,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[A-Za-z0-9_.-]+$');
     }
 
+    function isValidSha256Hex(val) {
+      return val is string && val.size() == 64 && val.matches('^[0-9a-f]{64}$');
+    }
+
     function isNonEmptyString(val, maxLen) {
       return val is string && val.size() >= 1 && val.size() <= maxLen;
     }
@@ -1223,6 +1227,84 @@ service cloud.firestore {
         && isNonEmptyString(data.updatedAt, 64);
     }
 
+    function isValidFacultyRegistrationIndexEntry(data, lookupHash) {
+      return isValidSha256Hex(lookupHash)
+        && data.keys().hasOnly([
+          'lookupHash', 'facultyProfileId', 'facultyCode', 'fullName',
+          'designation', 'department', 'email', 'normalizedEmail',
+          'active', 'accountStatus', 'alreadyLinked', 'duplicateCode',
+          'duplicateEmail', 'ambiguous', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'lookupHash', 'facultyCode', 'fullName', 'email', 'normalizedEmail',
+          'active', 'accountStatus', 'alreadyLinked', 'duplicateCode',
+          'duplicateEmail', 'ambiguous', 'updatedAt'
+        ])
+        && data.lookupHash == lookupHash
+        && isOptionalString(data, 'facultyProfileId', 128)
+        && isNonEmptyString(data.facultyCode, 40)
+        && isNonEmptyString(data.fullName, 160)
+        && isOptionalString(data, 'designation', 120)
+        && isOptionalString(data, 'department', 160)
+        && isNonEmptyString(data.email, 254)
+        && isNonEmptyString(data.normalizedEmail, 254)
+        && data.active is bool
+        && isValidFacultyAccountStatus(data.accountStatus)
+        && data.alreadyLinked is bool
+        && data.duplicateCode is bool
+        && data.duplicateEmail is bool
+        && data.ambiguous is bool
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
+    function isValidFacultyRegistrationIndexMeta(data) {
+      return data.keys().hasOnly([
+          'initialized', 'indexedCount', 'profileCount', 'updatedAt', 'updatedBy'
+        ])
+        && data.keys().hasAll([
+          'initialized', 'indexedCount', 'profileCount', 'updatedAt', 'updatedBy'
+        ])
+        && data.initialized is bool
+        && data.indexedCount is int && data.indexedCount >= 0 && data.indexedCount <= 10000
+        && data.profileCount is int && data.profileCount >= 0 && data.profileCount <= 10000
+        && isNonEmptyString(data.updatedAt, 64)
+        && isNonEmptyString(data.updatedBy, 160);
+    }
+
+    function isValidFacultyAuthSignalStage(stage) {
+      return stage == 'pending_verification'
+        || stage == 'verified_awaiting_link'
+        || stage == 'linked';
+    }
+
+    function isValidFacultyAuthSignal(data, uid) {
+      let tokenEmailVerified = request.auth.token.email_verified == true;
+      return data.keys().hasOnly([
+          'uid', 'email', 'facultyProfileId', 'facultyCode',
+          'emailVerified', 'stage', 'lastErrorCode', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasAll([
+          'uid', 'email', 'emailVerified', 'stage', 'createdAt', 'updatedAt'
+        ])
+        && data.uid == uid
+        && isNonEmptyString(data.email, 254)
+        && request.auth.token.email != null
+        && request.auth.token.email is string
+        && data.email == request.auth.token.email.trim().lower()
+        && isOptionalString(data, 'facultyProfileId', 128)
+        && isOptionalString(data, 'facultyCode', 40)
+        && data.emailVerified is bool
+        && data.emailVerified == tokenEmailVerified
+        && isValidFacultyAuthSignalStage(data.stage)
+        && (
+          (!tokenEmailVerified && data.stage == 'pending_verification')
+          || (tokenEmailVerified && (data.stage == 'verified_awaiting_link' || data.stage == 'linked'))
+        )
+        && isOptionalString(data, 'lastErrorCode', 120)
+        && isNonEmptyString(data.createdAt, 64)
+        && isNonEmptyString(data.updatedAt, 64);
+    }
+
     // =========================================================================
     // Collection Rules
     // =========================================================================
@@ -1305,6 +1387,31 @@ service cloud.firestore {
       // Faculty can never delete a UID claim. Verified Admin may only delete when the referenced
       // Faculty Master profile no longer exists or is unlinked (authUid != uid) in the same batch.
       allow delete: if isSafeAdminUidClaimDelete(uid);
+    }
+
+    match /facultyRegistrationIndex/{lookupHash} {
+      // Non-enumerable cryptographic lookup projection derived strictly from /facultyProfiles.
+      // Only a caller who already knows BOTH exact canonical Faculty ID and institutional email
+      // can compute the 256-bit SHA-256 document ID. Listing is strictly Admin-only.
+      allow get: if isAdmin() || lookupHash == '_meta' || isValidSha256Hex(lookupHash);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && (
+        (lookupHash == '_meta' && isValidFacultyRegistrationIndexMeta(request.resource.data))
+        || isValidFacultyRegistrationIndexEntry(request.resource.data, lookupHash)
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /facultyAuthSignals/{uid} {
+      // JWT-enforced registration/verification lifecycle signal for Admin Account Status visibility.
+      // Firestore rules enforce that `email` and `emailVerified` strictly match Firebase Auth JWT claims.
+      allow get: if isAdmin() || (isSignedIn() && isValidId(uid) && request.auth.uid == uid);
+      allow list: if isAdmin();
+      allow create, update: if isSignedIn()
+        && isValidId(uid)
+        && request.auth.uid == uid
+        && isValidFacultyAuthSignal(request.resource.data, uid);
+      allow delete: if isAdmin();
     }
 
     match /academicYears/{academicYearId} {

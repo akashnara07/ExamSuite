@@ -292,7 +292,56 @@ export const SECURITY_RULE_TEST_MATRIX: readonly SecurityRuleTestCase[] = [
     expected: 'DENY',
     rationale: 'Admin cannot assign an authUid to a Faculty Master profile when /facultyUidClaims/{uid} belongs to a different profile.',
   },
+  {
+    id: 'SR-35',
+    actor: 'anonymous',
+    operation: 'list',
+    path: '/facultyRegistrationIndex',
+    expected: 'DENY',
+    rationale: 'Unauthenticated callers cannot list or enumerate /facultyRegistrationIndex records.',
+  },
+  {
+    id: 'SR-36',
+    actor: 'anonymous',
+    operation: 'get',
+    path: '/facultyRegistrationIndex/<64-char-sha256-hex>',
+    expected: 'ALLOW',
+    rationale: 'Caller possessing both exact canonical Faculty ID and institutional email can compute the 256-bit SHA-256 doc ID to verify Phase 1 identity.',
+  },
+  {
+    id: 'SR-37',
+    actor: 'facultyA',
+    operation: 'create',
+    path: '/facultyRegistrationIndex/<64-char-sha256-hex>',
+    expected: 'DENY',
+    rationale: 'Only verified Admin can create, update, or delete /facultyRegistrationIndex projection entries.',
+  },
+  {
+    id: 'SR-38',
+    actor: 'facultyA',
+    operation: 'create',
+    path: '/facultyAuthSignals/facultyA_uid (emailVerified == true while JWT email_verified == false)',
+    expected: 'DENY',
+    rationale: 'Firestore rules enforce that /facultyAuthSignals emailVerified and stage strictly match the Firebase Auth JWT email_verified claim.',
+  },
+  {
+    id: 'SR-39',
+    actor: 'facultyB',
+    operation: 'get',
+    path: '/facultyAuthSignals/facultyA_uid',
+    expected: 'DENY',
+    rationale: 'Faculty members can only read or write their own /facultyAuthSignals/{uid} document.',
+  },
+  {
+    id: 'SR-40',
+    actor: 'admin',
+    operation: 'list',
+    path: '/facultyAuthSignals',
+    expected: 'ALLOW',
+    rationale: 'Verified Admin can inspect /facultyAuthSignals to accurately classify Pending Verification and Email Verified — Awaiting Link accounts.',
+  },
 ];
+
 
 
 

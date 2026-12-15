@@ -429,6 +429,59 @@ export interface FacultyAccountAuditEvent {
   createdAt: string;
 }
 
+/**
+ * Deterministic cryptographic lookup projection derived strictly from /facultyProfiles.
+ * Keyed by SHA-256(canonicalFacultyIdKey + '|' + normalizedEmail) so unauthenticated Phase 1
+ * registration can verify exact same-record Faculty Master identity without exposing PII lists.
+ */
+export interface FacultyRegistrationIndexEntry {
+  lookupHash: string;
+  facultyProfileId: string | null;
+  facultyCode: string;
+  fullName: string;
+  designation: string;
+  department: string;
+  email: string;
+  normalizedEmail: string;
+  active: boolean;
+  accountStatus: FacultyAccountStatus;
+  alreadyLinked: boolean;
+  duplicateCode: boolean;
+  duplicateEmail: boolean;
+  ambiguous: boolean;
+  updatedAt: string;
+}
+
+export interface FacultyRegistrationIndexMeta {
+  initialized: boolean;
+  indexedCount: number;
+  profileCount: number;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export type FacultyAuthSignalStage =
+  | 'pending_verification'
+  | 'verified_awaiting_link'
+  | 'linked';
+
+/**
+ * JWT-rule-enforced Firebase Auth verification & linking signal keyed by Firebase Auth UID
+ * (/facultyAuthSignals/{uid}). Firestore rules enforce that `email` matches the JWT email
+ * and `emailVerified` matches the authoritative JWT `email_verified` claim.
+ */
+export interface FacultyAuthSignal {
+  uid: string;
+  email: string;
+  facultyProfileId?: string | null;
+  facultyCode?: string | null;
+  emailVerified: boolean;
+  stage: FacultyAuthSignalStage;
+  lastErrorCode?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type AllocationLifecycleStatus = 'not_started' | 'draft' | 'published';
 
 export type SubjectAllocationRecordStatus =

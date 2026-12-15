@@ -1,14 +1,33 @@
-import { collection, doc, getDoc, getDocs, limit, orderBy, query, setDoc, writeBatch } from 'firebase/firestore';
+import {
+  collection,
+  doc,
+  documentId,
+  getDoc,
+  getDocFromServer,
+  getDocs,
+  getDocsFromServer,
+  limit,
+  orderBy,
+  query,
+  setDoc,
+  startAfter,
+  writeBatch,
+  type DocumentData,
+  type QueryDocumentSnapshot,
+} from 'firebase/firestore';
 import type {
   AuthUser,
   FacultyAccountAuditAction,
   FacultyAccountAuditEvent,
   FacultyAccountStatus,
+  FacultyAuthSignal,
   FacultyProfile,
+  FacultyRegistrationIndexMeta,
   FacultyUidClaim,
 } from '../types/exam';
-import { facultyIdKey, normalizeFacultyId } from './allocationLogic';
+import { facultyIdKey, normalizeFacultyId, normalizeFacultyProfileRecord } from './allocationLogic';
 import { generateId } from './db';
+import { deduplicateFacultyProfilesByDocumentId } from './facultyIdentity';
 import { db } from './firebase';
 
 /**
@@ -43,6 +62,8 @@ export interface FacultyAccountStatusRow {
   activationStatus: ActivationDisplayStatus;
   conflictReasons: string[];
   hasConflict: boolean;
+  authSignal?: FacultyAuthSignal | null;
+  unlinkedAuthWarning?: string | null;
 }
 
 export interface FacultyAccountStatusSummary {
@@ -77,19 +98,33 @@ const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /**
  * Deterministic status classifier for all Faculty Master records.
- * Differentiates Not Registered, Pending Verification, Verified / Awaiting Link,
- * Active (strictly UID-linked + eligible), Conflict / Requires Review, Suspended, and Inactive.
- * Never falsely marks an unlinked record as Active.
+ * Merges authoritative Faculty Master records with JWT-enforced `/facultyAuthSignals`
+ * so Admin accurately distinguishes:
+ * - Not Registered
+ * - Registration Pending Verification
+ * - Email Verified — Awaiting Link
+ * - Active (strictly UID-linked + eligible)
+ * - Conflict / Flagged for Review
+ * - Suspended & Inactive
+ * Never falsely assumes an Auth account is absent just because `authUid` is null,
+ * and never falsely marks an unlinked record as Active.
  */
-export function classifyFacultyAccountStatuses(profiles: FacultyProfile[]): {
+export function classifyFacultyAccountStatuses(
+  profiles: FacultyProfile[],
+  authSignals: FacultyAuthSignal[] = []
+): {
   rows: FacultyAccountStatusRow[];
   summary: FacultyAccountStatusSummary;
 } {
+  // Deduplicate strictly by canonical Firestore document ID so repeated input representations
+  // of the same document are never misclassified as duplicate Faculty ID / email conflicts.
+  const { uniqueProfiles } = deduplicateFacultyProfilesByDocumentId(profiles);
+
   const codeCounts = new Map<string, number>();
   const emailCounts = new Map<string, number>();
   const uidCounts = new Map<string, number>();
 
-  for (const p of profiles) {
+  for (const p of uniqueProfiles) {
     const codeKey = facultyIdKey(p.facultyCode);
     if (codeKey) codeCounts.set(codeKey, (codeCounts.get(codeKey) ?? 0) + 1);
 
@@ -102,6 +137,16 @@ export function classifyFacultyAccountStatuses(profiles: FacultyProfile[]): {
     if (uid) uidCounts.set(uid, (uidCounts.get(uid) ?? 0) + 1);
   }
 
+  // Index JWT-enforced Firebase Auth verification signals by normalized email
+  const signalsByEmail = new Map<string, FacultyAuthSignal[]>();
+  for (const sig of authSignals) {
+    const sigEmail = (sig.email || '').trim().toLowerCase();
+    if (!sigEmail) continue;
+    const list = signalsByEmail.get(sigEmail) ?? [];
+    list.push(sig);
+    signalsByEmail.set(sigEmail, list);
+  }
+
   let linkedActive = 0;
   let notRegistered = 0;
   let pendingVerification = 0;
@@ -110,13 +155,26 @@ export function classifyFacultyAccountStatuses(profiles: FacultyProfile[]): {
   let suspended = 0;
   let inactive = 0;
 
-  const rows: FacultyAccountStatusRow[] = profiles.map((profile) => {
+  const rows: FacultyAccountStatusRow[] = uniqueProfiles.map((profile) => {
     const facultyCode = normalizeFacultyId(profile.facultyCode);
     const codeKey = facultyIdKey(facultyCode);
     const email = (profile.email || '').trim();
     const normalizedEmail = (profile.normalizedEmail || profile.email || '').trim().toLowerCase();
     const uid = (profile.authUid || '').trim();
     const hasEmailVerifiedTimestamp = Boolean((profile.emailVerifiedAt || '').trim());
+
+    const matchingSignals = normalizedEmail ? signalsByEmail.get(normalizedEmail) ?? [] : [];
+    // Prefer signal matching linked UID, otherwise newest signal for this email
+    const primarySignal: FacultyAuthSignal | null = uid
+      ? matchingSignals.find((s) => s.uid === uid) ?? matchingSignals[0] ?? null
+      : [...matchingSignals].sort((a, b) =>
+          (b.updatedAt || '').localeCompare(a.updatedAt || '')
+        )[0] ?? null;
+
+    const distinctSignalUids = new Set(matchingSignals.map((s) => (s.uid || '').trim()).filter(Boolean));
+    const conflictingUnlinkedSignal = uid
+      ? matchingSignals.find((s) => (s.uid || '').trim() && s.uid !== uid) ?? null
+      : null;
 
     const conflictReasons: string[] = [];
     if (!codeKey) conflictReasons.push('Missing Faculty ID');
@@ -132,6 +190,18 @@ export function classifyFacultyAccountStatuses(profiles: FacultyProfile[]): {
       conflictReasons.push('Duplicate linked Firebase UID across profiles');
     }
 
+    if (!uid && distinctSignalUids.size > 1) {
+      conflictReasons.push(
+        `Multiple unlinked Firebase Auth accounts (${distinctSignalUids.size}) detected for this institutional email`
+      );
+    }
+
+    if (conflictingUnlinkedSignal) {
+      conflictReasons.push(
+        `Additional unlinked Firebase Auth account (${conflictingUnlinkedSignal.uid.slice(0, 10)}…) exists for this email`
+      );
+    }
+
     if (profile.accountStatus === 'requires_review') {
       conflictReasons.push(
         profile.reviewNote?.trim()
@@ -142,20 +212,37 @@ export function classifyFacultyAccountStatuses(profiles: FacultyProfile[]): {
 
     const hasConflict = conflictReasons.length > 0;
 
+    const signalIndicatesVerified = Boolean(primarySignal?.emailVerified);
+    const signalIndicatesPending = Boolean(primarySignal && !primarySignal.emailVerified);
+
+    let unlinkedAuthWarning: string | null = null;
+    if (!uid && primarySignal) {
+      if (primarySignal.emailVerified) {
+        unlinkedAuthWarning =
+          'Firebase Auth account exists and email is verified — awaiting Phase 2 sign-in & UID linking.';
+      } else {
+        unlinkedAuthWarning =
+          'Firebase Auth account exists — awaiting institutional email verification.';
+      }
+    }
+
     let linkageStatus: LinkageDisplayStatus;
     if (!normalizedEmail || !EMAIL_REGEX.test(normalizedEmail)) {
       linkageStatus = 'missing_email';
     } else if (
       (codeKey && (codeCounts.get(codeKey) ?? 0) > 1) ||
       (emailCounts.get(normalizedEmail) ?? 0) > 1 ||
-      (uid && (uidCounts.get(uid) ?? 0) > 1)
+      (uid && (uidCounts.get(uid) ?? 0) > 1) ||
+      (!uid && distinctSignalUids.size > 1) ||
+      Boolean(conflictingUnlinkedSignal)
     ) {
       linkageStatus = 'conflict';
     } else if (uid) {
       linkageStatus = 'linked';
     } else if (
       profile.accountStatus === 'verified_awaiting_link' ||
-      hasEmailVerifiedTimestamp
+      hasEmailVerifiedTimestamp ||
+      signalIndicatesVerified
     ) {
       linkageStatus = 'awaiting_link';
     } else {
@@ -163,9 +250,14 @@ export function classifyFacultyAccountStatuses(profiles: FacultyProfile[]): {
     }
 
     let verificationStatus: VerificationDisplayStatus;
-    if (uid || hasEmailVerifiedTimestamp || profile.accountStatus === 'verified_awaiting_link') {
+    if (
+      uid ||
+      hasEmailVerifiedTimestamp ||
+      profile.accountStatus === 'verified_awaiting_link' ||
+      signalIndicatesVerified
+    ) {
       verificationStatus = 'verified';
-    } else if (profile.accountStatus === 'pending_verification') {
+    } else if (profile.accountStatus === 'pending_verification' || signalIndicatesPending) {
       verificationStatus = 'pending_verification';
     } else {
       verificationStatus = 'not_verified';
@@ -186,11 +278,12 @@ export function classifyFacultyAccountStatuses(profiles: FacultyProfile[]): {
       linkedActive++;
     } else if (
       profile.accountStatus === 'verified_awaiting_link' ||
-      hasEmailVerifiedTimestamp
+      hasEmailVerifiedTimestamp ||
+      signalIndicatesVerified
     ) {
       activationStatus = 'verified_awaiting_link';
       verifiedAwaitingLink++;
-    } else if (profile.accountStatus === 'pending_verification') {
+    } else if (profile.accountStatus === 'pending_verification' || signalIndicatesPending) {
       activationStatus = 'pending_verification';
       pendingVerification++;
     } else {
@@ -207,6 +300,8 @@ export function classifyFacultyAccountStatuses(profiles: FacultyProfile[]): {
       activationStatus,
       conflictReasons,
       hasConflict,
+      authSignal: primarySignal,
+      unlinkedAuthWarning,
     };
   });
 
@@ -689,6 +784,298 @@ export function buildUidClaimBackfillBackupJson(
 export async function fetchAllFacultyUidClaims(maxRecords = 500): Promise<FacultyUidClaim[]> {
   const snap = await getDocs(query(collection(db, 'facultyUidClaims'), limit(maxRecords)));
   return snap.docs.map((d) => d.data() as FacultyUidClaim);
+}
+
+export interface FacultyAuthSignalPageItem {
+  id: string;
+  data: FacultyAuthSignal;
+}
+
+export interface FacultyAuthSignalPageResult<TCursor = unknown> {
+  items: FacultyAuthSignalPageItem[];
+  nextCursor: TCursor | null;
+}
+
+export interface FetchFacultyAuthSignalsOptions<TCursor = unknown> {
+  pageSize?: number;
+  maxPages?: number;
+  fetchPage?: (
+    cursor: TCursor | null,
+    pageSize: number
+  ) => Promise<FacultyAuthSignalPageResult<TCursor>>;
+}
+
+export interface FetchFacultyAuthSignalsResult {
+  signals: FacultyAuthSignal[];
+  complete: boolean;
+  pagesFetched: number;
+  totalFetched: number;
+  error: string | null;
+}
+
+/**
+ * Deterministically paginates `/facultyAuthSignals` using `orderBy(documentId())`,
+ * `startAfter(lastDoc)`, and bounded page sizes (default 200).
+ *
+ * - Deduplicates records across pages by document ID / UID.
+ * - Returns `{ complete: false, error }` if any page fails or a safety page cap is hit,
+ *   so callers never silently present partial data as a complete registration status report.
+ */
+export async function fetchAllFacultyAuthSignals<TCursor = QueryDocumentSnapshot<DocumentData>>(
+  options?: FetchFacultyAuthSignalsOptions<TCursor>
+): Promise<FetchFacultyAuthSignalsResult> {
+  const effectivePageSize = Math.max(1, Math.min(500, Math.floor(options?.pageSize ?? 200)));
+  const effectiveMaxPages = Math.max(1, Math.floor(options?.maxPages ?? 50));
+
+  const fetchPageFn: (
+    cursor: TCursor | null,
+    pageSize: number
+  ) => Promise<FacultyAuthSignalPageResult<TCursor>> =
+    options?.fetchPage ??
+    (async (cursor, pageSize) => {
+      const q = cursor
+        ? query(
+            collection(db, 'facultyAuthSignals'),
+            orderBy(documentId()),
+            startAfter(cursor),
+            limit(pageSize)
+          )
+        : query(
+            collection(db, 'facultyAuthSignals'),
+            orderBy(documentId()),
+            limit(pageSize)
+          );
+      const snap = await getDocsFromServer(q);
+      const items: FacultyAuthSignalPageItem[] = snap.docs.map((d) => ({
+        id: d.id,
+        data: d.data() as FacultyAuthSignal,
+      }));
+      const nextCursor =
+        snap.docs.length > 0
+          ? (snap.docs[snap.docs.length - 1] as unknown as TCursor)
+          : null;
+      return { items, nextCursor };
+    });
+
+  const deduped = new Map<string, FacultyAuthSignal>();
+  let cursor: TCursor | null = null;
+  let pagesFetched = 0;
+
+  try {
+    while (pagesFetched < effectiveMaxPages) {
+      const page = await fetchPageFn(cursor, effectivePageSize);
+      pagesFetched += 1;
+
+      for (const item of page.items) {
+        const key = (item.id || item.data?.uid || '').trim();
+        if (!key) continue;
+        deduped.set(key, {
+          ...item.data,
+          uid: (item.data?.uid || key).trim(),
+        });
+      }
+
+      if (page.items.length < effectivePageSize || page.nextCursor === null) {
+        return {
+          signals: Array.from(deduped.values()),
+          complete: true,
+          pagesFetched,
+          totalFetched: deduped.size,
+          error: null,
+        };
+      }
+
+      if (cursor !== null && page.nextCursor === cursor) {
+        return {
+          signals: Array.from(deduped.values()),
+          complete: false,
+          pagesFetched,
+          totalFetched: deduped.size,
+          error:
+            'Auth signal pagination stalled on a repeated cursor; registration status report may be incomplete.',
+        };
+      }
+
+      cursor = page.nextCursor;
+    }
+
+    return {
+      signals: Array.from(deduped.values()),
+      complete: false,
+      pagesFetched,
+      totalFetched: deduped.size,
+      error: `Auth signal pagination reached the ${effectiveMaxPages}-page safety limit (${deduped.size} records loaded); registration status report may be incomplete.`,
+    };
+  } catch (err) {
+    const message =
+      err instanceof Error
+        ? err.message
+        : 'Unable to retrieve all Firebase Auth registration signals from Firestore.';
+    return {
+      signals: Array.from(deduped.values()),
+      complete: false,
+      pagesFetched,
+      totalFetched: deduped.size,
+      error: message,
+    };
+  }
+}
+
+export interface FacultyProfilePageItem {
+  docId: string;
+  data: FacultyProfile;
+}
+
+export interface FacultyProfilePageResult<TCursor = unknown> {
+  items: FacultyProfilePageItem[];
+  nextCursor: TCursor | null;
+}
+
+export interface FetchFacultyProfilesFromServerOptions<TCursor = unknown> {
+  pageSize?: number;
+  maxPages?: number;
+  fetchPage?: (
+    cursor: TCursor | null,
+    pageSize: number
+  ) => Promise<FacultyProfilePageResult<TCursor>>;
+}
+
+export interface FetchFacultyProfilesFromServerResult {
+  profiles: FacultyProfile[];
+  rawInputCount: number;
+  uniqueDocumentCount: number;
+  repeatedInputCount: number;
+  repeatedDocumentIds: string[];
+  complete: boolean;
+  pagesFetched: number;
+  error: string | null;
+}
+
+/**
+ * Deterministically paginates `/facultyProfiles` directly from Firestore server using
+ * `orderBy(documentId())`, `startAfter(lastDoc)`, and bounded page sizes (default 250).
+ *
+ * - Stamps every record with its canonical Firestore document ID (`doc.id`) so local `id`
+ *   field drift can never fabricate or hide duplicates.
+ * - Deduplicates strictly by canonical Firestore document ID across pagination boundaries,
+ *   preserving distinct Firestore documents even when their Faculty IDs or emails match.
+ */
+export async function fetchAllFacultyProfilesFromServer<
+  TCursor = QueryDocumentSnapshot<DocumentData>,
+>(
+  options?: FetchFacultyProfilesFromServerOptions<TCursor>
+): Promise<FetchFacultyProfilesFromServerResult> {
+  const effectivePageSize = Math.max(1, Math.min(500, Math.floor(options?.pageSize ?? 250)));
+  const effectiveMaxPages = Math.max(1, Math.floor(options?.maxPages ?? 40));
+
+  const fetchPageFn: (
+    cursor: TCursor | null,
+    pageSize: number
+  ) => Promise<FacultyProfilePageResult<TCursor>> =
+    options?.fetchPage ??
+    (async (cursor, pageSize) => {
+      const q = cursor
+        ? query(
+            collection(db, 'facultyProfiles'),
+            orderBy(documentId()),
+            startAfter(cursor),
+            limit(pageSize)
+          )
+        : query(collection(db, 'facultyProfiles'), orderBy(documentId()), limit(pageSize));
+      const snap = await getDocsFromServer(q);
+      const items: FacultyProfilePageItem[] = snap.docs.map((d) => ({
+        docId: d.id,
+        data: d.data() as FacultyProfile,
+      }));
+      const nextCursor =
+        snap.docs.length > 0
+          ? (snap.docs[snap.docs.length - 1] as unknown as TCursor)
+          : null;
+      return { items, nextCursor };
+    });
+
+  const collected: FacultyProfile[] = [];
+  let cursor: TCursor | null = null;
+  let pagesFetched = 0;
+
+  try {
+    while (pagesFetched < effectiveMaxPages) {
+      const page = await fetchPageFn(cursor, effectivePageSize);
+      pagesFetched += 1;
+
+      for (const item of page.items) {
+        const canonicalDocId = (item.docId || item.data?.id || '').trim();
+        if (!canonicalDocId) continue;
+        const normalized = normalizeFacultyProfileRecord({
+          ...item.data,
+          id: canonicalDocId,
+        });
+        collected.push({ ...normalized, id: canonicalDocId });
+      }
+
+      if (page.items.length < effectivePageSize || page.nextCursor === null) {
+        const dedup = deduplicateFacultyProfilesByDocumentId(collected);
+        return {
+          profiles: dedup.uniqueProfiles,
+          rawInputCount: dedup.rawInputCount,
+          uniqueDocumentCount: dedup.uniqueDocumentCount,
+          repeatedInputCount: dedup.repeatedInputCount,
+          repeatedDocumentIds: dedup.repeatedDocumentIds,
+          complete: true,
+          pagesFetched,
+          error: null,
+        };
+      }
+
+      if (cursor !== null && page.nextCursor === cursor) {
+        const dedup = deduplicateFacultyProfilesByDocumentId(collected);
+        return {
+          profiles: dedup.uniqueProfiles,
+          rawInputCount: dedup.rawInputCount,
+          uniqueDocumentCount: dedup.uniqueDocumentCount,
+          repeatedInputCount: dedup.repeatedInputCount,
+          repeatedDocumentIds: dedup.repeatedDocumentIds,
+          complete: false,
+          pagesFetched,
+          error: 'Faculty Master server pagination stalled on a repeated cursor.',
+        };
+      }
+
+      cursor = page.nextCursor;
+    }
+
+    const dedup = deduplicateFacultyProfilesByDocumentId(collected);
+    return {
+      profiles: dedup.uniqueProfiles,
+      rawInputCount: dedup.rawInputCount,
+      uniqueDocumentCount: dedup.uniqueDocumentCount,
+      repeatedInputCount: dedup.repeatedInputCount,
+      repeatedDocumentIds: dedup.repeatedDocumentIds,
+      complete: false,
+      pagesFetched,
+      error: `Faculty Master server pagination reached the ${effectiveMaxPages}-page safety limit (${dedup.uniqueDocumentCount} documents loaded).`,
+    };
+  } catch (err) {
+    const dedup = deduplicateFacultyProfilesByDocumentId(collected);
+    return {
+      profiles: dedup.uniqueProfiles,
+      rawInputCount: dedup.rawInputCount,
+      uniqueDocumentCount: dedup.uniqueDocumentCount,
+      repeatedInputCount: dedup.repeatedInputCount,
+      repeatedDocumentIds: dedup.repeatedDocumentIds,
+      complete: false,
+      pagesFetched,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Unable to retrieve Faculty Master documents from Firestore.',
+    };
+  }
+}
+
+export async function fetchFacultyRegistrationIndexMeta(): Promise<FacultyRegistrationIndexMeta | null> {
+  const snap = await getDocFromServer(doc(db, 'facultyRegistrationIndex', '_meta'));
+  return snap.exists() ? (snap.data() as FacultyRegistrationIndexMeta) : null;
 }
 
 /**
